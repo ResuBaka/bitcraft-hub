@@ -357,7 +357,10 @@ const inventoryRemoveTopics = computed(() => {
 registerWebsocketMessageHandler("InventoryRemove", inventoryRemoveTopics, (message) => {
   for (const list of [inventoryData.value?.inventorys, ...(houseInventories.value ?? []).map((house) => house.inventories)]) {
     if (!list) continue;
-    const index = list.findIndex((value) => String(message.resolved_inventory.entity_id) === String(value.entity_id));
+    const removed = message.resolved_inventory;
+    const index = list.findIndex((value) =>
+      String(value.entity_id) === String(removed.entity_id) && value.region === removed.region,
+    );
     if (index !== -1) list.splice(index, 1);
   }
 });

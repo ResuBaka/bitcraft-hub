@@ -5,6 +5,7 @@ use crate::websocket::{OutboundWebSocketMessages, SpacetimeUpdateMessages};
 // use chrono::DateTime;
 
 use entity::inventory::ResolvedInventory;
+use entity::shared::Region;
 // use entity::inventory_changelog::TypeOfChange;
 use crate::websocket::worker_channel::{UnboundedReceiver, UnboundedSender};
 use futures::TryStreamExt;
@@ -12,7 +13,7 @@ use game_module::module_bindings::InventoryState;
 use migration::{OnConflict, sea_query};
 use sea_orm::QueryFilter;
 use sea_orm::{ColumnTrait, EntityTrait, QuerySelect};
-use std::collections::{HashMap, HashSet};
+use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::time::Duration;
 use tokio::sync::mpsc::{Sender, channel};
 
@@ -35,10 +36,9 @@ impl crate::websocket::ListenerRow<InventoryState> for Option<InventoryState> {
 enum InventoryDbOperation {
     Upsert(Vec<::entity::inventory::Model>),
     UpsertChangelog(Vec<::entity::inventory_changelog::ActiveModel>),
-    Delete(Vec<i64>),
     DeleteForRegion {
         ids: Vec<i64>,
-        region: entity::shared::Region,
+        region: Region,
     },
 }
 
@@ -57,8 +57,8 @@ pub(crate) struct InventoryStateWorker {
     messages: Vec<::entity::inventory::Model>,
     message_positions: HashMap<i64, usize>,
     messages_changed: Vec<::entity::inventory_changelog::ActiveModel>,
-    messages_delete: Vec<i64>,
-    delete_positions: HashMap<i64, usize>,
+    messages_delete: HashMap<Region, Vec<i64>>,
+    delete_positions: HashMap<(Region, i64), usize>,
     description_cache: InventoryDescriptionCache,
 }
 
@@ -83,7 +83,7 @@ impl InventoryStateWorker {
             messages: Vec::new(),
             message_positions: HashMap::new(),
             messages_changed: Vec::new(),
-            messages_delete: Vec::new(),
+            messages_delete: HashMap::new(),
             delete_positions: HashMap::new(),
             description_cache: InventoryDescriptionCache::default(),
         }
@@ -126,20 +126,7 @@ impl InventoryStateWorker {
         }
     }
 
-    async fn queue_deletes(&self, ids: Vec<i64>) {
-        if ids.is_empty() {
-            return;
-        }
-
-        if let Err(error) = self.db_tx.send(InventoryDbOperation::Delete(ids)).await {
-            tracing::error!(
-                error = error.to_string(),
-                "Could not queue InventoryState deletes"
-            );
-        }
-    }
-
-    async fn queue_region_deletes(&self, ids: Vec<i64>, region: entity::shared::Region) {
+    async fn queue_region_deletes(&self, ids: Vec<i64>, region: Region) {
         if ids.is_empty() {
             return;
         }
@@ -190,7 +177,7 @@ impl InventoryStateWorker {
     async fn handle_initial<R: Send + Into<Option<InventoryState>>>(
         &mut self,
         data: Vec<R>,
-        database_name: entity::shared::Region,
+        database_name: Region,
         batches: Option<crate::websocket::initial_batches::InitialBatches<R>>,
     ) {
         tracing::debug!("Count of inventory amount to work on {}", data.len());
@@ -297,7 +284,7 @@ impl InventoryStateWorker {
         }
     }
 
-    async fn handle_insert(&mut self, new: InventoryState, database_name: entity::shared::Region) {
+    async fn handle_insert(&mut self, new: InventoryState, database_name: Region) {
         let model: ::entity::inventory::Model = ::entity::inventory::ModelBuilder::new(new)
             .with_region(database_name)
             .build();
@@ -353,7 +340,7 @@ impl InventoryStateWorker {
     async fn handle_update(
         &mut self,
         new: InventoryState,
-        database_name: entity::shared::Region,
+        database_name: Region,
     ) {
         // let caller_identity = None;
         // let mut timestamp = None;
@@ -470,7 +457,7 @@ impl InventoryStateWorker {
     async fn handle_remove(
         &mut self,
         delete: InventoryState,
-        database_name: entity::shared::Region,
+        database_name: Region,
     ) {
         let model: ::entity::inventory::Model = ::entity::inventory::ModelBuilder::new(delete)
             .with_region(database_name)
@@ -502,15 +489,17 @@ impl InventoryStateWorker {
                 });
         }
 
-        self.pending_delete(id);
+        self.pending_delete(id, database_name);
     }
 
     fn pending_upsert(&mut self, model: ::entity::inventory::Model) {
         let id = model.entity_id;
-        if let Some(index) = self.delete_positions.remove(&id) {
-            self.messages_delete.swap_remove(index);
-            if let Some(&moved_id) = self.messages_delete.get(index) {
-                self.delete_positions.insert(moved_id, index);
+        let region = model.region;
+        if let Some(index) = self.delete_positions.remove(&(region, id)) {
+            let ids = self.messages_delete.get_mut(&region).unwrap();
+            ids.swap_remove(index);
+            if let Some(&moved_id) = ids.get(index) {
+                self.delete_positions.insert((region, moved_id), index);
             }
         }
         if let Some(&index) = self.message_positions.get(&id) {
@@ -521,16 +510,20 @@ impl InventoryStateWorker {
         }
     }
 
-    fn pending_delete(&mut self, id: i64) {
-        if let Some(index) = self.message_positions.remove(&id) {
+    fn pending_delete(&mut self, id: i64, region: Region) {
+        if let Some(&index) = self.message_positions.get(&id)
+            && self.messages[index].region == region
+        {
+            self.message_positions.remove(&id);
             self.messages.swap_remove(index);
             if let Some(moved) = self.messages.get(index) {
                 self.message_positions.insert(moved.entity_id, index);
             }
         }
-        if !self.delete_positions.contains_key(&id) {
-            self.delete_positions.insert(id, self.messages_delete.len());
-            self.messages_delete.push(id);
+        if let Entry::Vacant(entry) = self.delete_positions.entry((region, id)) {
+            let ids = self.messages_delete.entry(region).or_default();
+            entry.insert(ids.len());
+            ids.push(id);
         }
     }
 
@@ -561,7 +554,9 @@ impl InventoryStateWorker {
         tracing::debug!("InventoryState::Remove");
         let messages_delete = std::mem::take(&mut self.messages_delete);
         self.delete_positions.clear();
-        self.queue_deletes(messages_delete).await;
+        for (region, ids) in messages_delete {
+            self.queue_region_deletes(ids, region).await;
+        }
     }
 }
 
@@ -587,13 +582,13 @@ impl BatchedWorker for InventoryStateWorker {
     fn should_flush(&self) -> bool {
         self.messages.len() >= self.batch_size
             || self.messages_changed.len() >= self.batch_size
-            || self.messages_delete.len() >= self.batch_size
+            || self.delete_positions.len() >= self.batch_size
     }
 
     fn is_idle(&self) -> bool {
         self.messages.is_empty()
             && self.messages_changed.is_empty()
-            && self.messages_delete.is_empty()
+            && self.delete_positions.is_empty()
     }
 
     fn reset_batch(&mut self) {}
@@ -613,7 +608,7 @@ async fn fill_initial_batch<I>(
     incoming: &mut I,
     batch: &mut Vec<::entity::inventory::Model>,
     batch_size: usize,
-    region: entity::shared::Region,
+    region: Region,
 ) -> Result<(), sea_orm::DbErr>
 where
     I: futures::Stream<Item = Result<InventoryState, sea_orm::DbErr>> + Unpin,
@@ -695,9 +690,6 @@ fn start_inventory_state_db_worker(
                     )
                     .await;
                 }
-                InventoryDbOperation::Delete(ids) => {
-                    delete_multiple_inventory(&global_app_state, ids).await;
-                }
                 InventoryDbOperation::DeleteForRegion { ids, region } => {
                     delete_multiple_inventory_for_region(&global_app_state, ids, region).await;
                 }
@@ -706,24 +698,6 @@ fn start_inventory_state_db_worker(
     });
 
     tx
-}
-
-async fn delete_multiple_inventory(global_app_state: &AppState, ids: Vec<i64>) {
-    for chunk_ids in ids.chunks(1000) {
-        let chunk_ids = chunk_ids.to_vec();
-        if let Err(error) = ::entity::inventory::Entity::delete_many()
-            .filter(::entity::inventory::Column::EntityId.is_in(chunk_ids.clone()))
-            .exec(&global_app_state.conn)
-            .await
-        {
-            let chunk_ids_str: Vec<String> = chunk_ids.iter().map(|id| id.to_string()).collect();
-            tracing::error!(
-                InventoryState = chunk_ids_str.join(","),
-                error = error.to_string(),
-                "Could not delete InventoryState"
-            );
-        }
-    }
 }
 
 async fn delete_multiple_inventory_for_region(
@@ -1147,13 +1121,13 @@ mod initial_reconciliation_tests {
         assert_eq!(rows.as_ptr(), allocation);
         assert_eq!(rows.len(), 1);
 
-        worker.pending_delete(1);
-        worker.pending_delete(2);
-        let allocation = worker.messages_delete.as_ptr();
+        worker.pending_delete(1, 7);
+        worker.pending_delete(2, 7);
+        let allocation = worker.messages_delete[&7].as_ptr();
         worker.flush_deletes().await;
         assert_eq!(worker.messages_delete.capacity(), 0);
         assert!(worker.delete_positions.is_empty());
-        let InventoryDbOperation::Delete(ids) = db_rx.recv().await.unwrap() else {
+        let InventoryDbOperation::DeleteForRegion { ids, region: 7 } = db_rx.recv().await.unwrap() else {
             panic!("expected deletes")
         };
         assert_eq!(ids.as_ptr(), allocation);
@@ -1179,35 +1153,52 @@ mod initial_reconciliation_tests {
         let mut expected = HashMap::new();
         for round in 0..512i64 {
             let id = (round * 17) % 23;
+            let region = (id % 3) as Region;
             if round % 5 == 0 {
-                worker.pending_delete(id);
-                worker.pending_delete(id); // repeated removes must not leave stale duplicates
+                worker.pending_delete(id, region);
+                worker.pending_delete(id, region); // repeated removes must not leave stale duplicates
                 expected.insert(id, None);
             } else {
                 let mut model = inventory(id);
-                model.region = (round % 3) as i16;
+                model.region = region;
                 model.inventory_index = round as i32;
                 worker.pending_upsert(model.clone());
                 expected.insert(id, Some(model));
             }
             assert_eq!(worker.message_positions.len(), worker.messages.len());
-            assert_eq!(worker.delete_positions.len(), worker.messages_delete.len());
+            let delete_count: usize = worker.messages_delete.values().map(Vec::len).sum();
+            assert_eq!(worker.delete_positions.len(), delete_count);
             for (index, row) in worker.messages.iter().enumerate() {
                 let id = row.entity_id;
                 assert_eq!(worker.message_positions.get(&id), Some(&index));
                 assert_eq!(expected[&id].as_ref(), Some(row));
-                assert!(!worker.delete_positions.contains_key(&id));
+                assert!(!worker.delete_positions.contains_key(&(row.region, id)));
             }
-            for (index, id) in worker.messages_delete.iter().enumerate() {
-                assert_eq!(worker.delete_positions.get(id), Some(&index));
-                assert_eq!(expected[id], None);
-                assert!(!worker.message_positions.contains_key(id));
+            for (&region, ids) in &worker.messages_delete {
+                for (index, id) in ids.iter().enumerate() {
+                    assert_eq!(worker.delete_positions.get(&(region, *id)), Some(&index));
+                    assert_eq!(expected[id], None);
+                    assert!(!worker.message_positions.contains_key(id));
+                }
             }
             assert_eq!(
-                worker.messages.len() + worker.messages_delete.len(),
+                worker.messages.len() + delete_count,
                 expected.len()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn late_delete_from_old_region_preserves_transferred_inventory() {
+        let (mut worker, mut operations) = snapshot_worker(DatabaseConnection::default(), 100);
+        worker.handle_insert(raw_inventory(1), 14).await;
+        worker.handle_remove(raw_inventory(1), 8).await;
+        worker.flush().await;
+
+        assert!(matches!(operations.try_recv().unwrap(), InventoryDbOperation::Upsert(rows)
+            if rows.len() == 1 && rows[0].entity_id == 1 && rows[0].region == 14));
+        assert!(matches!(operations.try_recv().unwrap(),
+            InventoryDbOperation::DeleteForRegion { ids, region: 8 } if ids == [1]));
     }
 
     #[tokio::test]
@@ -1227,7 +1218,7 @@ mod initial_reconciliation_tests {
         assert!(notifications.try_recv().is_err());
         worker.flush().await;
         assert!(matches!(operations.try_recv().unwrap(), InventoryDbOperation::Upsert(rows) if rows.len() == 2));
-        assert!(matches!(operations.try_recv().unwrap(), InventoryDbOperation::Delete(ids) if ids == [3]));
+        assert!(matches!(operations.try_recv().unwrap(), InventoryDbOperation::DeleteForRegion { ids, region: 1 } if ids == [3]));
 
         let _subscriber = state.subscribe_test_client(&[("inventory_insert_owner", Some(10))]).await;
         worker.handle_insert(raw_inventory(4), 1).await;
@@ -1235,7 +1226,7 @@ mod initial_reconciliation_tests {
         worker.handle_update(raw_inventory(4), 1).await;
         worker.handle_remove(raw_inventory(4), 1).await;
         assert!(notifications.try_recv().is_err(), "insert interest must not enable updates/removes");
-        assert_eq!(worker.messages_delete, [4]);
+        assert_eq!(worker.messages_delete[&1], [4]);
     }
 
     #[tokio::test]
@@ -1337,10 +1328,11 @@ mod initial_reconciliation_tests {
             InventoryDbOperation::UpsertChangelog(rows) => assert_eq!(rows, [first, second]),
             _ => panic!("changelog must not be coalesced"),
         }
-        match operations.try_recv().unwrap() {
-            InventoryDbOperation::Delete(ids) => assert_eq!(ids, [2]),
-            _ => panic!("expected final delete"),
+        let mut deletes = HashMap::new();
+        while let Ok(InventoryDbOperation::DeleteForRegion { ids, region }) = operations.try_recv() {
+            deletes.insert(region, ids);
         }
+        assert_eq!(deletes, HashMap::from([(1, vec![2]), (2, vec![1])]));
         assert!(worker.is_idle());
         assert!(worker.message_positions.is_empty() && worker.delete_positions.is_empty());
     }
