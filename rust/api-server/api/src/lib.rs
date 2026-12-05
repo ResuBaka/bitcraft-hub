@@ -181,6 +181,7 @@ async fn serve_with_shutdown(
             result = serve_state.fill_state_from_db(None) => result?,
         }
         tracing::info!("App state ready");
+        world_map::resource_updates::start(&serve_state);
         if live_updates {
             leaderboard::start_live_updates(serve_state.clone());
             serve_state.atlas_players.clone().start(stop.clone());
@@ -602,12 +603,17 @@ async fn websocket(
     if state.shutdown.stop.is_cancelled() {
         return;
     }
-    if websocket_options.stream.is_some() {
-        state
-            .atlas_players
-            .serve(stream, state.shutdown.stop.clone(), filter)
-            .await;
-        return;
+    use websocket::atlas_players::StreamKind;
+    match websocket_options.stream {
+        Some(StreamKind::AtlasPlayers) => {
+            state.atlas_players.serve(stream, state.shutdown.stop.clone(), filter).await;
+            return;
+        }
+        Some(StreamKind::AtlasResources) => {
+            state.resource_updates.serve(stream, state.shutdown.stop.clone(), filter).await;
+            return;
+        }
+        None => {}
     }
     let stop = state.shutdown.stop.clone();
 
@@ -1429,6 +1435,7 @@ struct AppState {
     clients_state: Arc<ClientsState>,
     mobile_entity_state: Arc<dashmap::DashMap<u64, entity::mobile_entity_state::Model>>,
     atlas_players: Arc<websocket::atlas_players::AtlasPlayers>,
+    resource_updates: Arc<world_map::resource_updates::ResourceUpdates>,
     atlas_roads: Arc<websocket::atlas_roads::AtlasRoads>,
     player_state: Arc<dashmap::DashMap<i64, entity::player_state::Model>>,
     player_stats: Arc<player_state::stats::PlayerStats>,
@@ -1524,6 +1531,7 @@ impl AppState {
             clients_state,
             mobile_entity_state: Arc::new(dashmap::DashMap::new()),
             atlas_players: Arc::new(websocket::atlas_players::AtlasPlayers::default()),
+            resource_updates: Arc::default(),
             atlas_roads: Arc::new(websocket::atlas_roads::AtlasRoads::default()),
             claim_member_state: Arc::new(dashmap::DashMap::new()),
             player_to_claim_id_cache: Arc::new(dashmap::DashMap::new()),

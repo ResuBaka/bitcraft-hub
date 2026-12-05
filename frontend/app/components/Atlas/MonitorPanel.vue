@@ -113,6 +113,7 @@ function visibleMembers(id: string) {
     <p class="monitor-note">
       Track live overworld positions in enabled regions. Favorites are saved in this browser.
     </p>
+    <slot name="nearby-resources" />
     <div class="monitor-search">
       <select v-model="kind" aria-label="Target type">
         <option value="player">Player</option>

@@ -17,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 #[serde(rename_all = "camelCase")]
 pub(crate) enum StreamKind {
     AtlasPlayers,
+    AtlasResources,
 }
 
 // HTTP upgrade uses the same path as the other browser WebSocket streams.

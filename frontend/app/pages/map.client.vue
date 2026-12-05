@@ -6,6 +6,7 @@ import Overlay from "ol/Overlay.js";
 import View from "ol/View.js";
 import { defaults as controls } from "ol/control/defaults.js";
 import { buffer, containsCoordinate, createEmpty, extend, getCenter, getWidth } from "ol/extent.js";
+import LineString from "ol/geom/LineString.js";
 import Point from "ol/geom/Point.js";
 import { fromExtent } from "ol/geom/Polygon.js";
 import { defaults as interactions } from "ol/interaction/defaults.js";
@@ -19,10 +20,20 @@ import { Circle as CircleStyle, Fill, Stroke, Style, Text } from "ol/style.js";
 import TileGrid from "ol/tilegrid/TileGrid.js";
 import AtlasLayerGroup from "~/components/Atlas/LayerGroup.vue";
 import AtlasMonitorPanel from "~/components/Atlas/MonitorPanel.vue";
+import AtlasNearbyResources from "~/components/Atlas/NearbyResources.vue";
 import AtlasResourceColorPicker from "~/components/Atlas/ResourceColorPicker.vue";
 import AtlasResourceKey from "~/components/Atlas/ResourceKey.vue";
 import { withAtlasBrowserCache, type AtlasFetch } from "~/utils/atlasBrowserCache";
 import { createAtlasMarkerScale, type AtlasMarkerScale } from "~/utils/atlasMarkerScale";
+import {
+  atlasMeasurementLegs,
+  estimateAtlasTravelTime,
+  formatAtlasTravelTime,
+  summarizeAtlasMeasurement,
+  type AtlasLegResult,
+  type AtlasRoute,
+  type MeasurementPoint,
+} from "~/utils/atlasMeasurement";
 import { MAX_FAVORITES } from "~/utils/atlasMonitor";
 import { createClaimDetailsOverlay, type ClaimDetailsStatus } from "~/utils/claimDetailsOverlay";
 import { createAtlasPlayersOverlay, type AtlasPlayersStatus } from "~/utils/atlasPlayersOverlay";
@@ -45,6 +56,7 @@ import {
   type AtlasResourceType,
 } from "~/utils/atlasResources";
 import { createAtlasResourcesOverlay, type ResourcesStatus } from "~/utils/atlasResourcesOverlay";
+import { connectAtlasResourceUpdates } from "~/utils/atlasResourceUpdates";
 import { ATLAS_MAX_TILES_LOADING, enableAtlasZoomTileLoading } from "~/utils/atlasTileLoading";
 import { vibrantAtlasColor } from "~/utils/atlasVibrantColors";
 import { mapChatCoordinates, mapGameCoordinates } from "~/utils/gameCoordinates";
@@ -63,6 +75,7 @@ import {
   compareClaimMarkerPriority,
   CURRENT_WORLD_LAYOUT,
   isAtlasEventRegion,
+  LARGE_HEX_WIDTH,
   regionCoverage,
   regionExtent,
   schematicRegionExtent,
@@ -90,7 +103,74 @@ useSeoMeta({
 });
 
 const target = useTemplateRef<HTMLElement>("target");
+const measurement = shallowRef<MeasurementPoint[]>();
+const measurementMode = ref<"terrain" | "straight">("terrain");
+const placingPoints = ref(false);
+const measuring = computed(() => measurement.value !== undefined && placingPoints.value);
+const legs = computed(() => atlasMeasurementLegs(measurement.value ?? []));
+const routeResults = shallowRef<AtlasLegResult[]>([]);
+const measurementSummary = computed(() =>
+  summarizeAtlasMeasurement(legs.value, routeResults.value),
+);
+const fullyRouted = computed(() => measurementSummary.value.routedLegs === legs.value.length);
+const routeMessage = computed(() => {
+  if (routeResults.value.length < legs.value.length) return "Finding terrain routes…";
+  switch (routeResults.value.find(({ status }) => status !== "found")?.status) {
+    case "unavailable":
+      return "Terrain routing is unavailable for this map snapshot.";
+    case "busy":
+      return "Route finder is busy. Try again shortly.";
+    case "error":
+      return "Could not load a terrain route.";
+    case "outsideTerrain":
+      return "A point is outside mapped terrain.";
+    case "blockedEndpoint":
+      return "One of the points is in water too deep to swim.";
+    case "noRoute":
+      return "No on-foot route found for part of the trip.";
+    case "searchLimit":
+      return "Search limit reached. Try closer points.";
+  }
+});
+const travelSpeed = ref<number | string>(5);
+const travelTime = computed(() =>
+  estimateAtlasTravelTime(measurementSummary.value.distance, Number(travelSpeed.value)),
+);
+const onFootTime = computed(() => formatAtlasTravelTime(measurementSummary.value.seconds));
+
+function startMeasurement() {
+  measurement.value = [];
+  placingPoints.value = true;
+  target.value?.focus({ preventScroll: true });
+}
+
+function togglePointPlacement() {
+  placingPoints.value = !placingPoints.value;
+  target.value?.focus({ preventScroll: true });
+}
+
+function addMeasurementPoint(coordinate: number[]) {
+  const [x, z] = coordinate;
+  if (x === undefined || z === undefined) return;
+  if (!measurement.value) placingPoints.value = true;
+  measurement.value = [...(measurement.value ?? []), [x, z]];
+}
+
+function undoMeasurementPoint() {
+  measurement.value = measurement.value?.slice(0, -1);
+}
+
+function dismissMapAction() {
+  if (measurement.value) measurement.value = undefined;
+  else dismissClaim();
+}
+
+function formatMeasurementDistance(meters: number) {
+  const hexes = Math.round((meters / LARGE_HEX_WIDTH) * 100) / 100;
+  return `${number.format(hexes)} ${hexes === 1 ? "big hex" : "big hexes"}`;
+}
 const layersButton = useTemplateRef<HTMLElement>("layersButton");
+const monitorMenu = useTemplateRef<HTMLDetailsElement>("monitorMenu");
 const router = useRouter();
 const mapRoute = router.currentRoute.value.matched.at(-1);
 const config = useRuntimeConfig();
@@ -230,6 +310,22 @@ const atlasPlayersStatus = ref<AtlasPlayersStatus>("off");
 const atlasRoadsStatus = ref<AtlasRoadsStatus>("off");
 const resourcesStatus = ref<ResourcesStatus>("off");
 const resourceIds = ref(initialMapState.resourceIds);
+const nearbyTerrain = shallowRef<WorldMapAtlas>();
+const {
+  origin: nearbyOrigin,
+  lines: nearbyLines,
+  lineTarget: nearbyLineTarget,
+  type: nearbyType,
+  results: nearbyResults,
+  status: nearbyStatus,
+  routing: nearbyRouting,
+  invalidate: invalidateNearbyResources,
+} = useAtlasNearbyResources(currentBase, nearbyTerrain, resourceIds, disabledRegionIds);
+const nearbyPlayers = computed(() =>
+  [...monitorTargets.value]
+    .filter(([id]) => visibleTrackedPlayers.value.has(id))
+    .map(([id, name]) => ({ id, name: name || `Player ${id}` })),
+);
 const favoriteResourceIds = computed(
   () =>
     new Set(
@@ -322,6 +418,7 @@ let setPlayersVisible: ((visible: boolean, regions?: string) => void) | undefine
 let playersOverlay: ReturnType<typeof createAtlasPlayersOverlay> | undefined;
 let refreshRoads: (() => void) | undefined;
 let refreshResources: (() => void) | undefined;
+let setResourceUpdateScope: ((scope: string) => void) | undefined;
 let setResourceIcons: ReturnType<typeof createAtlasResourcesOverlay>["setIcons"] | undefined;
 let setResourceColors: ReturnType<typeof createAtlasResourcesOverlay>["setColors"] | undefined;
 let refreshTerrainHexes: (() => void) | undefined;
@@ -498,6 +595,22 @@ async function copyMapContext(kind: "point" | "view" | "chat") {
 
 const mapContextItems = computed(() => [
   {
+    label: measurement.value?.length ? "Add this point to measurement" : "Measure from this point",
+    disabled: !contextPoint.value || !currentHasTerrain.value,
+    onSelect: () => {
+      const point = contextPoint.value;
+      if (point) addMeasurementPoint([point.x, point.z]);
+    },
+  },
+  {
+    label: "Find nearby resources from here",
+    disabled: !contextPoint.value || !currentHasTerrain.value || !resourceIds.value.length,
+    onSelect: () => {
+      const point = contextPoint.value;
+      if (point) findNearbyResources([point.x, point.z], "map point");
+    },
+  },
+  {
     label: "Copy link to this point",
     disabled: !contextPoint.value,
     onSelect: () => copyMapContext("point"),
@@ -601,13 +714,30 @@ function zoomBy(amount: number) {
   view.animate({ zoom: view.getConstrainedZoom((view.getZoom() ?? 0) + amount), duration: 180 });
 }
 
-function locateTrackedPlayer(id: string) {
-  const center = playersOverlay?.trackedPosition(id);
+function locateAtlasPoint(center: number[] | undefined) {
   if (!center || !map) return;
   stopOverview?.();
   const view = map.getView();
   view.cancelAnimations();
   view.animate({ center, resolution: Math.min(view.getResolution() ?? 4, 4), duration: 240 });
+}
+
+function locateTrackedPlayer(id: string) {
+  locateAtlasPoint(playersOverlay?.trackedPosition(id));
+}
+
+function findNearbyResources(center = map?.getView().getCenter(), label = "map center") {
+  const [x, z] = center ?? [];
+  if (x === undefined || z === undefined) return;
+  nearbyOrigin.value = { point: [x, z], label };
+  openLayerOptions.value = undefined;
+  if (monitorMenu.value) monitorMenu.value.open = true;
+}
+
+function findResourcesNearPlayer(id: string) {
+  const center = playersOverlay?.trackedPosition(id);
+  if (center)
+    findNearbyResources(center, `${monitorTargets.value.get(id) || `player ${id}`}'s position`);
 }
 
 function regionStyle(
@@ -686,6 +816,9 @@ async function load() {
   cancel?.abort();
   map?.dispose();
   map = undefined;
+  measurement.value = undefined;
+  routeResults.value = [];
+  nearbyTerrain.value = undefined;
   claimOverlay = claimPopoverHost.value = undefined;
   fitWorld = fitRegion = stopOverview = undefined;
   invalidateRegions = invalidateClaims = setClaimsVisible = undefined;
@@ -696,6 +829,7 @@ async function load() {
   visibleTrackedPlayers.value = new Set();
   refreshRoads = undefined;
   refreshResources = undefined;
+  setResourceUpdateScope = undefined;
   setResourceIcons = undefined;
   setResourceColors = undefined;
   refreshTerrainHexes = undefined;
@@ -736,6 +870,7 @@ async function load() {
     }
   }
   if (request.signal.aborted || !target.value) return;
+  nearbyTerrain.value = raster;
   const schematic = !raster;
   currentHasTerrain.value = !schematic;
   const data =
@@ -889,8 +1024,166 @@ async function load() {
   });
   if (terrain) enableAtlasZoomTileLoading(canvas, () => terrain.getVisible());
   map = canvas;
+  if (raster && source) {
+    const routeUrl = `${source}${raster.version}/route`;
+    async function fetchLeg(
+      start: MeasurementPoint,
+      end: MeasurementPoint,
+    ): Promise<AtlasLegResult> {
+      if (!raster?.terrainRouting) return { status: "unavailable" };
+      try {
+        return await $fetch<AtlasRoute>(routeUrl, {
+          query: { x: start[0], z: start[1], to_x: end[0], to_z: end[1] },
+          signal: request.signal,
+          retry: 0,
+          timeout: 10_000,
+        });
+      } catch (error) {
+        const status = (error as { statusCode?: number }).statusCode;
+        return { status: status === 404 ? "unavailable" : status === 503 ? "busy" : "error" };
+      }
+    }
+
+    // Keep completed legs as points are appended or undone. One request at a
+    // time lets people keep placing points without flooding the route finder.
+    let searching = false;
+    const stopSearch = watch(
+      [legs, measurementMode],
+      async ([next, mode], [previous]) => {
+        const changed = next.findIndex(
+          (leg, index) => leg.start !== previous[index]?.start || leg.end !== previous[index]?.end,
+        );
+        const keep = changed === -1 ? next.length : changed;
+        if (routeResults.value.length > keep)
+          routeResults.value = routeResults.value.slice(0, keep);
+        if (mode !== "terrain" || searching) return;
+
+        searching = true;
+        try {
+          while (!request.signal.aborted && measurementMode.value === "terrain") {
+            const index = routeResults.value.length;
+            const leg = legs.value[index];
+            if (!leg) break;
+            const result = await fetchLeg(leg.start, leg.end);
+            if (request.signal.aborted) break;
+            const current = legs.value[index];
+            if (current?.start === leg.start && current.end === leg.end) {
+              routeResults.value = [...routeResults.value, result];
+            }
+          }
+        } finally {
+          searching = false;
+        }
+      },
+      { flush: "sync" },
+    );
+    const measurementSource = new VectorSource<Feature<Point | LineString>>({ wrapX: false });
+    const lineOutline = new Style({ stroke: new Stroke({ color: "#102531", width: 5 }) });
+    const lineStyle = [
+      lineOutline,
+      new Style({ stroke: new Stroke({ color: "#f0c78c", width: 2, lineDash: [8, 5] }) }),
+    ];
+    const routeStyle = [
+      lineOutline,
+      new Style({ stroke: new Stroke({ color: "#f0c78c", width: 3 }) }),
+    ];
+    const waypointCircle = new CircleStyle({
+      radius: 9,
+      fill: new Fill({ color: "#f0c78c" }),
+      stroke: new Stroke({ color: "#102531", width: 2 }),
+    });
+    canvas.addLayer(
+      new VectorLayer({
+        source: measurementSource,
+        zIndex: 10,
+      }),
+    );
+    const stopDrawing = watch(
+      [measurement, routeResults, measurementMode],
+      ([points, results, mode]) => {
+        measurementSource.clear(true);
+        for (const [index, leg] of legs.value.entries()) {
+          const result = mode === "terrain" ? results[index] : undefined;
+          const route = result?.status === "found" ? result : undefined;
+          const feature = new Feature<Point | LineString>(
+            new LineString(route?.points ?? [leg.start, leg.end]),
+          );
+          feature.setStyle(route ? routeStyle : lineStyle);
+          measurementSource.addFeature(feature);
+        }
+        for (const [index, point] of (points ?? []).entries()) {
+          const feature = new Feature<Point | LineString>(new Point(point));
+          feature.setStyle(
+            new Style({
+              image: waypointCircle,
+              text: new Text({
+                text: String(index + 1),
+                font: "bold 11px sans-serif",
+                fill: new Fill({ color: "#102531" }),
+              }),
+              zIndex: 1,
+            }),
+          );
+          measurementSource.addFeature(feature);
+        }
+      },
+    );
+    request.signal.addEventListener("abort", () => {
+      stopSearch();
+      stopDrawing();
+    });
+  }
   let resourceOverlay: ReturnType<typeof createAtlasResourcesOverlay> | undefined;
   if (terrain && raster && source) {
+    const nearbySource = new VectorSource<Feature<Point | LineString>>({ wrapX: false });
+    canvas.addLayer(new VectorLayer({ source: nearbySource, zIndex: 9 }));
+    const outline = new Style({ stroke: new Stroke({ color: "#102531", width: 5 }) });
+    const nearbyLine = [
+      outline,
+      new Style({ stroke: new Stroke({ color: "#a6f1db", width: 2, lineDash: [7, 4] }) }),
+    ];
+    const nearbyPath = [outline, new Style({ stroke: new Stroke({ color: "#a6f1db", width: 3 }) })];
+    const pin = new CircleStyle({
+      radius: 9,
+      fill: new Fill({ color: "#a6f1db" }),
+      stroke: new Stroke({ color: "#102531", width: 2 }),
+    });
+    const stopNearbyDrawing = watch(
+      [nearbyOrigin, nearbyResults, nearbyLines, nearbyLineTarget],
+      ([origin, nodes, lines, lineTarget]) => {
+        nearbySource.clear(true);
+        if (!origin || !nodes.length) return;
+        const addPin = (point: MeasurementPoint, text: string) => {
+          const feature = new Feature<Point | LineString>(new Point(point));
+          feature.setStyle(
+            new Style({
+              image: pin,
+              text: new Text({
+                text,
+                font: "bold 11px sans-serif",
+                fill: new Fill({ color: "#102531" }),
+              }),
+              zIndex: 1,
+            }),
+          );
+          nearbySource.addFeature(feature);
+        };
+        for (const [index, node] of nodes.entries()) {
+          if (lines !== "none" && (!lineTarget || lineTarget === node.key)) {
+            const path = lines === "terrain" ? node.path : undefined;
+            const feature = new Feature<Point | LineString>(
+              new LineString(path ?? [origin.point, node.point]),
+            );
+            feature.setStyle(path ? nearbyPath : nearbyLine);
+            nearbySource.addFeature(feature);
+          }
+          addPin(node.point, String(index + 1));
+        }
+        addPin(origin.point, "↗");
+      },
+      { immediate: true },
+    );
+    request.signal.addEventListener("abort", stopNearbyDrawing, { once: true });
     refreshTerrainHexes = createTerrainHexOverlay(
       canvas,
       raster,
@@ -929,6 +1222,14 @@ async function load() {
       scale,
     );
     refreshResources = resourceOverlay.refresh;
+    setResourceUpdateScope = connectAtlasResourceUpdates(
+      config.public.api.websocket,
+      request.signal,
+      (changes) => {
+        resourceOverlay.invalidate(changes);
+        invalidateNearbyResources(changes);
+      },
+    );
     setResourceIcons = resourceOverlay.setIcons;
     setResourceIcons(resourceIcons.value);
     setResourceColors = resourceOverlay.setColors;
@@ -1034,6 +1335,7 @@ async function load() {
     }) as WorldMapClaim | undefined;
   };
   canvas.on("click", (event) => {
+    if (measuring.value) return;
     const claim = claimAtPixel(event.pixel);
     if (claim) {
       if (selectedClaim.value?.id === claim.id) dismissClaim();
@@ -1051,6 +1353,10 @@ async function load() {
     if (region) selected.value = region;
   });
   canvas.on("singleclick", (event) => {
+    if (measuring.value) {
+      addMeasurementPoint(event.coordinate);
+      return;
+    }
     if (claimAtPixel(event.pixel)) return;
     const cluster = resourceOverlay?.clusterAtPixel(event.pixel);
     if (!cluster) return;
@@ -1059,6 +1365,7 @@ async function load() {
   });
   // Two quick clicks on a badge toggle its popover, not the map's zoom.
   canvas.on("dblclick", (event) => {
+    if (measuring.value) return false;
     if (claimAtPixel(event.pixel) || resourceOverlay?.clusterAtPixel(event.pixel)) return false;
   });
   const space = schematic ? "grid" : "world";
@@ -1135,6 +1442,7 @@ async function load() {
   playersOverlay?.setShowNames(showPlayerNames.value);
   refreshRoads?.();
   refreshResources?.();
+  updateResourceUpdateScope();
 }
 
 function terrainLayer(data: WorldMapAtlas, projection: Projection, base: string) {
@@ -1294,6 +1602,14 @@ watch(
 );
 watch(showRoads, () => refreshRoads?.());
 watch([showResources, resourceIds], () => refreshResources?.());
+function updateResourceUpdateScope() {
+  setResourceUpdateScope?.(
+    (showResources.value || nearbyOrigin.value) && resourceIds.value.length
+      ? (regionScope.value ?? "")
+      : "none",
+  );
+}
+watch([showResources, resourceIds, regionScope, nearbyOrigin], updateResourceUpdateScope);
 watch([showResources, openLayerOptions, currentHasTerrain], ([enabled, menu, available]) => {
   if (available && (enabled || menu === "resources")) void loadResourceCatalog();
 });
@@ -1376,21 +1692,100 @@ onBeforeUnmount(() => {
         <div
           ref="target"
           tabindex="0"
-          aria-label="Overworld map. Drag to pan. Scroll to zoom. Right-click for sharing options."
+          aria-label="Overworld map. Drag to pan. Scroll to zoom. Right-click for sharing and measurement options."
           class="atlas-map"
+          :class="{ 'atlas-map-measuring': measuring }"
           @contextmenu.capture="captureContextPoint"
           @pointerdown.capture="
             ($event.pointerType === 'touch' || $event.pointerType === 'pen') &&
             captureContextPoint($event)
           "
-          @keydown.esc.stop.prevent="dismissClaim"
+          @keydown.esc.stop.prevent="dismissMapAction"
         />
       </UContextMenu>
       <div v-if="atlas" class="atlas-controls">
+        <button
+          v-if="currentHasTerrain"
+          type="button"
+          title="Measure distance"
+          aria-label="Measure distance"
+          :aria-pressed="measuring"
+          @click="measurement ? togglePointPlacement() : startMeasurement()"
+        >
+          <UIcon name="i-lucide-ruler" />
+        </button>
         <button type="button" title="Zoom in" aria-label="Zoom in" @click="zoomBy(1)">+</button>
         <button type="button" title="Zoom out" aria-label="Zoom out" @click="zoomBy(-1)">−</button>
         <button type="button" title="Fit world" aria-label="Fit world" @click="reset">⌖</button>
       </div>
+      <aside v-if="measurement" class="atlas-measurement" aria-label="Distance measurement">
+        <div class="atlas-measurement-heading">
+          <strong>Measure distance</strong>
+          <button
+            type="button"
+            aria-label="Clear measurement"
+            @click="
+              dismissMapAction();
+              target?.focus({ preventScroll: true });
+            "
+          >
+            ×
+          </button>
+        </div>
+        <label>
+          Mode
+          <select v-model="measurementMode">
+            <option value="terrain">On-foot route</option>
+            <option value="straight">Straight line</option>
+          </select>
+        </label>
+        <p v-if="measuring" role="status">
+          {{
+            measurement.length ? "Click the map to add another point." : "Select the start point."
+          }}
+        </p>
+        <div class="atlas-measurement-actions">
+          <button type="button" @click="togglePointPlacement">
+            {{ measuring ? "Done" : "Add points" }}
+          </button>
+          <button v-if="measurement.length" type="button" @click="undoMeasurementPoint">
+            Undo last point
+          </button>
+        </div>
+        <template v-if="legs.length">
+          <p>{{ formatMeasurementDistance(measurementSummary.distance) }} straight-line total</p>
+          <template v-if="measurementMode === 'terrain'">
+            <p v-if="fullyRouted">
+              {{ formatMeasurementDistance(measurementSummary.routedDistance) }} on foot
+            </p>
+            <p v-if="onFootTime" role="status">
+              <strong>Estimated travel time: {{ onFootTime }}</strong>
+              <span v-if="!fullyRouted">
+                · Dashed legs estimated at straight-line walking pace</span
+              >
+            </p>
+            <p v-if="!fullyRouted" role="status">{{ routeMessage }}</p>
+            <p v-if="fullyRouted" class="atlas-measurement-note">
+              Uses default movement speed and includes climbing and swimming. Paving, obstacles, and
+              speed bonuses are excluded.
+            </p>
+            <p v-else class="atlas-measurement-note">Terrain and detours can add time.</p>
+          </template>
+          <template v-else>
+            <label>
+              Travel speed
+              <input v-model.number="travelSpeed" type="number" min="0.1" step="any" />
+              m/s
+            </label>
+            <p role="status">
+              {{
+                travelTime ? `Estimated time: ${travelTime}` : "Enter a speed greater than zero."
+              }}
+            </p>
+            <p class="atlas-measurement-note">Assumes constant speed and no detours.</p>
+          </template>
+        </template>
+      </aside>
       <div v-if="atlas" class="atlas-north" aria-hidden="true"><span>▲</span>N</div>
       <div v-if="atlas" class="atlas-coordinate">
         <span>{{ selected ? selected.name || `Region ${selected.id}` : "Overworld" }}</span>
@@ -1609,6 +2004,9 @@ onBeforeUnmount(() => {
               />
               <div class="atlas-tier-actions">
                 <span>{{ resourceIds.length }} / {{ MAX_RESOURCE_FILTERS }} selected</span>
+                <button v-if="resourceIds.length" type="button" @click="findNearbyResources()">
+                  Find nearby
+                </button>
                 <button v-if="resourceIds.length" type="button" @click="resourceIds = []">
                   Clear
                 </button>
@@ -1748,7 +2146,12 @@ onBeforeUnmount(() => {
     </div>
 
     <div v-if="atlas" class="atlas-right-tools">
-      <details v-if="currentHasTerrain" name="atlas-menu" class="atlas-menu atlas-monitor-menu">
+      <details
+        v-if="currentHasTerrain"
+        ref="monitorMenu"
+        name="atlas-menu"
+        class="atlas-menu atlas-monitor-menu"
+      >
         <summary class="atlas-menu-button">Monitor</summary>
         <AtlasMonitorPanel
           class="atlas-panel"
@@ -1766,7 +2169,25 @@ onBeforeUnmount(() => {
           @locate="locateTrackedPlayer"
           @player-color="monitor.setPlayerColor"
           @retry="monitor.refreshRosters"
-        />
+        >
+          <template #nearby-resources>
+            <AtlasNearbyResources
+              v-model:lines="nearbyLines"
+              v-model:line-target="nearbyLineTarget"
+              v-model:type="nearbyType"
+              :types="selectedResourceTypes"
+              :players="nearbyPlayers"
+              :origin="nearbyOrigin?.label"
+              :results="nearbyResults"
+              :status="nearbyStatus"
+              :routing="nearbyRouting"
+              @center="findNearbyResources()"
+              @player="findResourcesNearPlayer"
+              @clear="nearbyOrigin = undefined"
+              @locate="locateAtlasPoint($event.point)"
+            />
+          </template>
+        </AtlasMonitorPanel>
       </details>
       <details name="atlas-menu" class="atlas-menu atlas-region-menu">
         <summary class="atlas-menu-button">Regions</summary>
@@ -1934,6 +2355,59 @@ onBeforeUnmount(() => {
 }
 .atlas-map:active {
   cursor: grabbing;
+}
+.atlas-map-measuring {
+  cursor: crosshair;
+}
+.atlas-measurement {
+  position: absolute;
+  right: 3.75rem;
+  bottom: 4.5rem;
+  width: min(16rem, calc(100% - 4.6rem));
+  display: grid;
+  gap: 0.4rem;
+  padding: 0.65rem;
+  border: 1px solid #47616b;
+  border-radius: 0.55rem;
+  background: #102531;
+  font-size: calc(0.8rem * var(--atlas-info-scale));
+}
+.atlas-measurement-heading {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+}
+.atlas-measurement-heading button {
+  padding-inline: 0.35rem;
+  cursor: pointer;
+}
+.atlas-measurement-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+.atlas-measurement-actions button {
+  padding: 0.15rem 0.45rem;
+  border: 1px solid #47616b;
+  border-radius: 0.25rem;
+  cursor: pointer;
+}
+.atlas-measurement-actions button:hover {
+  background: #29434f;
+}
+.atlas-measurement input,
+.atlas-measurement select {
+  padding: 0.15rem 0.3rem;
+  border: 1px solid #47616b;
+  border-radius: 0.25rem;
+  background: #102531;
+}
+.atlas-measurement input {
+  width: 4.75rem;
+}
+.atlas-measurement-note {
+  color: #a9c0c9;
 }
 .atlas-map:focus-visible {
   outline: 2px solid #f0c78c;

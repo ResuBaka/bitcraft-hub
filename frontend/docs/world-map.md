@@ -23,6 +23,19 @@ point, copy the current view, or copy in-game chat coordinates as `(coord=N,E)`.
 Opening a shared link restores its view and saves it locally. The bottom-left
 readout shows the cursor's in-game **N / E** coordinates.
 
+Use the ruler to select points in order, or right-click to add a point. Use
+**Done** to return to regular map clicks, **Add points** to continue, and
+**Undo last point** to remove the last point. The ruler totals all legs.
+**On-foot route** finds a path through the terrain snapshot and
+estimates travel time using BitCraft's base movement speeds and terrain rules
+for climbing and swimming. It does not account for paving, building or resource
+obstacles, mounts, or character speed bonuses. If a long search reaches its
+limit, try a shorter leg. **Straight line** measures directly between the points
+and lets you enter a custom speed. Both modes show distance in big hexes, where
+one big hex is the distance between two adjacent terrain hex centers.
+Dashed legs without a terrain route are estimated in a straight line at
+BitCraft's slower walk speed. Terrain and detours can add time.
+
 On HTTPS or localhost, recent paving, claim-detail, and resource responses
 are cached in the browser. Revisiting the same view can show the saved overlay
 while the API refreshes it. Terrain uses the normal tile cache, and online
@@ -90,12 +103,25 @@ the legend below **Layers** use the same sprites. Sprites are
 served from `NUXT_PUBLIC_ICON_DOMAIN`, like the rest of the site. A colored
 dot is used if a sprite is unavailable. Dense views
 show up to 3,000 nodes, nearest the center first, with a hint in the legend.
-Zoom in to fetch a smaller area. Your selection is saved in the map URL.
+Zoom in to fetch a smaller area. Your selection is saved locally and included in copied map links.
+With resources selected, the map listens for WebSocket notifications in enabled
+regions. A change that matches the displayed resource types and area refreshes
+the current nodes or clusters over HTTP, even while the map is still. The
+previous overlay stays visible while the refresh loads. If the WebSocket is
+unavailable, the map checks for updates periodically.
 Use the swatch next to a selected resource to set or reset its hex color.
+Use **×** or **Clear all** in the legend to remove resource selections.
 Colors apply to dots and cluster badges and are saved only in this browser.
 Use the star next to a resource in the Layers picker to save it to **Monitor →
 Favorites**. Use **Show** there to enable the resource overlay and select it.
 Saving a favorite alone does not select the resource or change the shared link.
+
+With resource types selected, use **Find nearby** in Layers, right-click a
+starting point, or open **Monitor → Nearby resources** to search from the map
+center or a tracked player's current position. The finder lists up to five
+closest nodes within 100 big hexes, with estimated travel times. Use **Map
+lines** to show straight lines or terrain routes to one result or all results.
+Nodes without a terrain route show a labeled straight-line walking estimate.
 
 With API live updates enabled, a dedicated SpacetimeDB subscription for each
 configured region syncs Overworld resources and their locations. Initial
@@ -125,7 +151,8 @@ cargo run --release -- generate-world-map
 
 This one-shot command fetches `world_region_state`, `world_region_name_state`,
 and dimension-1 `terrain_chunk_state` from each configured regional module, then renders the
-terrain into a sparse WebP pyramid. It does not need PostgreSQL. Run it as a
+terrain into a sparse WebP pyramid and a routing file for the same revision.
+Regenerate older snapshots to enable on-foot routing. It does not need PostgreSQL. Run it as a
 separate job when terrain needs refreshing, not on every API restart. A failed
 fetch or render leaves the last published atlas in place. Quality changes apply
 to newly generated tiles.

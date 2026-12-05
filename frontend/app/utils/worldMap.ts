@@ -2,9 +2,10 @@ type WorldExtent = [west: number, south: number, east: number, north: number];
 
 // BitCraftPublic: terrain hex radius 10, row spacing 1.5 radii,
 // 32 x 32 terrain cells per chunk. OpenLayers y is BitCraft z (north).
-export const CHUNK_WIDTH = 32 * 10 * Math.sqrt(3);
+export const LARGE_HEX_WIDTH = 10 * Math.sqrt(3);
+export const CHUNK_WIDTH = 32 * LARGE_HEX_WIDTH;
 export const CHUNK_HEIGHT = 32 * 15;
-export const SMALL_HEX_WIDTH = (10 * Math.sqrt(3)) / 3;
+export const SMALL_HEX_WIDTH = LARGE_HEX_WIDTH / 3;
 export const SMALL_HEX_ROW_HEIGHT = 5;
 
 export interface WorldMapRegion {
@@ -100,6 +101,7 @@ export interface WorldMapLayout {
 
 export interface WorldMapAtlas extends WorldMapLayout {
   version: string;
+  terrainRouting?: boolean;
   extent: WorldExtent;
   tileSize: number;
   resolutions: number[];

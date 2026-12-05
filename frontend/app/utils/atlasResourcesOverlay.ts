@@ -8,6 +8,7 @@ import type { Pixel } from "ol/pixel.js";
 import VectorSource from "ol/source/Vector.js";
 import { Circle as CircleStyle, Fill, Icon, Stroke, Style, Text } from "ol/style.js";
 import type { AtlasFetch } from "./atlasBrowserCache";
+import type { AtlasResourceChange } from "./atlasResourceUpdates";
 import type { AtlasMarkerScale } from "./atlasMarkerScale";
 import {
   atlasResourceColor,
@@ -116,6 +117,7 @@ export function createAtlasResourcesOverlay(
     });
   let selected = new Set<number>();
   const layer = new VectorLayer({
+    className: "ol-layer atlas-resource-nodes",
     source: new VectorSource<Feature<MultiPoint>>({ wrapX: false }),
     visible: false,
     maxResolution: RESOURCE_MAX_RESOLUTION,
@@ -159,6 +161,7 @@ export function createAtlasResourcesOverlay(
     },
   });
   const clusterLayer = new VectorLayer({
+    className: "ol-layer atlas-resource-clusters",
     source: clusterSource,
     visible: false,
     updateWhileAnimating: true,
@@ -180,7 +183,9 @@ export function createAtlasResourcesOverlay(
   let enabledRegions = regions;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let syncTimer: ReturnType<typeof setTimeout> | undefined;
-  let pending: { controller: AbortController; mode: Plan["mode"] } | undefined;
+  let pending: { controller: AbortController; plan: Plan; invalidated: boolean } | undefined;
+  let liveTimer: ReturnType<typeof setTimeout> | undefined;
+  let nextLiveRefreshAt = 0;
   let nextRequestAt = 0;
   let detailCache: Cached | undefined;
   let clusterCache: Cached | undefined;
@@ -289,25 +294,18 @@ export function createAtlasResourcesOverlay(
   function refresh() {
     if (signal.aborted) return;
     const { enabled, ids, disabledRegions } = settings();
-    if (disabledRegions !== currentDisabledRegions) {
+    const regionsChanged = disabledRegions !== currentDisabledRegions;
+    if (regionsChanged) {
       currentDisabledRegions = disabledRegions;
       enabledRegions = regions.filter(({ id }) => !disabledRegions?.has(id));
-      pending?.controller.abort();
-      detailCache = clusterCache = undefined;
-      layer.getSource()?.clear(true);
-      clusterSource.clear(true);
-      layer.setVisible(false);
-      clusterLayer.setVisible(false);
     }
     const idKey = enabled ? ids.join(",") : "";
-    if (idKey !== currentIds) {
+    const selectionChanged = idKey !== currentIds;
+    if (selectionChanged) {
       currentIds = idKey;
       selected = new Set(enabled ? ids : []);
-      layer.changed();
-      pending?.controller.abort();
-      layer.setVisible(false);
-      clusterLayer.setVisible(false);
     }
+    if (regionsChanged || selectionChanged) clearFrames();
     const plan = currentPlan(idKey);
     if (!plan) {
       // While panning outside a covered region the same frame can stay
@@ -329,7 +327,7 @@ export function createAtlasResourcesOverlay(
       (layer.getVisible() || intersects(detailCache.plan.query, plan.visible));
     layer.setVisible(showDetails);
     clusterLayer.setVisible(!showDetails && hasClusters);
-    if (pending?.mode && pending.mode !== plan.mode) pending.controller.abort();
+    if (pending && pending.plan.mode !== plan.mode) pending.controller.abort();
     if (available && cache) {
       setStatus(cache.status);
       if (cache.status === "partial") retryWhenSynced();
@@ -341,7 +339,8 @@ export function createAtlasResourcesOverlay(
       return;
     }
     const controller = new AbortController();
-    pending = { controller, mode: plan.mode };
+    const request = { controller, plan, invalidated: false };
+    pending = request;
     nextRequestAt = Date.now() + 250;
     if (!hasClusters && !hasDetails) setStatus("loading");
     let completed = false;
@@ -388,7 +387,7 @@ export function createAtlasResourcesOverlay(
           );
           detailCache = {
             plan,
-            expires: fresh ? Date.now() + 15_000 : 0,
+            expires: fresh && !request.invalidated ? Date.now() + 15_000 : 0,
             status: data.truncated ? "truncated" : data.nodes.length ? "ready" : "empty",
           };
           if (!fresh) {
@@ -436,7 +435,7 @@ export function createAtlasResourcesOverlay(
           );
           clusterCache = {
             plan,
-            expires: fresh ? Date.now() + 15_000 : 0,
+            expires: fresh && !request.invalidated ? Date.now() + 15_000 : 0,
             status: data.partial ? "partial" : data.clusters.length ? "clusters" : "empty",
           };
           if (!fresh) {
@@ -463,9 +462,67 @@ export function createAtlasResourcesOverlay(
       })
       .finally(() => {
         pending = undefined;
-        if (completed) refresh();
+        if (completed && !request.invalidated) refresh();
+        else if (request.invalidated && !controller.signal.aborted) scheduleLiveRefresh();
         else if (controller.signal.aborted) schedule();
       });
+  }
+
+  function clearFrames() {
+    pending?.controller.abort();
+    detailCache = clusterCache = undefined;
+    layer.getSource()?.clear(true);
+    clusterSource.clear(true);
+    layer.setVisible(false);
+    clusterLayer.setVisible(false);
+  }
+
+  function scheduleLiveRefresh() {
+    if (liveTimer !== undefined || signal.aborted) return;
+    liveTimer = setTimeout(
+      () => {
+        liveTimer = undefined;
+        if (pending) return;
+        nextLiveRefreshAt = Date.now() + 1_000;
+        refresh();
+      },
+      Math.max(150, nextLiveRefreshAt - Date.now()),
+    );
+  }
+
+  function invalidate(changes?: AtlasResourceChange[]) {
+    if (signal.aborted || !settings().enabled) return;
+    const affected = (plan: Plan) => {
+      if (!changes) return true;
+      const { query } = plan;
+      const bounds =
+        plan.mode === "clusters" ? resourceClusterWorldBounds(plan.query, plan.query.level) : query;
+      const ids = query.ids.split(",");
+      const regions = query.regions.split(",");
+      return changes.some(
+        (change) =>
+          !!change &&
+          regions.includes(String(change.region)) &&
+          (change.areas === null ||
+            ids.some((id) => {
+              const area = change.areas?.[id];
+              return (
+                Array.isArray(area) &&
+                intersects(bounds, {
+                  minX: area[0],
+                  minZ: area[1],
+                  maxX: area[2],
+                  maxZ: area[3],
+                })
+              );
+            })),
+      );
+    };
+    if (detailCache && affected(detailCache.plan)) detailCache.expires = 0;
+    if (clusterCache && affected(clusterCache.plan)) clusterCache.expires = 0;
+    if (pending && affected(pending.plan)) pending.invalidated = true;
+    const current = currentPlan(currentIds);
+    if (current && affected(current)) scheduleLiveRefresh();
   }
 
   function clusterAtPixel(pixel: Pixel): ClusterExtent | undefined {
@@ -511,6 +568,7 @@ export function createAtlasResourcesOverlay(
     "abort",
     () => {
       clearTimeout(timer);
+      clearTimeout(liveTimer);
       clearTimeout(syncTimer);
       pending?.controller.abort();
       view.un("change:center", schedule);
@@ -519,5 +577,5 @@ export function createAtlasResourcesOverlay(
     },
     { once: true },
   );
-  return { refresh, clusterAtPixel, zoomToCluster, setIcons, setColors };
+  return { refresh, invalidate, clusterAtPixel, zoomToCluster, setIcons, setColors };
 }

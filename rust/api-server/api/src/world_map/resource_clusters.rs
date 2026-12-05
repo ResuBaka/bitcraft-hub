@@ -1,4 +1,5 @@
 use super::resource_sync::Changes;
+use super::resource_updates::Change;
 use entity::shared::Region;
 use sea_orm::{
     ConnectionTrait, DatabaseTransaction, DbBackend, FromQueryResult, Statement,
@@ -64,7 +65,7 @@ fn sample(resource: Option<i32>, position: Option<(i32, i32)>) -> Option<(Bin, i
     ))
 }
 
-fn apply_changes(entry: Entry, changes: &Changes, deltas: &mut Deltas) {
+fn apply_changes(entry: Entry, changes: &Changes, deltas: &mut Deltas) -> [Option<(Bin, i64, i64)>; 2] {
     let id = entry.entity_id as u64;
     let old_position = entry.x.zip(entry.z);
     let old = sample(entry.resource_id, old_position);
@@ -77,7 +78,7 @@ fn apply_changes(entry: Entry, changes: &Changes, deltas: &mut Deltas) {
         changes.locations.get(&id).copied().unwrap_or(old_position),
     );
     if old == new {
-        return;
+        return [None, None];
     }
     if let Some((bin, x2, z)) = old {
         let delta = deltas.entry(bin).or_default();
@@ -91,6 +92,7 @@ fn apply_changes(entry: Entry, changes: &Changes, deltas: &mut Deltas) {
         delta.x2 += x2;
         delta.z += z;
     }
+    [old, new]
 }
 
 // Read just the changed rows before the projection writes. The same transaction
@@ -99,7 +101,7 @@ pub(super) async fn deltas(
     txn: &DatabaseTransaction,
     region: Region,
     changes: &Changes,
-) -> Result<Deltas, sea_orm::DbErr> {
+) -> Result<(Deltas, Change), sea_orm::DbErr> {
     let ids: Vec<i64> = changes
         .resources
         .keys()
@@ -110,6 +112,12 @@ pub(super) async fn deltas(
         .map(|id| id as i64)
         .collect();
     let mut deltas = Deltas::new();
+    let mut notice = Change::new(region);
+    let mut update = |entry| {
+        for ((resource, _, _), x2, z) in apply_changes(entry, changes, &mut deltas).into_iter().flatten() {
+            notice.add_point(resource, (x2 / 2) as i32, z as i32);
+        }
+    };
     for batch in ids.chunks(BATCH) {
         let rows = Entry::find_by_statement(Statement::from_sql_and_values(
             DbBackend::Postgres,
@@ -122,23 +130,19 @@ pub(super) async fn deltas(
         let mut unseen: HashSet<_> = batch.iter().copied().collect();
         for entry in rows {
             unseen.remove(&entry.entity_id);
-            apply_changes(entry, changes, &mut deltas);
+            update(entry);
         }
         for entity_id in unseen {
-            apply_changes(
-                Entry {
+            update(Entry {
                     entity_id,
                     resource_id: None,
                     x: None,
                     z: None,
-                },
-                changes,
-                &mut deltas,
-            );
+                });
         }
     }
     deltas.retain(|_, delta| delta.count != 0 || delta.x2 != 0 || delta.z != 0);
-    Ok(deltas)
+    Ok((deltas, notice))
 }
 
 pub(super) async fn write(

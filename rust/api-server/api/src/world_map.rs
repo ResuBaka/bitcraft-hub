@@ -2,13 +2,15 @@
 mod raster;
 mod resource_clusters;
 pub(super) mod resource_sync;
+pub(super) mod resource_updates;
 pub(super) mod resources;
+mod routing;
 
 use crate::config::Config;
 use anyhow::{Context, Result, ensure};
 use axum::{
-    Router,
-    extract::Path as RoutePath,
+    Json, Router,
+    extract::{Path as RoutePath, Query},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
@@ -26,7 +28,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::sync::oneshot;
+use tokio::sync::{Semaphore, oneshot};
 
 fn is_terrain_version(version: &str) -> bool {
     version.len() == 16 && version.bytes().all(|c| c.is_ascii_hexdigit())
@@ -80,10 +82,48 @@ where
 {
     let directory = Arc::new(directory);
     let manifest = directory.join("index.json");
+    let route_directory = Arc::clone(&directory);
+    let route_workers = Arc::new(Semaphore::new(2));
     Router::new()
         .route(
             "/world-map/index.json",
             get(move || serve(manifest.clone(), "application/json", "no-cache")),
+        )
+        .route(
+            "/world-map/{version}/route",
+            get(
+                move |RoutePath(version): RoutePath<String>,
+                      Query(endpoints): Query<routing::Endpoints>| {
+                    let directory = Arc::clone(&route_directory);
+                    let workers = Arc::clone(&route_workers);
+                    async move {
+                        if !is_terrain_version(&version) {
+                            return StatusCode::NOT_FOUND.into_response();
+                        }
+                        if !endpoints.valid() {
+                            return StatusCode::BAD_REQUEST.into_response();
+                        }
+                        let Ok(permit) = workers.try_acquire_owned() else {
+                            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                        };
+                        let result = tokio::task::spawn_blocking(move || {
+                            let _permit = permit;
+                            routing::find(&directory.join(version), endpoints)
+                        })
+                        .await;
+                        match result {
+                            Ok(Ok(route)) => Json(route).into_response(),
+                            Ok(Err(error)) if error.kind() == ErrorKind::NotFound => {
+                                StatusCode::NOT_FOUND.into_response()
+                            }
+                            error => {
+                                tracing::error!(?error, "Could not calculate atlas route");
+                                StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                            }
+                        }
+                    }
+                },
+            ),
         )
         .route(
             "/world-map/{version}/{z}/{x}/{filename}",

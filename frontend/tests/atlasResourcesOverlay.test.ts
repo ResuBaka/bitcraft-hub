@@ -10,6 +10,60 @@ import { atlasResourceColor, type AtlasResourcesResponse } from "../app/utils/at
 import { createAtlasResourcesOverlay } from "../app/utils/atlasResourcesOverlay";
 import { smallHexCenter } from "../app/utils/worldMap";
 
+test("matching live changes refresh a stationary resource view and keep its previous frame until ready", async () => {
+  const view = new View({ center: smallHexCenter(100, 100), resolution: 2 });
+  const layers = new Collection<VectorLayer>();
+  const map = Object.assign(new Observable(), {
+    getLayers: () => layers,
+    getView: () => view,
+    getSize: () => [120, 120],
+  }) as unknown as OlMap;
+  const controller = new AbortController();
+  const loaded = Promise.withResolvers<void>();
+  const requested = Promise.withResolvers<void>();
+  const response = Promise.withResolvers<AtlasResourcesResponse>();
+  let requests = 0;
+  const { refresh, invalidate } = createAtlasResourcesOverlay(
+    map,
+    0,
+    [{ id: 7, x: 0, z: 0, width: 20, height: 20, chunks: 1 }],
+    controller.signal,
+    () => ({ enabled: true, ids: [12] }),
+    (status) => {
+      if (status === "ready") loaded.resolve();
+    },
+    async () => {
+      if (++requests === 1) return { nodes: [[100, 100, 12]], truncated: false };
+      requested.resolve();
+      return response.promise;
+    },
+    async () => ({ clusters: [], partial: false }),
+  );
+  try {
+    refresh();
+    await loaded.promise;
+    const layer = layers.item(0);
+    const first = layer.getSource();
+    invalidate([
+      { region: 8, areas: null },
+      { region: 7, areas: { 99: [100, 100, 100, 100], 12: [900, 900, 900, 900] } },
+    ]);
+    await Bun.sleep(300);
+    expect(requests).toBe(1);
+    invalidate([{ region: 7, areas: { 12: [100, 100, 100, 100] } }]);
+    await requested.promise;
+    expect(layer.getSource()).toBe(first);
+    expect(layer.getVisible()).toBe(true);
+    const replaced = Promise.withResolvers<void>();
+    layer.once("change:source", () => replaced.resolve());
+    response.resolve({ nodes: [], truncated: false });
+    await replaced.promise;
+    expect(layer.getSource()!.getFeatures()).toHaveLength(0);
+  } finally {
+    controller.abort();
+  }
+});
+
 test("close-up resource nodes stay visible while a pan fetches the next area", async () => {
   const view = new View({ center: smallHexCenter(100, 100), resolution: 8 });
   const layers = new Collection<VectorLayer>();
@@ -25,13 +79,14 @@ test("close-up resource nodes stay visible while a pan fetches the next area", a
   const panResponse = Promise.withResolvers<AtlasResourcesResponse>();
   let detailRequests = 0;
   let enabled = true;
+  let ids = [12];
   const scale = createAtlasMarkerScale(1);
   const { refresh, setColors } = createAtlasResourcesOverlay(
     map,
     0,
     [{ id: 7, x: 0, z: 0, width: 20, height: 20, chunks: 1 }],
     controller.signal,
-    () => ({ enabled, ids: [12] }),
+    () => ({ enabled, ids }),
     (status) => {
       if (status === "clusters") clustersReady.resolve();
       if (status === "ready") detailReady.resolve();
@@ -89,6 +144,13 @@ test("close-up resource nodes stay visible while a pan fetches the next area", a
     expect(detail!.getVisible()).toBe(true);
     expect(detail!.getSource()).not.toBe(firstFrame);
     expect(detail!.getSource()!.getFeatures()).toHaveLength(1);
+
+    ids = [];
+    refresh();
+    expect(detail!.getSource()!.getFeatures()).toHaveLength(0);
+    expect(clusters!.getSource()!.getFeatures()).toHaveLength(0);
+    expect(detail!.getVisible()).toBe(false);
+    expect(clusters!.getVisible()).toBe(false);
 
     enabled = false;
     refresh();

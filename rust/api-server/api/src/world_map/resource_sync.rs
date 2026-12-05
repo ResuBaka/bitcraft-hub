@@ -1,6 +1,7 @@
 //! Dedicated regional subscriptions for the resource projection. The main
 //! location worker never sees these large snapshots or their live updates.
 use super::resource_clusters;
+use super::resource_updates::{CHANNEL, Change};
 use crate::{AppState, config::Config};
 use anyhow::{Context, Result, ensure};
 use entity::shared::Region;
@@ -380,6 +381,13 @@ async fn replace_snapshot(
         sqlx::query(sql).bind(region).execute(&mut *txn).await?;
     }
     let cleanup_ms = prune_ms + phase_ms();
+    if let Some(payload) = Change::whole(region).payload()? {
+        sqlx::query("SELECT pg_notify($1, $2)")
+            .bind(CHANNEL)
+            .bind(payload)
+            .execute(&mut *txn)
+            .await?;
+    }
     txn.commit().await?;
     let commit_ms = phase_ms();
     Ok(SnapshotTimings {
@@ -416,7 +424,7 @@ async fn flush(db: &DatabaseConnection, region: Region, changes: Changes) -> Res
     removed.sort_unstable();
     removed.dedup();
     let txn = db.begin().await?;
-    let cluster_deltas = resource_clusters::deltas(&txn, region, &changes).await?;
+    let (cluster_deltas, notice) = resource_clusters::deltas(&txn, region, &changes).await?;
     write_resources(&txn, region, changes.resources.into_iter()).await?;
     write_locations(&txn, region, changes.locations.into_iter()).await?;
     for ids in removed.chunks(WRITE_BATCH) {
@@ -429,6 +437,13 @@ async fn flush(db: &DatabaseConnection, region: Region, changes: Changes) -> Res
         .await?;
     }
     resource_clusters::write(&txn, region, cluster_deltas).await?;
+    if let Some(payload) = notice.payload()? {
+        txn.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT pg_notify($1, $2)",
+            [CHANNEL.into(), payload.into()],
+        )).await?;
+    }
     txn.commit().await?;
     Ok(())
 }
@@ -687,10 +702,15 @@ mod tests {
                     .bind(x).fetch_optional(pool)
             };
             assert_eq!(base_count(6).await?, Some(COPY_ROWS as i32));
+            let mut listener = sqlx::postgres::PgListener::connect_with(admin.get_postgres_connection_pool()).await?;
+            listener.listen(CHANNEL).await?;
             flush(&db, 7, Changes {
                 resources: HashMap::from([(100, None)]),
                  locations: HashMap::from([(100, None), (101, Some((48, 400))), (102, Some((301, 401)))]),
             }).await?;
+            let notice = tokio::time::timeout(Duration::from_secs(2), listener.recv()).await??;
+            assert_eq!(serde_json::from_str::<serde_json::Value>(notice.payload())?,
+                serde_json::json!({"region": 7, "areas": {"12": [48, 400, 301, 401]}}));
             assert_eq!(base_count(6).await?, Some(COPY_ROWS as i32 - 2));
              assert_eq!(base_count(1).await?, Some(1));
              assert_eq!(sqlx::query_as::<_, (i64, i64)>("SELECT sum_x2, sum_z FROM atlas_resource_cluster
@@ -774,7 +794,7 @@ mod tests {
             .append_query_results([
                 Vec::<std::collections::BTreeMap<String, sea_orm::Value>>::new(),
             ])
-            .append_exec_results((0..5).map(|_| MockExecResult::default()))
+            .append_exec_results((0..6).map(|_| MockExecResult::default()))
             .into_connection();
         flush(
             &db,
@@ -800,5 +820,6 @@ mod tests {
             "{log}"
         );
         assert!(log.contains("COMMIT"), "{log}");
+        assert!(log.contains("SELECT pg_notify"), "{log}");
     }
 }

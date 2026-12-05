@@ -8,11 +8,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const CHUNK: i32 = 32;
-const CELLS: usize = (CHUNK * CHUNK) as usize;
+pub(super) const CHUNK: i32 = 32;
+pub(super) const CELLS: usize = (CHUNK * CHUNK) as usize;
+pub(super) const CHUNK_LIMIT: i32 = 1000;
 const TILE: u32 = 512;
-const HEX_X: f64 = 10.0 * 1.732_050_807_568_877_2;
-const HEX_Z: f64 = 15.0;
+pub(super) const HEX_X: f64 = 10.0 * 1.732_050_807_568_877_2;
+pub(super) const HEX_Z: f64 = 15.0;
 pub(super) const MAX_ZOOM: u8 = 10;
 // In-game ocean color, not the charcoal fog-of-war.
 const OCEAN: [u8; 3] = [0x28, 0x2f, 0x41];
@@ -43,7 +44,7 @@ const BIOMES: [[u8; 3]; 19] = [
     OCEAN,              // Uncharted Ocean
 ];
 
-type Coord = (i32, i32);
+pub(super) type Coord = (i32, i32);
 type TileCoord = (u32, u32);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,8 +74,8 @@ impl Layout {
                 && height > 0
                 && origin.0 >= 0
                 && origin.1 >= 0
-                && origin.0 + width * side <= 1000
-                && origin.1 + height * side <= 1000,
+                && origin.0 + width * side <= CHUNK_LIMIT
+                && origin.1 + height * side <= CHUNK_LIMIT,
             "World exceeds the Overworld chunk coordinate bounds"
         );
         Ok(Self {
@@ -136,12 +137,14 @@ pub(super) struct Manifest {
     resolutions: Vec<f64>,
     tiles: Vec<Vec<u32>>,
     regions: Vec<Region>,
+    terrain_routing: bool,
 }
 
-struct Chunk {
+pub(super) struct Chunk {
     biomes: Vec<u8>,
-    elevations: Vec<i16>,
-    water: Vec<i16>,
+    pub(super) elevations: Vec<i16>,
+    pub(super) water: Vec<i16>,
+    pub(super) water_types: Vec<u8>,
 }
 
 #[derive(Default)]
@@ -191,7 +194,8 @@ impl World {
             ensure!(
                 chunk.biomes.len() == CELLS
                     && chunk.elevations.len() == CELLS
-                    && chunk.water_levels.len() == CELLS,
+                    && chunk.water_levels.len() == CELLS
+                    && chunk.water_body_types.len() == CELLS,
                 "Terrain chunk ({x}, {z}) does not contain {CELLS} cells"
             );
             let row = Chunk {
@@ -202,6 +206,7 @@ impl World {
                     .collect(),
                 elevations: chunk.elevations,
                 water: chunk.water_levels,
+                water_types: chunk.water_body_types,
             };
             ensure!(
                 self.chunks.insert((x, z), row).is_none(),
@@ -249,6 +254,7 @@ impl World {
         let regions = (1..=(layout.side * layout.side) as u8)
             .map(|id| layout.region(id, self.regions.get(&id)))
             .collect();
+        super::routing::write_terrain(root, &self.chunks)?;
         let colors = ColorWorld::from_world(self, layout);
         let mut children = candidates
             .into_par_iter()
@@ -323,6 +329,7 @@ impl World {
             resolutions,
             tiles,
             regions,
+            terrain_routing: true,
         })
     }
 }
@@ -469,7 +476,7 @@ fn feather_water(
 }
 
 // BitCraft's cube rounding followed by the large-hex odd-row offset.
-fn offset_cell(x: f64, r: f64) -> Coord {
+pub(super) fn offset_cell(x: f64, r: f64) -> Coord {
     let q = x / HEX_X - r / 2.;
     let s = -q - r;
     let (mut qi, mut ri, si) = (q.round(), r.round(), s.round());
@@ -479,7 +486,7 @@ fn offset_cell(x: f64, r: f64) -> Coord {
     } else if dr > ds {
         ri = -qi - si;
     }
-    (qi as i32 + ri as i32 / 2, ri as i32)
+    (qi as i32 + (ri as i32).div_euclid(2), ri as i32)
 }
 
 fn raster_tile(
@@ -579,6 +586,7 @@ mod tests {
                     biomes: vec![1; CELLS],
                     elevations: vec![elevation; CELLS],
                     water: vec![0; CELLS],
+                    water_types: vec![0; CELLS],
                 },
             );
         }
@@ -629,6 +637,7 @@ mod tests {
                         biomes: vec![1; CELLS],
                         elevations: vec![0; CELLS],
                         water,
+                        water_types: vec![1; CELLS],
                     },
                 );
             }
@@ -667,10 +676,18 @@ mod tests {
         assert_eq!(feather_water(water, edges, diagonals, 31, 0), water);
     }
 
-    #[test]
-    fn builds_a_sparse_pyramid_from_a_terrain_chunk() {
-        let root =
+    #[tokio::test]
+    async fn builds_tiles_and_serves_a_route_from_the_same_snapshot() {
+        use axum::{
+            body::{Body, to_bytes},
+            http::{Request, StatusCode},
+        };
+        use tower::ServiceExt;
+
+        let directory =
             std::env::temp_dir().join(format!("bitcraft-map-test-{:016x}", rand::random::<u64>()));
+        let version = "0000000000000001";
+        let root = directory.join(version);
         let mut world = World::default();
         world
             .insert(
@@ -685,13 +702,14 @@ mod tests {
                     elevations: vec![10; CELLS],
                     water_levels: vec![0; CELLS],
                     biome_density: vec![],
-                    water_body_types: vec![],
+                    water_body_types: vec![0; CELLS],
                     zoning_types: vec![],
                     original_elevations: vec![],
                 }],
             )
             .unwrap();
-        let manifest = world.build(&root, "test".into(), 78).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        let manifest = world.build(&root, version.into(), 78).unwrap();
         assert_eq!(manifest.regions[6].chunks, 1);
         assert!(manifest.regions[6].active);
         assert_eq!(manifest.regions[6].name.as_deref(), Some("Test region"));
@@ -711,6 +729,24 @@ mod tests {
         };
         assert!(distance(image.get_pixel(0, 0)) <= 4);
         assert!(image.pixels().any(|p| distance(p) > 16));
-        std::fs::remove_dir_all(root).unwrap();
+        let query = format!(
+            "/world-map/{version}/route?x={}&z={}&to_x={}&to_z={}",
+            64. * HEX_X,
+            64. * HEX_Z,
+            66. * HEX_X,
+            64. * HEX_Z
+        );
+        let app = super::super::routes::<()>(directory.clone());
+        let response = app
+            .oneshot(Request::builder().uri(query).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 2048).await.unwrap();
+        let route: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(route["status"], "found");
+        assert!((route["distance"].as_f64().unwrap() - 2. * HEX_X).abs() < 1e-8);
+        assert_eq!(route["points"].as_array().unwrap().len(), 2);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }
