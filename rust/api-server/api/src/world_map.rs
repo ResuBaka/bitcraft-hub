@@ -5,6 +5,7 @@ pub(super) mod resource_sync;
 pub(super) mod resource_updates;
 pub(super) mod resources;
 mod routing;
+pub(crate) use routing::{PlannerTerrain, planner_terrain};
 
 use crate::config::Config;
 use anyhow::{Context, Result, ensure};

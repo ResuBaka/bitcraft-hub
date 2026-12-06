@@ -3,6 +3,8 @@ import { editCodeKey, type PlanAction, type PlanChange } from "~/utils/claimPlan
 
 import { translateChange, type PlanGrid, type LiveLayer } from "~/utils/claimLayers";
 
+import type { SelectionMove } from "~/utils/claimSelection";
+
 export type PlanRole = "owner" | "legacy" | "edit" | "view";
 interface PlanPage extends PlanGrid {
   role: PlanRole;
@@ -60,6 +62,7 @@ export function useClaimPlan(id: string) {
   });
   const ready = ref(false);
   const saving = ref(false);
+  const moving = ref(false);
   const syncError = ref("");
   const editError = ref("");
   const editor = useStorage("claim-planner:editor", requestId());
@@ -301,9 +304,60 @@ export function useClaimPlan(id: string) {
     }
   }
 
+  // The server expands a move (and its Undo/Redo) into one atomic batch. Wait
+  // for its authoritative revisions instead of previewing a partial move.
+  async function submitGroup(
+    action:
+      | SelectionMove
+      | { type: "rotate"; revisions: number[] }
+      | Extract<PlanAction, { revision: number }>,
+  ) {
+    if (saving.value || !canEdit.value || !ready.value || syncError.value || !author.value.trim())
+      return;
+    saving.value = moving.value = true;
+    editError.value = "";
+    const request = requestId();
+    try {
+      const revision = await $fetch<number>(path, {
+        baseURL,
+        headers: authHeaders.value,
+        method: "POST",
+        retry: 1,
+        retryStatusCodes: [408, 500, 502, 503, 504],
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]),
+        body: {
+          grid_version: grid.value.grid_version,
+          request_id: request,
+          editor: editor.value,
+          author: author.value.trim(),
+          action,
+        },
+      });
+      await syncAfterWrite();
+      return revision;
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      await syncAfterWrite();
+      const saved = confirmed.value.find((c) => c.request_id === request);
+      if (saved) return saved.revision;
+      const message = (error as { data?: unknown }).data;
+      editError.value =
+        typeof message === "string"
+          ? message
+          : "Could not confirm the selection edit. Check the plan history.";
+    } finally {
+      saving.value = moving.value = false;
+    }
+  }
+
   function submit(action: PlanAction): Promise<number | undefined> {
-    if (!canEdit.value || !ready.value || syncError.value || !author.value.trim())
+    if (moving.value || !canEdit.value || !ready.value || syncError.value || !author.value.trim())
       return Promise.resolve(undefined);
+    if (
+      (action.type === "revert" || action.type === "redo") &&
+      changes.value.find((c) => c.revision === action.revision)?.move_group
+    )
+      return submitGroup(action);
     const revision = --temporary;
     const preview: PlanChange = {
       revision,
@@ -399,6 +453,8 @@ export function useClaimPlan(id: string) {
     checkingCode,
     codeError,
     saving,
+    moving,
+    submitGroup,
     syncError,
     editError,
     submit,

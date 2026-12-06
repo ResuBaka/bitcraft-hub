@@ -1,4 +1,10 @@
-import { hexKey, type PlanChange, type PlanCell } from "./claimPlanner";
+import {
+  PLAN_FIELDS,
+  type PlanField,
+  hexKey,
+  type PlanChange,
+  type PlanCell,
+} from "./claimPlanner";
 
 export interface PlanGrid {
   grid_x: number;
@@ -49,7 +55,11 @@ function signature(id: number | string, direction: number, x: number, z: number,
   );
 }
 
-export function projectLiveClaim(snapshot: ClaimSnapshot, grid: PlanGrid) {
+export function projectLiveClaim(
+  snapshot: ClaimSnapshot,
+  grid: PlanGrid,
+  fields: readonly PlanField[] = PLAN_FIELDS,
+) {
   const cells = new Map<string, PlanCell>();
   const marks = new Map<string, ComparisonCell>();
   const dx = snapshot.left - grid.grid_x,
@@ -73,12 +83,14 @@ export function projectLiveClaim(snapshot: ClaimSnapshot, grid: PlanGrid) {
     reverts: null,
   };
   const claim: PlanChange = { ...base, kind: "claim", value: "claimed" };
-  for (const i of snapshot.claimed) put(index(i), claim);
-  for (const [value, indices] of Object.entries(snapshot.paving)) {
-    const paving: PlanChange = { ...base, kind: "tile", value };
-    for (const i of indices) put(index(i), paving);
-  }
+  if (fields.includes("claim")) for (const i of snapshot.claimed) put(index(i), claim);
+  if (fields.includes("tile"))
+    for (const [value, indices] of Object.entries(snapshot.paving)) {
+      const paving: PlanChange = { ...base, kind: "tile", value };
+      for (const i of indices) put(index(i), paving);
+    }
   const buildings = new Set<string>();
+  if (!fields.includes("building")) return { cells, marks, buildings, cols: grid.cols };
   for (const b of snapshot.buildings) {
     const anchor = index(b.anchor),
       x = anchor % grid.cols,
@@ -108,15 +120,16 @@ export function projectLiveClaim(snapshot: ClaimSnapshot, grid: PlanGrid) {
 export function compareClaim(
   live: ReturnType<typeof projectLiveClaim>,
   planned: Map<string, PlanCell>,
+  compareBuildings = true,
 ) {
-  const marks = new Map(live.marks);
+  const marks = new Map(compareBuildings ? live.marks : undefined);
   const cells = new Map(live.cells);
   const matches = new Map<PlanChange, boolean>();
   for (const [k, cell] of planned) {
     const base = live.cells.get(k);
     cells.set(k, base ? { ...base, ...cell } : cell);
     const b = cell.building;
-    if (!b?.value) continue;
+    if (!compareBuildings || !b?.value) continue;
     let match = matches.get(b);
     if (match === undefined) {
       const sig = signature(

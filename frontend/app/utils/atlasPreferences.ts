@@ -2,7 +2,12 @@ import { normalizeAtlasResourceColor, type AtlasResourceColors } from "./atlasRe
 
 export const ATLAS_PREFERENCES_KEY = "bitcraft-atlas-preferences-v1";
 export const ATLAS_DISPLAY_SIZE = { min: 75, max: 175, step: 5, default: 100 } as const;
-export const ATLAS_SATURATION = { min: 100, max: 400, step: 5, default: 100 } as const;
+export const ATLAS_SATURATION = { min: 0, max: 400, step: 5, default: 100 } as const;
+
+export const ATLAS_SATURATION_CONTROLS = [
+  { key: "terrainSaturation", label: "Terrain saturation", range: ATLAS_SATURATION },
+  { key: "pavingSaturation", label: "Paving saturation", range: ATLAS_SATURATION },
+] as const;
 
 export function atlasDisplaySize(value: unknown) {
   const { min, max, step } = ATLAS_DISPLAY_SIZE;
@@ -97,8 +102,7 @@ export function readAtlasPreferences(raw: string | null): AtlasPreferences {
 }
 
 function readSaturation(value: unknown, legacy: unknown) {
-  const { min, max, step } = ATLAS_SATURATION;
-  if (typeof value !== "number" || !Number.isFinite(value))
-    return legacy === true ? 155 : ATLAS_SATURATION.default;
+  const { min, max, step, default: baseline } = ATLAS_SATURATION;
+  if (typeof value !== "number" || !Number.isFinite(value)) return legacy === true ? 155 : baseline;
   return Math.min(max, Math.max(min, Math.round(value / step) * step));
 }

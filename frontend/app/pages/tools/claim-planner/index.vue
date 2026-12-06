@@ -45,6 +45,7 @@ const fromClaim =
   typeof query.claim === "string" && /^\d+$/.test(query.claim) ? query.claim : undefined;
 const selected = ref<string | undefined>(fromClaim);
 const importing = ref(false);
+const separateLayers = useClaimImportFields();
 const importError = ref("");
 async function importClaim() {
   if (!selected.value || importing.value) return;
@@ -56,6 +57,7 @@ async function importClaim() {
       {
         baseURL,
         method: "POST",
+        body: { separate_layers: separateLayers.value },
         retry: 0,
       },
     );
@@ -143,6 +145,7 @@ async function createPlan() {
             buildings. Buildings keep their occupied hexes and orientation.
           </p>
           <ClaimPlannerClaimPicker v-model="selected" />
+          <ClaimPlannerImportLayers v-model="separateLayers" />
           <UButton type="submit" icon="i-lucide-import" :loading="importing" :disabled="!selected"
             >Import as new plan</UButton
           >

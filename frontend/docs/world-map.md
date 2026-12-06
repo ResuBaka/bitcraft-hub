@@ -52,8 +52,8 @@ Under **Settings → Map display**, use **Icon size** for markers on the map onl
 and **Info size** for region labels, coordinates, legend text, and
 claim details. Both sliders range from 75% to 175% and reset independently to
 100%. These preferences are saved only in the browser and do not change the camera.
-Use **Terrain saturation** and **Paving saturation** to boost their colors
-independently from 100% (original colors) to 400%.
+Use **Terrain saturation** and **Paving saturation** to adjust how vivid each
+layer looks. Both run from 0% (grayscale) to 400%, with the original colors at 100%.
 
 The **Claims** row opens a side menu for claim borders, claim banks, regional
 banks, markets, waystones, and tier markers. Its checkbox remains the master

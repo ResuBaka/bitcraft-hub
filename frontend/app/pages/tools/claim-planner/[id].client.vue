@@ -1,16 +1,27 @@
 <script setup lang="ts">
-import { useMediaQuery } from "@vueuse/core";
+import { atlasColorSaturation } from "~/utils/atlasSaturation";
+import { ATLAS_SATURATION_CONTROLS } from "~/utils/atlasPreferences";
+import { terrainDescription, TERRAIN_COLORS } from "~/utils/claimTerrain";
+import { useLocalStorage, useMediaQuery } from "@vueuse/core";
+import {
+  buildingKey,
+  movableSelection,
+  emptySelection,
+  inspectSelection,
+  pickSelection,
+} from "~/utils/claimSelection";
 import { maxBoardZoom, minBoardZoom } from "~/utils/claimBrush";
 import {
   hexKey,
   buildingCells,
   shortcutTargets,
   canToggleChange,
+  PLAN_FIELDS,
+  type PlanField,
   type PlanAppearance,
   projectPlan,
   visiblePlanCells,
   type PlanChange,
-  type PlanField,
 } from "~/utils/claimPlanner";
 import { PAVING_TEXTURE_COLORS } from "~/utils/pavingColors";
 import { PAVING_TILE_DETAILS } from "~/utils/pavingPreviewCatalog";
@@ -44,6 +55,8 @@ const {
   unlocking,
   unlockError,
   saving,
+  moving,
+  submitGroup,
   syncError,
   editError,
   submit,
@@ -55,8 +68,54 @@ useSeoMeta({
 });
 
 const plan = computed(() => projectPlan(changes.value, cols.value, parts.value));
-const activeLayer = ref(0);
-const hidden = ref(new Set<number>());
+const {
+  field,
+  bigHex,
+  showBuildings,
+  showTerrain,
+  showSurroundingPaving,
+  tilesOnly,
+  addToSelection,
+  pan,
+  erase,
+  track,
+  tile,
+  buildingChoice,
+  rotation,
+} = useClaimPlannerSettings();
+const planKey = `claim-planner:view:${id}:`;
+const selecting = useLocalStorage(planKey + "selecting", false);
+const terrainClaim = useLocalStorage(planKey + "terrain-claim", "");
+const useBigHex = computed(() => bigHex.value && field.value !== "building" && !selecting.value);
+const apiPath = `/api/bitcraft/claim-plans/${encodeURIComponent(id)}`;
+const {
+  result: terrainResult,
+  paving: surroundingPaving,
+  surroundings,
+  terrain,
+  message: terrainMessage,
+  loading: terrainLoading,
+  retry: reloadTerrain,
+} = useClaimTerrain(
+  apiPath,
+  ready,
+  grid,
+  computed(() => plan.value.layers.size),
+  authHeaders,
+  {
+    needsAlignment: useBigHex,
+    enabled: showTerrain,
+    showPaving: showSurroundingPaving,
+    choice: terrainClaim,
+  },
+);
+const brushOrigin = computed(() => {
+  const data = terrainResult.value;
+  if (!useBigHex.value || data?.grid_version !== grid.value.grid_version) return;
+  return data.board_origin ?? ([grid.value.grid_x, grid.value.grid_z] as [number, number]);
+});
+const activeLayer = useLocalStorage(planKey + "active-layer", 0);
+const hidden = useLocalStorage(planKey + "hidden-layers", new Set<number>());
 const invisible = computed(() => {
   const all = new Set(hidden.value);
   for (const [child, parent] of Object.entries(parts.value)) {
@@ -64,7 +123,42 @@ const invisible = computed(() => {
   }
   return all;
 });
-const design = computed(() => visiblePlanCells(plan.value, invisible.value));
+const hiddenFields = useLocalStorage<Partial<Record<number, PlanField[]>>>(
+  planKey + "hidden-fields",
+  {},
+);
+const layerFieldLabels = { tile: "Paving", building: "Buildings", claim: "Claim tiles" };
+function canShowField(layer: number, field: PlanField) {
+  const parent = parts.value[layer];
+  return (
+    !invisible.value.has(layer) &&
+    (field !== "building" || showBuildings.value) &&
+    (parent === undefined || !hiddenFields.value[parent]?.includes(field))
+  );
+}
+const layerFields = computed(() => {
+  const visible = new Map<number, PlanField[]>();
+  for (const layer of plan.value.layers.keys())
+    visible.set(
+      layer,
+      PLAN_FIELDS.filter(
+        (field) => canShowField(layer, field) && !hiddenFields.value[layer]?.includes(field),
+      ),
+    );
+  return visible;
+});
+function fieldsForLayer(layer: number) {
+  return layerFields.value.get(layer) ?? [];
+}
+function toggleField(layer: number, field: PlanField) {
+  const hidden = hiddenFields.value[layer] ?? [];
+  hiddenFields.value = {
+    ...hiddenFields.value,
+    [layer]: hidden.includes(field) ? hidden.filter((f) => f !== field) : [...hidden, field],
+  };
+}
+const brushVisible = computed(() => fieldsForLayer(activeLayer.value).includes(field.value));
+const design = computed(() => visiblePlanCells(plan.value, invisible.value, fieldsForLayer));
 const {
   selected: reference,
   snapshot: actual,
@@ -76,16 +170,21 @@ const {
   sync,
   authHeaders,
 );
-const liveOnly = ref(false);
-watch(reference, () => {
-  liveOnly.value = false;
-});
+const preferLiveOnly = useLocalStorage(planKey + "live-only", false);
+const liveOnly = computed(() => reference.value !== null && preferLiveOnly.value);
 const liveIds = computed(() => new Set(live.value.map((l) => l.layer)));
 const liveLayout = computed(() =>
-  actual.value ? projectLiveClaim(actual.value, grid.value) : undefined,
+  actual.value && reference.value !== null
+    ? projectLiveClaim(actual.value, grid.value, fieldsForLayer(reference.value))
+    : undefined,
+);
+const compareBuildings = computed(
+  () => reference.value !== null && fieldsForLayer(reference.value).includes("building"),
 );
 const comparison = computed(() =>
-  liveLayout.value && !liveOnly.value ? compareClaim(liveLayout.value, design.value) : undefined,
+  liveLayout.value && !liveOnly.value
+    ? compareClaim(liveLayout.value, design.value, compareBuildings.value)
+    : undefined,
 );
 const cells = computed(
   () =>
@@ -93,11 +192,163 @@ const cells = computed(
     (liveOnly.value ? liveLayout.value?.cells : undefined) ??
     design.value,
 );
+
+const selection = shallowRef(emptySelection());
+const board = useTemplateRef("plannerBoard");
+const stone = computed(() => {
+  const pos = terrainResult.value?.claim_stone,
+    margin = surroundings.value?.margin;
+  if (!pos || !margin) return;
+  const [x, z] = pos;
+  if (x >= -margin && x < cols.value + margin && z >= -margin && z < rows.value + margin)
+    return pos;
+});
+// Enter a claim's terrain view at its stone, but leave the camera alone on refresh.
+let centeredClaim: string | null = null;
+watch(
+  [stone, board, showTerrain],
+  async ([position, planner, enabled]) => {
+    if (!enabled) centeredClaim = null;
+    const claim = terrainResult.value?.claim;
+    if (!position || !planner || !claim || centeredClaim === claim || planner.isInteracting())
+      return;
+    centeredClaim = claim;
+    await nextTick();
+    if (stone.value === position) planner.centerOnCell(position);
+  },
+  { flush: "post" },
+);
+
+const inspected = computed(() => inspectSelection(selection.value, cells.value, grid.value));
+const moveSource = computed(() =>
+  movableSelection(selection.value, inspected.value.buildings, cells.value, grid.value),
+);
+const movingSelection = shallowRef<ReturnType<typeof movableSelection>>();
+const rotatableBuildings = computed(() =>
+  [...inspected.value.buildings.values()].filter(
+    (b) => b.revision > 0 && b.building_id != null && b.direction != null,
+  ),
+);
+async function rotateSelectedBuildings() {
+  if (
+    !selecting.value ||
+    locked.value ||
+    saving.value ||
+    liveOnly.value ||
+    movingSelection.value ||
+    !rotatableBuildings.value.length
+  )
+    return;
+  const tiles = selection.value.tiles;
+  const revision = await submitGroup({
+    type: "rotate",
+    revisions: rotatableBuildings.value.map((b) => b.revision),
+  });
+  if (revision === undefined || !selecting.value || tiles !== selection.value.tiles) return;
+  const buildings = new Set(selection.value.buildings);
+  for (const c of changes.value) {
+    if (c.move_group === revision && c.kind === "building" && c.value)
+      buildings.add(buildingKey(c, grid.value));
+  }
+  selection.value = { tiles, buildings };
+}
+function startMove() {
+  if (locked.value || saving.value || liveOnly.value || moveSource.value.anchor === undefined)
+    return;
+  pan.value = false;
+  movingSelection.value = moveSource.value;
+  editError.value = "";
+}
+async function placeMove(from: number, to: number) {
+  const source = movingSelection.value ?? moveSource.value;
+  if (source.anchor === undefined || locked.value || saving.value || liveOnly.value || from === to)
+    return;
+  movingSelection.value = source;
+  const revision = await submitGroup({ type: "move", from, to, items: source.items });
+  if (revision === undefined || !selecting.value || movingSelection.value !== source) return;
+  const next = emptySelection();
+  for (const c of changes.value) {
+    if (c.move_group !== revision || !c.value) continue;
+    if (c.kind === "building") next.buildings.add(buildingKey(c, grid.value));
+    else
+      for (const i of c.cells ?? [])
+        next.tiles.add(
+          `${(i % cols.value) + grid.value.grid_x},${Math.floor(i / cols.value) + grid.value.grid_z}`,
+        );
+  }
+  selection.value = next;
+  movingSelection.value = undefined;
+}
+watch(
+  [() => grid.value.grid_version, () => [...hidden.value], hiddenFields, showBuildings, canEdit],
+  () => {
+    movingSelection.value = undefined;
+  },
+);
+function clearSelection() {
+  movingSelection.value = undefined;
+  selection.value = emptySelection();
+}
+function pick(indices: number[], extend: boolean) {
+  selection.value = pickSelection(
+    selection.value,
+    cells.value,
+    grid.value,
+    indices,
+    extend || addToSelection.value,
+    tilesOnly.value,
+  );
+}
+watch(inspected, ({ buildings }) => {
+  if (buildings.size !== selection.value.buildings.size) {
+    selection.value = { tiles: selection.value.tiles, buildings: new Set(buildings.keys()) };
+  }
+});
+watch([reference, liveOnly], clearSelection);
+const selectionCount = computed(() => {
+  const b = inspected.value.buildings.size,
+    t = selection.value.tiles.size;
+  return (
+    [b && `${b} building${b === 1 ? "" : "s"}`, t && `${t} tile${t === 1 ? "" : "s"}`]
+      .filter(Boolean)
+      .join(" · ") || "Nothing selected"
+  );
+});
+const selectionDetails = computed(() => {
+  const { buildings, firstTile } = inspected.value;
+  if (buildings.size === 1 && !selection.value.tiles.size) {
+    const b = buildings.values().next().value!;
+    return [
+      b.value,
+      b.revision === 0 ? "Live claim" : plan.value.layers.get(b.layer),
+      `${b.cells?.length ?? 1} occupied`,
+      b.direction != null && `${Math.floor(b.direction / 2) * 60}°`,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+  }
+  if (!buildings.size && selection.value.tiles.size === 1 && firstTile !== undefined) {
+    const key = hexKey(firstTile, cols.value),
+      cell = cells.value.get(key);
+    const nearby = surroundingPaving.value?.get(firstTile);
+    const tile = cell?.tile?.value ?? nearby;
+    return [
+      `Hex (${key})`,
+      terrainDescription(terrain.value, firstTile),
+      tile ? (PAVING_TILE_DETAILS.get(Number(tile))?.name ?? `Paving #${tile}`) : "Unpaved",
+      nearby && !cell?.tile?.value && "Surrounding paving",
+      cell?.claim?.value && "Claimed",
+    ]
+      .filter(Boolean)
+      .join(" · ");
+  }
+  return "";
+});
 const selectedClaim = ref<string>();
-const track = ref(false);
+const separateLayers = useClaimImportFields();
 const attaching = ref(false);
 const growing = ref(false);
-const apiPath = `/api/bitcraft/claim-plans/${encodeURIComponent(id)}`;
+
 async function grow(x: number, z: number) {
   if (!canEdit.value || growing.value || syncError.value) return;
   growing.value = true;
@@ -134,6 +385,7 @@ async function attach() {
       body: {
         claim: selectedClaim.value,
         live: liveLayer,
+        separate_layers: liveLayer ? [] : separateLayers.value,
         author: author.value,
         request_id: Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-"),
       },
@@ -151,12 +403,12 @@ async function attach() {
   }
 }
 const newLayer = ref("");
-const field = ref<PlanField>("tile");
-const erase = ref(false);
-const tile = ref("1");
 const marker = ref("");
 const historyLimit = ref(30);
-const history = computed(() => changes.value.slice(-historyLimit.value).reverse());
+const historyEvents = computed(() =>
+  changes.value.filter((c) => !c.move_group || c.revision === c.move_group),
+);
+const history = computed(() => historyEvents.value.slice(-historyLimit.value).reverse());
 const layerNames = computed(
   () =>
     new Map([
@@ -168,12 +420,36 @@ const layerNames = computed(
 );
 const fieldNames = { tile: "Paving", claim: "Claim", building: "Building" };
 const palette = usePavingPalette();
+const displayPreferences = useAtlasPreferences();
+const terrainStyle = computed(() => {
+  const factor = displayPreferences.terrainSaturation / 100;
+  return {
+    fills: {
+      Land: atlasColorSaturation(TERRAIN_COLORS.Land, factor),
+      Shallows: atlasColorSaturation(TERRAIN_COLORS.Shallows, factor),
+      Water: atlasColorSaturation(TERRAIN_COLORS.Water, factor),
+    },
+    ripple: atlasColorSaturation("rgba(228,250,255,.32)", factor),
+  };
+});
+const pavingStyle = computed(() => {
+  const factor = displayPreferences.pavingSaturation / 100;
+  const colors = new Map<number, string>();
+  for (const [id, base] of Object.entries({ ...PAVING_TEXTURE_COLORS, ...palette.value })) {
+    if (base) colors.set(Number(id), atlasColorSaturation(base, factor));
+  }
+  const fallback = atlasColorSaturation("#887c68", factor);
+  return {
+    fill: (id: number) => colors.get(id) ?? fallback,
+    seam: atlasColorSaturation("rgba(24,18,14,.23)", factor),
+  };
+});
 const paving = computed(() =>
   Array.from(PAVING_TILE_DETAILS, ([id, details]) => ({
     value: String(id),
     label: details.name,
     tier: details.tier,
-    color: palette.value[id] ?? PAVING_TEXTURE_COLORS[id] ?? "#887c68",
+    color: pavingStyle.value.fill(id),
   })),
 );
 const tools = [
@@ -182,8 +458,6 @@ const tools = [
   { field: "building", label: "Building", icon: "i-lucide-house" },
 ] as const;
 const api = useRuntimeConfig().public.api.base;
-const buildingChoice = ref<string>();
-const rotation = ref(0);
 const {
   data: catalog,
   execute: loadCatalog,
@@ -208,9 +482,13 @@ const buildingOptions = computed(() => [
 const description = computed(() =>
   catalog.value?.find((b) => String(b.id) === buildingChoice.value),
 );
-watch(field, (value) => {
-  if (value === "building" && !catalog.value) void loadCatalog();
-});
+watch(
+  field,
+  (value) => {
+    if (value === "building" && !catalog.value) void loadCatalog();
+  },
+  { immediate: true },
+);
 const {
   data: shape,
   execute: loadShape,
@@ -224,9 +502,13 @@ const {
   watch: false,
   server: false,
 });
-watch(buildingChoice, (choice) => {
-  if (choice && choice !== "custom") void loadShape();
-});
+watch(
+  buildingChoice,
+  (choice) => {
+    if (choice && choice !== "custom") void loadShape();
+  },
+  { immediate: true },
+);
 const offsets = computed(() =>
   shape.value && shape.value.id === description.value?.id
     ? shape.value.rotations[rotation.value]
@@ -239,7 +521,7 @@ const canPlaceBuilding = computed(
   () => buildingName.value && (buildingChoice.value === "custom" || offsets.value),
 );
 const locked = computed(
-  () => !canEdit.value || !ready.value || !!syncError.value || !author.value.trim(),
+  () => moving.value || !canEdit.value || !ready.value || !!syncError.value || !author.value.trim(),
 );
 const password = ref("");
 const codeInput = ref("");
@@ -249,10 +531,30 @@ watch(canEdit, (allowed) => {
 watch(ready, (value) => {
   if (value) password.value = "";
 });
-const zoom = ref(1);
-const pan = ref(false);
+const savedZoom = useLocalStorage(planKey + "zoom", 1);
+const zoom = computed({
+  get: () =>
+    Math.min(
+      maxBoardZoom(cols.value, rows.value),
+      Math.max(
+        minBoardZoom(cols.value, rows.value),
+        Number.isFinite(savedZoom.value) ? savedZoom.value : 1,
+      ),
+    ),
+  set: (value: number) => {
+    savedZoom.value = value;
+  },
+});
 const wide = useMediaQuery("(min-width: 48rem)");
-const toolsOpen = ref(wide.value);
+const desktopTools = useLocalStorage("claim-planner:tools-wide", true);
+const mobileTools = useLocalStorage("claim-planner:tools-narrow", false);
+const toolsOpen = computed({
+  get: () => (wide.value ? desktopTools.value : mobileTools.value),
+  set: (open: boolean) => {
+    if (wide.value) desktopTools.value = open;
+    else mobileTools.value = open;
+  },
+});
 function returnToBoard(value: string) {
   if (!wide.value && value !== "custom") toolsOpen.value = false;
 }
@@ -262,26 +564,41 @@ const panels = [
   { id: "plan", label: "Plan details", icon: "i-lucide-info" },
 ] as const;
 type Panel = (typeof panels)[number]["id"];
-const panel = ref<Panel | null>(null);
+const panel = useLocalStorage<Panel | "">(planKey + "panel", "");
 
+function toggleSelect() {
+  selecting.value = !selecting.value;
+  if (selecting.value) {
+    pan.value = false;
+    if (!wide.value) {
+      toolsOpen.value = false;
+      panel.value = "";
+    }
+  } else {
+    clearSelection();
+  }
+}
 function toggleTools() {
   toolsOpen.value = !toolsOpen.value;
-  if (toolsOpen.value && !wide.value) panel.value = null;
+  if (toolsOpen.value && !wide.value) panel.value = "";
 }
 function togglePanel(id: Panel) {
-  panel.value = panel.value === id ? null : id;
+  panel.value = panel.value === id ? "" : id;
   if (panel.value && !wide.value) toolsOpen.value = false;
 }
-watch(wide, (isWide) => {
-  if (!isWide && panel.value) toolsOpen.value = false;
-});
-
 watch(
-  () => plan.value.layers,
-  (layers) => {
-    if (!layers.has(activeLayer.value)) selectLayer(0);
+  wide,
+  (isWide) => {
+    if (!isWide && panel.value) toolsOpen.value = false;
   },
+  { immediate: true },
 );
+
+watch([ready, () => plan.value.layers, canEdit], ([loaded, layers, editable]) => {
+  if (!loaded || !editable) return;
+  if (!layers.has(activeLayer.value) || liveIds.value.has(activeLayer.value)) selectLayer(0);
+  else if (invisible.value.has(activeLayer.value)) selectLayer(activeLayer.value);
+});
 
 function selectLayer(layer: number) {
   const parent = parts.value[layer];
@@ -317,27 +634,53 @@ function shortcut(redo: boolean) {
 }
 
 function keydown(event: KeyboardEvent) {
-  if (
-    event.defaultPrevented ||
-    event.isComposing ||
-    event.altKey ||
-    !(event.ctrlKey || event.metaKey)
-  )
-    return;
+  if (event.defaultPrevented || event.isComposing || event.altKey) return;
+  const key = event.key.toLowerCase();
+  const modified = event.ctrlKey || event.metaKey;
+  const rotate = key === "r" && !modified;
+  const leavePlacement = key === "escape" && !modified;
+  if (!rotate && !leavePlacement && !modified) return;
+  const ignoreTarget =
+    rotate || leavePlacement
+      ? "input, textarea, select, [role=textbox], [role=listbox], [role=option], [role=menu], [role=dialog], [role=combobox][aria-expanded=true]"
+      : "textarea, [role=textbox], input:not([type]), input:is([type=text], [type=search], [type=email], [type=url], [type=password], [type=number], [type=tel])";
   if (
     event
       .composedPath()
-      .some(
-        (el) =>
-          el instanceof HTMLElement &&
-          (el.isContentEditable ||
-            el.matches(
-              "textarea, [role=textbox], input:not([type]), input:is([type=text], [type=search], [type=email], [type=url], [type=password], [type=number], [type=tel])",
-            )),
-      )
+      .some((el) => el instanceof HTMLElement && (el.isContentEditable || el.matches(ignoreTarget)))
   )
     return;
-  const key = event.key.toLowerCase();
+  if (leavePlacement) {
+    if (event.repeat || !ready.value || !canEdit.value || selecting.value) return;
+    event.preventDefault();
+    toggleSelect();
+    board.value?.focus();
+    return;
+  }
+  if (rotate) {
+    if (
+      event.repeat ||
+      locked.value ||
+      liveOnly.value ||
+      movingSelection.value ||
+      board.value?.isInteracting()
+    )
+      return;
+    if (selecting.value && rotatableBuildings.value.length && !saving.value) {
+      event.preventDefault();
+      void rotateSelectedBuildings();
+    } else if (
+      !selecting.value &&
+      brushVisible.value &&
+      field.value === "building" &&
+      !erase.value &&
+      description.value
+    ) {
+      event.preventDefault();
+      rotation.value = (rotation.value + 1) % 6;
+    }
+    return;
+  }
   if (key !== "z" && key !== "y") return;
   event.preventDefault();
   shortcut(key === "y" || event.shiftKey);
@@ -370,9 +713,11 @@ function beginStroke() {
 function preview(index: number): PlanAppearance {
   const key = hexKey(index, cols.value);
   const cell: PlanAppearance = { ...cells.value.get(key) };
-  delete cell[stroke.field];
+  const liveField = liveLayout.value?.cells.get(key)?.[stroke.field];
+  if (liveField) cell[stroke.field] = liveField;
+  else delete cell[stroke.field];
   for (const layer of plan.value.layers.keys()) {
-    if (invisible.value.has(layer)) continue;
+    if (!fieldsForLayer(layer).includes(stroke.field)) continue;
     const value =
       layer === stroke.layer
         ? stroke.value
@@ -419,6 +764,7 @@ function paint(indices: number[]) {
     return;
   }
   const { layer, field, value, plan } = stroke;
+  if (!fieldsForLayer(layer).includes(field)) return;
   const anchor = indices[0];
   if (anchor === undefined) return;
   let building;
@@ -448,6 +794,14 @@ function paint(indices: number[]) {
     void submit({ type: "brush", layer, field, value, cells, building });
 }
 function describe(change: PlanChange) {
+  if (change.move_group) {
+    if (change.reverts !== null)
+      return change.redo ? "Restored selection edit" : "Undid selection edit";
+    const placed = changes.value.find((c) => c.move_group === change.move_group && c.value);
+    return change.kind === "building" && placed?.x === change.x && placed.z === change.z
+      ? "Rotated selected buildings"
+      : "Moved selection";
+  }
   if (change.reverts !== null)
     return `${change.redo ? "Restored" : "Undid"} edit ${change.reverts < 0 ? "(saving)" : "#" + change.reverts}`;
   if (change.kind === "delete_layer")
@@ -486,23 +840,52 @@ function describe(change: PlanChange) {
     </div>
     <template v-else>
       <ClaimPlannerBoard
+        ref="plannerBoard"
         :cells="cells"
+        :terrain="terrain"
+        :surroundings="surroundings"
+        :viewing-terrain="showTerrain"
+        :terrain-style="terrainStyle"
+        :paving-style="pavingStyle"
+        :surrounding-paving="surroundingPaving"
         :cols="cols"
         :grid-x="grid.grid_x"
         :grid-z="grid.grid_z"
-        :comparison="liveOnly ? undefined : comparison?.marks"
+        :comparison="showBuildings && !liveOnly ? comparison?.marks : undefined"
+        :selecting="selecting"
+        :highlighted="inspected.indices"
+        :move-source="movingSelection"
+        :drag-source="
+          selecting && !locked && !saving && !liveOnly && !addToSelection ? moveSource : undefined
+        "
+        @move-selection="placeMove"
+        @cancel-move="movingSelection = undefined"
+        @pick="pick"
+        @clear-selection="clearSelection"
         @near-edge="grow"
         :rows="rows"
         :building-preview="
-          canEdit && !liveOnly && field === 'building' && (erase || canPlaceBuilding)
+          !selecting &&
+          canEdit &&
+          !liveOnly &&
+          brushVisible &&
+          field === 'building' &&
+          (erase || canPlaceBuilding)
             ? footprintAt
             : undefined
         "
-        :disabled="locked || liveOnly || (!erase && field === 'building' && !canPlaceBuilding)"
+        :disabled="
+          locked ||
+          liveOnly ||
+          (useBigHex && !brushOrigin) ||
+          !brushVisible ||
+          (field === 'building' && !erase && !canPlaceBuilding)
+        "
+        :big-hex-origin="brushOrigin"
         :drag="field !== 'building'"
         :preview="preview"
         v-model:zoom="zoom"
-        :pan="pan || !canEdit"
+        :pan="pan || (!canEdit && !selecting)"
         @start="beginStroke"
         @stroke="paint"
       />
@@ -518,9 +901,30 @@ function describe(change: PlanChange) {
             @click="toggleTools"
             >Tools</UButton
           >
+          <UButton
+            icon="i-lucide-mouse-pointer-2"
+            aria-label="Select mode"
+            title="Select mode"
+            :color="selecting ? 'primary' : 'neutral'"
+            :variant="selecting ? 'soft' : 'ghost'"
+            :aria-pressed="selecting"
+            @click="toggleSelect"
+            ><span class="hidden sm:inline">Select</span></UButton
+          >
         </div>
         <div v-show="toolsOpen" id="planner-tools" class="planner-panel w-64 space-y-4">
-          <fieldset v-if="canEdit" class="space-y-3">
+          <fieldset v-if="selecting" class="space-y-2">
+            <legend class="mb-1 font-semibold">Selection</legend>
+            <UCheckbox v-model="tilesOnly" label="Select tiles beneath buildings" />
+            <p class="text-xs text-muted">
+              Click a hex or drag a box. Shift-click or turn on Multi-select to add or remove
+              individual picks. Escape clears the selection.
+              <template v-if="canEdit && !liveOnly"
+                >Drag selected items to move them, or choose Move selection.</template
+              >
+            </p>
+          </fieldset>
+          <fieldset v-else-if="canEdit" class="space-y-3">
             <legend class="mb-1 font-semibold">Placement</legend>
             <div role="group" aria-label="Placement tool" class="grid grid-cols-3 gap-1">
               <UButton
@@ -536,6 +940,18 @@ function describe(change: PlanChange) {
                 >{{ tool.label }}</UButton
               >
             </div>
+            <UCheckbox
+              v-if="field !== 'building'"
+              v-model="bigHex"
+              label="Big hex brush"
+              description="Paint the center and six surrounding tiles. Shared corner tiles stay unchanged."
+            />
+            <p v-if="useBigHex && !brushOrigin" role="status" class="text-xs text-muted">
+              {{ terrainMessage || "Aligning big hexes…" }}
+              <UButton v-if="terrainMessage" size="xs" variant="link" @click="reloadTerrain"
+                >Retry</UButton
+              >
+            </p>
             <UCheckbox v-model="erase" label="Erase selected type" />
             <ClaimPlannerPlacementPicker
               v-if="field === 'tile' && !erase"
@@ -567,7 +983,7 @@ function describe(change: PlanChange) {
               />
               <UFormField
                 v-if="description"
-                label="Rotation"
+                label="Rotation (R)"
                 :description="
                   offsets
                     ? `${offsets.cells.length} occupied · ${offsets.perimeter.length} clearance hexes`
@@ -588,14 +1004,69 @@ function describe(change: PlanChange) {
             </template>
           </fieldset>
 
-          <p v-if="canEdit" class="text-xs text-muted">
-            Move near a board edge to add room in that direction.
+          <p v-if="canEdit && !selecting" class="text-xs text-muted">
+            {{
+              showTerrain
+                ? "The area outside the board is read-only. Paint at a board edge to add editing room."
+                : "Move near a board edge to add room in that direction."
+            }}
           </p>
-          <p v-if="canEdit" class="text-xs text-muted">
+          <p v-if="canEdit && !selecting" class="text-xs text-muted">
             Editing layer: <strong>{{ plan.layers.get(activeLayer) }}</strong>
           </p>
           <fieldset class="space-y-2 border-t border-default pt-2">
             <legend class="pr-2 text-sm font-semibold">View</legend>
+            <UCheckbox v-model="showBuildings" label="Show buildings" />
+            <UCheckbox v-model="showTerrain" label="Natural terrain" />
+            <div v-if="showTerrain" class="space-y-1 text-xs text-muted">
+              <UButton
+                v-if="stone"
+                size="xs"
+                variant="subtle"
+                icon="i-lucide-crosshair"
+                @click="board?.centerOnCell(stone)"
+                >Center on claim stone</UButton
+              >
+              <UCheckbox v-model="showSurroundingPaving" label="Surrounding paving" />
+              <p v-if="showSurroundingPaving">
+                Shows roads and farm paving outside the selected claim.
+              </p>
+              <UFormField
+                v-if="terrainResult && terrainResult.sources.length > 1"
+                label="Terrain claim"
+              >
+                <USelect
+                  :model-value="terrainResult.claim ?? undefined"
+                  :items="terrainResult.sources"
+                  value-key="id"
+                  label-key="name"
+                  class="w-full"
+                  @update:model-value="terrainClaim = $event"
+                />
+              </UFormField>
+              <p v-if="terrainLoading" role="status">Loading atlas terrain…</p>
+              <p v-else-if="terrainMessage" role="status">
+                {{ terrainMessage }}
+                <UButton size="xs" variant="link" @click="reloadTerrain">Retry</UButton>
+              </p>
+              <template v-if="terrain">
+                <div class="flex flex-wrap gap-2">
+                  <span
+                    v-for="(color, label) in terrainStyle.fills"
+                    :key="label"
+                    class="inline-flex items-center gap-1"
+                  >
+                    <span class="size-3 rounded-sm" :style="{ backgroundColor: color }" />{{
+                      label
+                    }}
+                  </span>
+                </div>
+                <p>
+                  Atlas snapshot beneath paving and buildings. Point at a hex for elevation and
+                  water depth.
+                </p>
+              </template>
+            </div>
             <label class="flex items-center gap-2 text-sm"
               >Zoom
               <input
@@ -610,16 +1081,53 @@ function describe(change: PlanChange) {
                 >{{ Math.round(zoom * 100) }}%</span
               >
             </label>
-            <UCheckbox v-if="canEdit" v-model="pan" label="Touch pan" />
+            <div
+              v-for="{ key, label, range } in ATLAS_SATURATION_CONTROLS"
+              :key="key"
+              class="space-y-1"
+            >
+              <div class="flex items-center justify-between gap-2 text-sm">
+                <label :for="`planner-${key}`">{{ label }}</label>
+                <span class="text-xs tabular-nums" aria-hidden="true"
+                  >{{ displayPreferences[key] }}%</span
+                >
+              </div>
+              <div class="flex items-center gap-2">
+                <input
+                  :id="`planner-${key}`"
+                  v-model.number="displayPreferences[key]"
+                  class="min-w-0 flex-1"
+                  type="range"
+                  :min="range.min"
+                  :max="range.max"
+                  :step="range.step"
+                  :aria-valuetext="`${displayPreferences[key]}%`"
+                />
+                <UButton
+                  size="xs"
+                  variant="link"
+                  color="neutral"
+                  :aria-label="`Reset ${label.toLowerCase()}`"
+                  :disabled="displayPreferences[key] === range.default"
+                  @click="displayPreferences[key] = range.default"
+                  >Reset</UButton
+                >
+              </div>
+            </div>
+            <UCheckbox v-if="canEdit || selecting" v-model="pan" label="Touch pan" />
           </fieldset>
-          <p v-if="canEdit" class="text-xs text-muted">
+          <p v-if="canEdit && !selecting" class="text-xs text-muted">
             {{
-              field === "building"
-                ? "Click to place the outlined footprint, or erase a building by clicking any occupied hex."
-                : "Drag to brush across hexes. One stroke is one edit."
+              field === "building" && !showBuildings
+                ? "Turn on Show buildings to place or erase buildings."
+                : !brushVisible
+                  ? `Show ${layerFieldLabels[field]} in Layers to edit it on this layer.`
+                  : field === "building"
+                    ? "Click to place the outlined footprint, or erase a building by clicking any occupied hex."
+                    : "Drag to brush across hexes. One stroke is one edit."
             }}
             Use the wheel to zoom and drag with the middle mouse button to pan. Use arrow keys and
-            Enter to place with the keyboard.
+            Enter to place with the keyboard. Press Escape to switch to Select mode.
           </p>
         </div>
       </aside>
@@ -669,58 +1177,76 @@ function describe(change: PlanChange) {
                 {{
                   canEdit ? "Select a layer to edit." : "Show or hide layers to explore the plan."
                 }}
-                Newer design layers appear on top.
+                Use the checkboxes to show paving, buildings, or claim tiles independently. Newer
+                design layers appear on top.
               </p>
               <div
                 v-for="[layer, label] in Array.from(plan.layers).reverse()"
                 :key="layer"
-                class="flex items-center justify-between gap-2 py-1"
+                class="space-y-1 py-1"
               >
-                <label class="flex min-w-0 items-center gap-2">
-                  <input
-                    v-if="canEdit && !liveIds.has(layer)"
-                    type="radio"
-                    name="active-layer"
-                    :checked="activeLayer === layer"
-                    @change="selectLayer(layer)"
-                  />
-                  <span class="truncate"
-                    >{{ parts[layer] ? plan.layers.get(parts[layer]!) + " / " : "" }}{{ label
-                    }}{{ liveIds.has(layer) ? " · Live" : "" }}</span
+                <div class="flex items-center justify-between gap-2">
+                  <label class="flex min-w-0 items-center gap-2">
+                    <input
+                      v-if="canEdit && !liveIds.has(layer)"
+                      type="radio"
+                      name="active-layer"
+                      :checked="activeLayer === layer"
+                      @change="selectLayer(layer)"
+                    />
+                    <span class="truncate"
+                      >{{ parts[layer] ? plan.layers.get(parts[layer]!) + " / " : "" }}{{ label
+                      }}{{ liveIds.has(layer) ? " · Live" : "" }}</span
+                    >
+                  </label>
+                  <UButton
+                    v-if="liveIds.has(layer)"
+                    size="xs"
+                    variant="ghost"
+                    :aria-pressed="reference === layer"
+                    @click="reference = reference === layer ? null : layer"
+                    >{{ reference === layer ? "Hide live" : "Compare" }}</UButton
                   >
-                </label>
-                <UButton
-                  v-if="liveIds.has(layer)"
-                  size="xs"
-                  variant="ghost"
-                  :aria-pressed="reference === layer"
-                  @click="reference = reference === layer ? null : layer"
-                  >{{ reference === layer ? "Hide live" : "Compare" }}</UButton
+                  <UButton
+                    v-else
+                    size="xs"
+                    color="neutral"
+                    variant="ghost"
+                    :icon="invisible.has(layer) ? 'i-lucide-eye-off' : 'i-lucide-eye'"
+                    :disabled="
+                      (canEdit && (layer === activeLayer || parts[activeLayer] === layer)) ||
+                      (parts[layer] !== undefined && invisible.has(parts[layer]!))
+                    "
+                    :aria-label="`${hidden.has(layer) ? 'Show' : 'Hide'} ${label}`"
+                    @click="toggleLayer(layer)"
+                  />
+                  <UButton
+                    v-if="canEdit && layer !== 0"
+                    size="xs"
+                    color="error"
+                    variant="ghost"
+                    icon="i-lucide-trash-2"
+                    :aria-label="`Delete ${label}`"
+                    :title="`Delete ${label}`"
+                    :disabled="locked || layer < 0"
+                    @click="deleteLayer(layer, label)"
+                  />
+                </div>
+                <div
+                  role="group"
+                  :aria-label="`Visible contents of ${label}`"
+                  class="flex flex-wrap gap-x-3 gap-y-1 pl-1"
                 >
-                <UButton
-                  v-else
-                  size="xs"
-                  color="neutral"
-                  variant="ghost"
-                  :icon="invisible.has(layer) ? 'i-lucide-eye-off' : 'i-lucide-eye'"
-                  :disabled="
-                    (canEdit && (layer === activeLayer || parts[activeLayer] === layer)) ||
-                    (parts[layer] !== undefined && invisible.has(parts[layer]!))
-                  "
-                  :aria-label="`${hidden.has(layer) ? 'Show' : 'Hide'} ${label}`"
-                  @click="toggleLayer(layer)"
-                />
-                <UButton
-                  v-if="canEdit && layer !== 0"
-                  size="xs"
-                  color="error"
-                  variant="ghost"
-                  icon="i-lucide-trash-2"
-                  :aria-label="`Delete ${label}`"
-                  :title="`Delete ${label}`"
-                  :disabled="locked || layer < 0"
-                  @click="deleteLayer(layer, label)"
-                />
+                  <UCheckbox
+                    v-for="kind in PLAN_FIELDS"
+                    :key="kind"
+                    size="xs"
+                    :label="layerFieldLabels[kind]"
+                    :model-value="fieldsForLayer(layer).includes(kind)"
+                    :disabled="!canShowField(layer, kind)"
+                    @update:model-value="toggleField(layer, kind)"
+                  />
+                </div>
               </div>
               <form v-if="canEdit" class="mt-2 flex gap-1" @submit.prevent="addLayer">
                 <UInput
@@ -735,8 +1261,8 @@ function describe(change: PlanChange) {
             </fieldset>
             <div v-if="reference !== null" class="space-y-1 text-xs">
               <strong>{{ liveStatus }}</strong>
-              <UCheckbox v-model="liveOnly" label="Show live layout only" />
-              <p v-if="!liveOnly">
+              <UCheckbox v-model="preferLiveOnly" label="Show live layout only" />
+              <p v-if="!liveOnly && compareBuildings">
                 Building outlines: <span class="text-green-500">green = correct</span>,
                 <span class="text-amber-500">amber = planned only</span>,
                 <span class="text-sky-500">blue = live only</span>,
@@ -752,6 +1278,7 @@ function describe(change: PlanChange) {
               <strong>Import a claim layer</strong>
               <ClaimPlannerClaimPicker v-model="selectedClaim" />
               <UCheckbox v-model="track" label="Track live layout (read-only)" />
+              <ClaimPlannerImportLayers v-if="!track" v-model="separateLayers" />
               <UButton
                 type="submit"
                 :disabled="locked || !selectedClaim || attaching"
@@ -808,7 +1335,7 @@ function describe(change: PlanChange) {
               </li>
             </ol>
             <UButton
-              v-if="history.length < changes.length"
+              v-if="history.length < historyEvents.length"
               variant="subtle"
               class="mt-2"
               @click="historyLimit += 30"
@@ -872,6 +1399,61 @@ function describe(change: PlanChange) {
           {{ role === "view" ? "Read-only · " : ""
           }}{{ syncError || (saving ? "Saving edit…" : "Synced") }}
         </p>
+        <div v-if="selecting" class="mt-1 space-y-1">
+          <div aria-live="polite">
+            <p class="text-sm font-semibold">{{ selectionCount }}</p>
+            <p v-if="selectionDetails" class="text-xs">{{ selectionDetails }}</p>
+          </div>
+          <p v-if="movingSelection" class="text-xs">
+            Click a destination or drag the selection. Arrow keys and Enter also place it. Escape
+            cancels.
+          </p>
+          <div class="pointer-events-auto flex flex-wrap gap-1">
+            <UButton
+              v-if="canEdit && !liveOnly && !movingSelection && rotatableBuildings.length"
+              size="xs"
+              icon="i-lucide-rotate-cw"
+              aria-keyshortcuts="R"
+              :disabled="locked || saving"
+              @click="rotateSelectedBuildings"
+              >Rotate (R)</UButton
+            >
+            <UButton
+              v-if="canEdit && !liveOnly && !movingSelection"
+              size="xs"
+              icon="i-lucide-move"
+              :disabled="locked || saving || moveSource.anchor === undefined"
+              @click="startMove"
+              >Move selection</UButton
+            >
+            <UButton
+              v-if="movingSelection"
+              size="xs"
+              variant="soft"
+              :disabled="moving"
+              @click="movingSelection = undefined"
+              >Cancel move</UButton
+            >
+            <UButton
+              size="xs"
+              v-if="!movingSelection"
+              icon="i-lucide-list-plus"
+              :aria-pressed="addToSelection"
+              :color="addToSelection ? 'primary' : 'neutral'"
+              variant="soft"
+              @click="addToSelection = !addToSelection"
+              >Multi-select</UButton
+            >
+            <UButton
+              size="xs"
+              color="neutral"
+              variant="ghost"
+              :disabled="moving || !inspected.indices.size"
+              @click="clearSelection"
+              >Clear</UButton
+            >
+          </div>
+        </div>
         <UButton
           v-if="needsEditCode"
           class="pointer-events-auto"

@@ -2,7 +2,7 @@ import Feature from "ol/Feature.js";
 import type OlMap from "ol/Map.js";
 import { buffer, getCenter, getHeight, getWidth } from "ol/extent.js";
 import MultiLineString from "ol/geom/MultiLineString.js";
-import { vibrantAtlasColor } from "./atlasVibrantColors";
+import { atlasColorSaturation } from "./atlasSaturation";
 import MultiPolygon from "ol/geom/MultiPolygon.js";
 import { fromExtent, type default as Polygon } from "ol/geom/Polygon.js";
 import VectorLayer from "ol/layer/Vector.js";
@@ -75,7 +75,7 @@ export function createAtlasRoadsOverlay(
       }
       let palette = styles.get(base);
       if (!palette) {
-        const color = factor === 1 ? base : vibrantAtlasColor(base, factor);
+        const color = factor === 1 ? base : atlasColorSaturation(base, factor);
         palette = {
           near: style(color, 0.65),
           far: style(color, 1.5),

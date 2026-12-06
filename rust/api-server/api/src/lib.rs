@@ -1201,7 +1201,7 @@ fn create_app(config: &Config, state: AppState, prometheus: PrometheusHandle) ->
         )
         .merge(player_state::get_routes())
         .merge(claims::get_routes())
-        .merge(claim_planner::routes().with_state(state.conn.clone()))
+        .merge(claim_planner::routes(state.clone(), config.world_map.directory.clone()).with_state(state.conn.clone()))
         .route("/api/bitcraft/claim-plans/{id}/claim-layers", axum::routing::post(claim_planner::import::attach))
         .route("/api/bitcraft/claim-plans/{id}/live/{layer}", axum::routing::get(claim_planner::import::refresh))
         .route("/api/bitcraft/claim-plans/import/{claim}", axum::routing::post(claim_planner::import::create))

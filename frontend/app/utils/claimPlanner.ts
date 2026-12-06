@@ -6,9 +6,11 @@ export function editCodeKey(id: string) {
   return "claim-planner:edit-code:" + id;
 }
 
-export type PlanField = "tile" | "claim" | "building";
+export const PLAN_FIELDS = ["tile", "building", "claim"] as const;
+export type PlanField = (typeof PLAN_FIELDS)[number];
 
 export interface PlanChange {
+  move_group?: number | null;
   perimeter?: number[] | null;
   building_id?: number | null;
   direction?: number | null;
@@ -105,13 +107,19 @@ export function projectPlan(changes: PlanChange[], cols = 32, parts: Record<numb
 }
 
 // A cleared field reveals the corresponding field on the next visible layer below.
-export function visiblePlanCells(plan: ReturnType<typeof projectPlan>, hidden: Set<number>) {
+export function visiblePlanCells(
+  plan: ReturnType<typeof projectPlan>,
+  hidden: Set<number>,
+  fieldsForLayer: (layer: number) => readonly PlanField[] = () => PLAN_FIELDS,
+) {
   const result = new Map<string, PlanCell>();
   for (const layer of plan.layers.keys()) {
     if (hidden.has(layer)) continue;
+    const fields = fieldsForLayer(layer);
+    if (!fields.length) continue;
     for (const [key, cell] of plan.cells.get(layer) ?? []) {
       const visible = result.get(key) ?? {};
-      for (const field of ["tile", "claim", "building"] as const) {
+      for (const field of fields) {
         if (cell[field]?.value != null) visible[field] = cell[field];
       }
       result.set(key, visible);

@@ -4,6 +4,8 @@ use super::*;
 pub(crate) struct Attach {
     claim: String,
     live: bool,
+    #[serde(flatten)]
+    options: ImportOptions,
     request_id: String,
     author: String,
 }
@@ -29,67 +31,18 @@ async fn alignment(
             row.try_get("", "world_z").map_err(database_error)?,
         ));
     }
-    // Before alignments were stored, imports recorded rotated building anchors on Ground.
-    // Vote using the least common matching building type to recover the original translation.
-    let old = Landmark::find_by_statement(sql(
-        "SELECT building_id,direction,x,z FROM claim_plan_change
-        WHERE plan=$1 AND layer=0 AND building_id IS NOT NULL AND author='Claim import' AND EXISTS(SELECT 1 FROM claim_plan p WHERE p.id=$1 AND p.name=$2)",
-        [id.into(),name.into()],
-    ))
-    .all(tx)
-    .await
-    .map_err(database_error)?;
-    let mut origin = (snap.left, snap.top);
-    if !old.is_empty() {
-        let mut by_kind = HashMap::<_, Vec<Cell>>::new();
-        for b in &snap.buildings {
-            by_kind.entry((b.id, b.direction)).or_default().push((
+    let landmarks = snap.buildings.iter().map(|b| {
+        (
+            (b.id, b.direction),
+            (
                 snap.left + b.anchor % snap.cols,
                 snap.top + b.anchor / snap.cols,
-            ));
-        }
-        let known: HashSet<_> = by_kind
-            .iter()
-            .flat_map(|(&kind, cells)| cells.iter().map(move |&cell| (kind, cell)))
-            .collect();
-        if let Some(seed) = old
-            .iter()
-            .filter(|b| by_kind.contains_key(&(b.building_id, b.direction)))
-            .min_by_key(|b| by_kind[&(b.building_id, b.direction)].len())
-        {
-            let candidates = by_kind[&(seed.building_id, seed.direction)]
-                .iter()
-                .map(|&(x, z)| (x - seed.x - grid.grid_x, z - seed.z - grid.grid_z));
-            if let Some((score, offset)) = candidates
-                .filter(|c| c.1 % 2 == 0)
-                .map(|offset| {
-                    let count = old
-                        .iter()
-                        .filter(|b| {
-                            known.contains(&(
-                                (b.building_id, b.direction),
-                                (b.x + grid.grid_x + offset.0, b.z + grid.grid_z + offset.1),
-                            ))
-                        })
-                        .count();
-                    (count, offset)
-                })
-                .max_by_key(|(count, offset)| {
-                    (
-                        *count,
-                        std::cmp::Reverse(
-                            (i64::from(offset.0) - i64::from(snap.left)).abs()
-                                + (i64::from(offset.1) - i64::from(snap.top)).abs(),
-                        ),
-                    )
-                })
-            {
-                if score >= old.len().min(3) {
-                    origin = offset;
-                }
-            }
-        }
-    }
+            ),
+        )
+    });
+    let origin = recover_origin(tx, id, name, grid, landmarks, Some((snap.left, snap.top)))
+        .await?
+        .unwrap_or((snap.left, snap.top));
     tx.execute_raw(sql(
         "INSERT INTO claim_plan_alignment VALUES($1,$2,$3,$4)",
         [id.into(), claim.into(), origin.0.into(), origin.1.into()],
@@ -97,14 +50,6 @@ async fn alignment(
     .await
     .map_err(database_error)?;
     Ok(origin)
-}
-
-#[derive(FromQueryResult)]
-struct Landmark {
-    building_id: i32,
-    direction: i32,
-    x: i32,
-    z: i32,
 }
 
 pub(crate) async fn attach(
@@ -201,6 +146,7 @@ async fn attach_snapshot(
             layer,
             snap.left - grid.grid_x,
             snap.top - grid.grid_z,
+            &body.options,
         )
         .await?;
     }
@@ -338,14 +284,25 @@ mod tests {
             )
             .unwrap()
         };
-        let CreatedPlan { id, edit_code } = persist(&db, "Example".into(), 99, source(false))
-            .await
-            .unwrap();
+        let CreatedPlan { id, edit_code } = persist(
+            &db,
+            "Example".into(),
+            99,
+            source(false),
+            &ImportOptions {
+                separate_layers: vec![Field::Claim, Field::Tile, Field::Building],
+            },
+        )
+        .await
+        .unwrap();
         let mut headers = HeaderMap::new();
         headers.insert(sharing::EDIT_CODE_HEADER, edit_code.parse().unwrap());
         let body = |live, req: &str| Attach {
             claim: "99".into(),
             live,
+            options: ImportOptions {
+                separate_layers: vec![Field::Tile, Field::Building],
+            },
             request_id: req.into(),
             author: "Editor".into(),
         };
@@ -363,6 +320,48 @@ mod tests {
         let copy = add(false, "copy").await.unwrap();
         assert_eq!(add(false, "copy").await.unwrap(), copy);
         let reference = add(true, "reference").await.unwrap();
+        // A new plan gets three independent top-level layers. An attachment in this
+        // test splits paving and buildings, leaving claim tiles on the imported group.
+        let response = read(
+            State(db.clone()),
+            Path(id.clone()),
+            Query(Cursor { after: 0 }),
+            headers.clone(),
+        )
+        .await
+        .unwrap()
+        .into_response();
+        let page: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+        let changes = page["changes"].as_array().unwrap();
+        let parts = page["parts"].as_object().unwrap();
+        assert_eq!(parts.len(), 2);
+        for (field, name) in [
+            ("claim", "Claim tiles"),
+            ("tile", "Paving"),
+            ("building", "Buildings"),
+        ] {
+            let entries: Vec<_> = changes.iter().filter(|c| c["kind"] == field).collect();
+            assert_eq!(entries.len(), 2);
+            let original = &entries[0]["layer"];
+            let attached = &entries[1]["layer"];
+            let layer_name = |layer: &serde_json::Value| {
+                changes
+                    .iter()
+                    .find(|c| c["kind"] == "layer" && c["layer"] == *layer)
+                    .unwrap()["value"]
+                    .as_str()
+                    .unwrap()
+            };
+            assert_eq!(layer_name(original), name);
+            assert!(!parts.contains_key(&original.to_string()));
+            if field == "claim" {
+                assert_eq!(*attached, copy);
+            } else {
+                assert_eq!(layer_name(attached), name);
+                assert_eq!(parts[&attached.to_string()], copy);
+            }
+        }
         let initial = Grid {
             cols: 32,
             rows: 32,
@@ -474,9 +473,12 @@ mod tests {
         let delete = |layer| Action::DeleteLayer { layer };
         assert!(edit(delete(0)).await.is_err());
         let removal = edit(delete(copy)).await.unwrap();
-        assert_eq!(edit(delete(copy)).await, Err(CONFLICT));
-        assert_eq!(edit(Action::Revert { revision: mark }).await, Err(CONFLICT));
-        assert_eq!(edit(stroke(copy)).await, Err(CONFLICT));
+        assert_eq!(edit(delete(copy)).await, Err(CONFLICT.into()));
+        assert_eq!(
+            edit(Action::Revert { revision: mark }).await,
+            Err(CONFLICT.into())
+        );
+        assert_eq!(edit(stroke(copy)).await, Err(CONFLICT.into()));
         edit(Action::Revert { revision: removal }).await.unwrap();
         edit(Action::Revert { revision: mark }).await.unwrap();
         edit(Action::Redo { revision: removal }).await.unwrap();

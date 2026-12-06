@@ -6,7 +6,7 @@ import VectorLayer from "ol/layer/Vector.js";
 import VectorSource from "ol/source/Vector.js";
 import { Fill, Stroke, Style } from "ol/style.js";
 import type { WorldMapAtlas } from "./worldMap";
-import { vibrantAtlasColor } from "./atlasVibrantColors";
+import { atlasColorSaturation } from "./atlasSaturation";
 import {
   containsTerrainHexBounds,
   TERRAIN_HEX_MAX_RESOLUTION,
@@ -44,13 +44,15 @@ export function createTerrainHexOverlay(
       const style = feature.get("hexStyle") as Style;
       const factor = saturation();
       if (factor === 1) return style;
-      const vivid = feature.get("vibrantStyle") as { factor: number; style: Style } | undefined;
-      if (vivid?.factor === factor) return vivid.style;
-      const next = vivid?.style ?? style.clone();
-      const color = vibrantAtlasColor(style.getFill()!.getColor() as string, factor);
+      const adjusted = feature.get("saturationStyle") as
+        | { factor: number; style: Style }
+        | undefined;
+      if (adjusted?.factor === factor) return adjusted.style;
+      const next = adjusted?.style ?? style.clone();
+      const color = atlasColorSaturation(style.getFill()!.getColor() as string, factor);
       next.getFill()!.setColor(color);
       next.getStroke()!.setColor(color);
-      feature.set("vibrantStyle", { factor, style: next }, true);
+      feature.set("saturationStyle", { factor, style: next }, true);
       return next;
     },
   });

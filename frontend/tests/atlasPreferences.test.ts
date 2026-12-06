@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { atlasColorSaturation } from "../app/utils/atlasSaturation";
 import {
   atlasRegionScope,
   readAtlasPreferences,
@@ -32,23 +33,30 @@ test("local preferences default to visible regions and icons", () => {
   });
 });
 
-test("terrain and paving saturations are independent and stay out of shared links", () => {
-  expect(readAtlasPreferences('{"vibrantPaving":true}')).toMatchObject({
-    pavingSaturation: 155,
-    terrainSaturation: 100,
+test("terrain and paving saturation are independent and stay out of shared links", () => {
+  expect(readAtlasPreferences('{"terrainSaturation":62,"pavingSaturation":151}')).toMatchObject({
+    terrainSaturation: 60,
+    pavingSaturation: 150,
   });
-  expect(readAtlasPreferences('{"vibrantTerrain":true}').terrainSaturation).toBe(155);
-  expect(readAtlasPreferences('{"vibrantTerrain":"true"}').terrainSaturation).toBe(100);
-  expect(readAtlasPreferences('{"terrainSaturation":342,"pavingSaturation":450}')).toMatchObject({
-    terrainSaturation: 340,
+  expect(readAtlasPreferences('{"terrainSaturation":0,"pavingSaturation":450}')).toMatchObject({
+    terrainSaturation: 0,
     pavingSaturation: 400,
   });
-  expect(
-    readAtlasPreferences('{"vibrantTerrain":true,"terrainSaturation":100}').terrainSaturation,
-  ).toBe(100);
+  expect(readAtlasPreferences('{"pavingSaturation":-25}').pavingSaturation).toBe(0);
+  expect(readAtlasPreferences('{"vibrantTerrain":true,"pavingBrightness":125}')).toMatchObject({
+    terrainSaturation: 155,
+    pavingSaturation: 100,
+  });
   const state = readMapUrl({ terrainSaturation: "150", pavingSaturation: "200" });
   expect(state).not.toHaveProperty("terrainSaturation");
   expect(state).not.toHaveProperty("pavingSaturation");
+});
+
+test("saturation preserves the original swatch at 100% and neutral colors when boosted", () => {
+  expect(atlasColorSaturation("#504642", 1)).toBe("#504642");
+  expect(atlasColorSaturation("#808080", 2)).toBe("rgba(128, 128, 128, 1)");
+  expect(atlasColorSaturation("#504642", 2)).toBe("rgba(88, 68, 60, 1)");
+  expect(atlasColorSaturation("rgba(128, 64, 32, 0.4)", 0)).toBe("rgba(75, 75, 75, 0.4)");
 });
 
 test("map player names are opt-in and kept out of shared state", () => {

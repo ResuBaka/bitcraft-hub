@@ -200,13 +200,44 @@ impl AtlasRoads {
         region: Region,
         tiles: &std::collections::HashSet<Cell>,
     ) -> Option<HashMap<Cell, i32>> {
+        let chunks: std::collections::HashSet<_> = tiles.iter().copied().map(chunk).collect();
+        self.paving_in_chunks(region, chunks, |cell| tiles.contains(&cell))
+    }
+
+    /// Exact small-hex paving, including fertile ground. The planner already bounds
+    /// its board size, so don't downsample or apply the map viewport's display cap.
+    pub(crate) fn planner_surroundings(
+        &self,
+        region: Region,
+        min: Cell,
+        max: Cell,
+        claimed: &std::collections::HashSet<Cell>,
+    ) -> Option<HashMap<Cell, i32>> {
+        let bounds = Viewport {
+            min_x: min.0,
+            min_z: min.1,
+            max_x: max.0,
+            max_z: max.1,
+        };
+        let (start, end) = (chunk(min), chunk(max));
+        let chunks = (start.0..=end.0).flat_map(|x| (start.1..=end.1).map(move |z| (x, z)));
+        self.paving_in_chunks(region, chunks, |cell| {
+            bounds.contains(cell) && !claimed.contains(&cell)
+        })
+    }
+
+    fn paving_in_chunks(
+        &self,
+        region: Region,
+        chunks: impl IntoIterator<Item = Cell>,
+        include: impl Fn(Cell) -> bool,
+    ) -> Option<HashMap<Cell, i32>> {
         let regions = self.regions.read();
         let roads = regions.get(&region).filter(|r| r.ready)?;
-        let chunks: std::collections::HashSet<_> = tiles.iter().copied().map(chunk).collect();
         let mut paving = HashMap::<Cell, i32>::new();
-        for group in chunks.iter().filter_map(|c| roads.chunks.get(c)) {
+        for group in chunks.into_iter().filter_map(|c| roads.chunks.get(&c)) {
             for &(cell, id) in group.keys() {
-                if tiles.contains(&cell) {
+                if include(cell) {
                     paving
                         .entry(cell)
                         .and_modify(|v| *v = (*v).min(id))
@@ -615,6 +646,27 @@ mod tests {
         assert!(result.visible_only);
         assert!(!result.truncated);
         assert_eq!(result.runs, [(100, 199, 99, 11)]);
+    }
+
+    #[test]
+    fn planner_surroundings_preserve_farm_and_road_materials_outside_claim_across_chunks() {
+        let atlas = AtlasRoads::default();
+        let claim = [(95, 95)].into_iter().collect();
+        let query = || atlas.planner_surroundings(14, (95, 95), (97, 96), &claim);
+        assert!(query().is_none());
+        let mut region = RegionRoads {
+            ready: true,
+            ..Default::default()
+        };
+        for cell in [(95, 95), (96, 95), (94, 95), (98, 96), (97, 97)] {
+            region.add_cell(cell, 10);
+        }
+        region.add_cell((97, 96), 353777737);
+        atlas.regions.write().insert(14, region);
+        assert_eq!(
+            query().unwrap(),
+            HashMap::from([((96, 95), 10), ((97, 96), 353777737)])
+        );
     }
 
     #[test]

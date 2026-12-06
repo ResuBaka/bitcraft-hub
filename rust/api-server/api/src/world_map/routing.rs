@@ -154,6 +154,56 @@ impl Terrain {
     }
 }
 
+// BitCraft converts small offset tiles to axial coordinates, rounds each axial
+// coordinate to the nearest third and converts the parent back to offset space.
+fn parent_terrain_cell(x: i32, z: i32) -> Coord {
+    let third = |v: i32| (v + 1).div_euclid(3);
+    let row = third(z);
+    (third(x - z / 2) + row / 2, row)
+}
+
+#[derive(Serialize)]
+pub(crate) struct PlannerTerrain {
+    // Each index is one planner hex, row-major. Zero means no atlas coverage;
+    // other indices select a one-based [elevation, water depth] palette entry.
+    samples: Vec<u32>,
+    palette: Vec<[i32; 2]>,
+}
+
+pub(crate) fn planner_terrain(
+    directory: &Path,
+    left: i32,
+    top: i32,
+    cols: i32,
+    rows: i32,
+) -> anyhow::Result<PlannerTerrain> {
+    let version = super::published_version(&directory.join("index.json"))?
+        .ok_or_else(|| anyhow::anyhow!("No published atlas"))?;
+    let mut terrain = Terrain {
+        file: File::open(directory.join(version).join(TERRAIN_FILE))?,
+        chunks: HashMap::new(),
+    };
+    let mut result = PlannerTerrain {
+        samples: Vec::with_capacity((cols * rows) as usize),
+        palette: Vec::new(),
+    };
+    let mut keys = HashMap::new();
+    for row in 0..rows {
+        for col in 0..cols {
+            let sample = terrain.sample(parent_terrain_cell(left + col, -(top + row)))?;
+            let key = sample.map_or(0, |cell| {
+                let info = [cell.elevation, cell.depth()];
+                *keys.entry(info).or_insert_with(|| {
+                    result.palette.push(info);
+                    result.palette.len() as u32
+                })
+            });
+            result.samples.push(key);
+        }
+    }
+    Ok(result)
+}
+
 #[derive(Deserialize)]
 pub(super) struct Endpoints {
     x: f64,
@@ -345,6 +395,20 @@ fn search(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn planner_hexes_sample_their_parent_across_staggered_rows_and_chunk_edges() {
+        for (x, z) in [(31, 31), (32, 32), (13, 101), (0, 2)] {
+            let q = x - z / 2;
+            for dr in -1..=1 {
+                for dq in -1..=1 {
+                    let small_row = 3 * z + dr;
+                    let small_col = 3 * q + dq + small_row / 2;
+                    assert_eq!(parent_terrain_cell(small_col, small_row), (x, z));
+                }
+            }
+        }
+    }
 
     fn land(elevation: i32) -> Cell {
         Cell {

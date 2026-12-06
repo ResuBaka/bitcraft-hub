@@ -1,3 +1,4 @@
+import { useLocalStorage } from "@vueuse/core";
 import type { ClaimSnapshot, LiveLayer, PlanGrid } from "~/utils/claimLayers";
 
 export function useLiveClaimLayer(
@@ -8,7 +9,19 @@ export function useLiveClaimLayer(
   headers: Ref<Record<string, string>>,
 ) {
   const api = useRuntimeConfig().public.api.base;
-  const selected = ref<number | null>(null);
+  // An absent preference opens the first tracked layer; an explicit "off" stays off.
+  const preference = useLocalStorage(`claim-planner:view:${id}:reference`, "auto", {
+    writeDefaults: false,
+  });
+  const selected = computed<number | null>({
+    get: () =>
+      preference.value === "auto"
+        ? (layers.value[0]?.layer ?? null)
+        : (layers.value.find((layer) => String(layer.layer) === preference.value)?.layer ?? null),
+    set: (layer) => {
+      preference.value = layer === null ? "off" : String(layer);
+    },
+  });
   const snapshot = shallowRef<ClaimSnapshot>();
   const status = ref("");
   let timer: ReturnType<typeof setInterval>;
@@ -66,19 +79,6 @@ export function useLiveClaimLayer(
     status.value = "Loading live claim…";
     void refresh();
   });
-  // Open the first tracked layer on arrival, but respect a viewer who turns comparison off.
-  let initialized = false;
-  watch(
-    layers,
-    (refs) => {
-      if (!initialized && refs.length) {
-        initialized = true;
-        selected.value = refs[0]!.layer;
-      } else if (selected.value !== null && !refs.some((r) => r.layer === selected.value))
-        selected.value = null;
-    },
-    { immediate: true },
-  );
   onMounted(() => {
     timer = setInterval(refresh, 5000);
     document.addEventListener("visibilitychange", refresh);

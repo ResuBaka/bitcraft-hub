@@ -82,6 +82,7 @@ mod m20261206_000003_claim_sharing;
 mod m20261206_000004_claim_edit_code;
 mod m20261206_000005_claim_layer_deletion;
 mod m20261206_000006_construction_recipe_buildings;
+mod m20261206_000007_claim_selection_moves;
 
 pub struct Migrator;
 
@@ -171,6 +172,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261206_000004_claim_edit_code::Migration),
             Box::new(m20261206_000005_claim_layer_deletion::Migration),
             Box::new(m20261206_000006_construction_recipe_buildings::Migration),
+            Box::new(m20261206_000007_claim_selection_moves::Migration),
         ]
     }
 }

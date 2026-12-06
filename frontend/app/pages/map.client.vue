@@ -39,10 +39,8 @@ import { createClaimDetailsOverlay, type ClaimDetailsStatus } from "~/utils/clai
 import { createAtlasPlayersOverlay, type AtlasPlayersStatus } from "~/utils/atlasPlayersOverlay";
 import {
   ATLAS_DISPLAY_SIZE,
-  ATLAS_PREFERENCES_KEY,
-  ATLAS_SATURATION,
+  ATLAS_SATURATION_CONTROLS,
   atlasRegionScope,
-  readAtlasPreferences,
   setAtlasRegionsEnabled,
 } from "~/utils/atlasPreferences";
 import { createAtlasRoadsOverlay, type AtlasRoadsStatus } from "~/utils/atlasRoadsOverlay";
@@ -52,13 +50,12 @@ import {
   atlasResourceIds,
   matchAtlasResource,
   MAX_RESOURCE_FILTERS,
-  type AtlasResourceColors,
   type AtlasResourceType,
 } from "~/utils/atlasResources";
 import { createAtlasResourcesOverlay, type ResourcesStatus } from "~/utils/atlasResourcesOverlay";
 import { connectAtlasResourceUpdates } from "~/utils/atlasResourceUpdates";
 import { ATLAS_MAX_TILES_LOADING, enableAtlasZoomTileLoading } from "~/utils/atlasTileLoading";
-import { vibrantAtlasColor } from "~/utils/atlasVibrantColors";
+import { atlasColorSaturation } from "~/utils/atlasSaturation";
 import { mapChatCoordinates, mapGameCoordinates } from "~/utils/gameCoordinates";
 import { MAP_BUILDING_GROUPS, MAP_BUILDING_STYLES } from "~/utils/mapBuildings";
 import { createMapBuildingsOverlay, type MapBuildingsStatus } from "~/utils/mapBuildingsOverlay";
@@ -194,35 +191,34 @@ function cachedMapQuery<Query extends object, Data>(endpoint: string): AtlasFetc
 }
 const atlas = shallowRef<WorldMapLayout>();
 const openLayerOptions = ref<string>();
-const disabledRegions = ref<number[]>([]);
-const disabledRegionIds = computed(() => new Set(disabledRegions.value));
-const showResourceIcons = ref(true);
-const showPlayerNames = ref(false);
-const showGrid = ref(false);
-const showRegionNumbers = ref(false);
-const showRegionNames = ref(false);
-const resourceColors = shallowRef<AtlasResourceColors>({});
-const displaySizes = reactive<
-  Record<"iconSize" | "infoSize" | "terrainSaturation" | "pavingSaturation", number>
->({
-  iconSize: ATLAS_DISPLAY_SIZE.default,
-  infoSize: ATLAS_DISPLAY_SIZE.default,
-  terrainSaturation: ATLAS_SATURATION.default,
-  pavingSaturation: ATLAS_SATURATION.default,
+const displayPreferences = useAtlasPreferences();
+const {
+  disabledRegions,
+  showResourceIcons,
+  showPlayerNames,
+  showGrid,
+  showRegionNumbers,
+  showRegionNames,
+  resourceColors,
+} = toRefs(displayPreferences);
+// Updating saturation in another tab also reloads the preferences object.
+// Keep the region filter stable so its overlays don't fetch their data again.
+const disabledRegionIds = computed<Set<number>>((previous) => {
+  const regions = disabledRegions.value;
+  if (previous?.size === regions.length && regions.every((id) => previous.has(id))) return previous;
+  return new Set(regions);
 });
 const displaySizeControls = [
-  { key: "terrainSaturation", label: "Terrain saturation", range: ATLAS_SATURATION },
-  { key: "pavingSaturation", label: "Paving saturation", range: ATLAS_SATURATION },
+  ...ATLAS_SATURATION_CONTROLS,
   { key: "iconSize", label: "Icon size", range: ATLAS_DISPLAY_SIZE },
   { key: "infoSize", label: "Info size", range: ATLAS_DISPLAY_SIZE },
 ] as const;
-const terrainSaturation = computed(() => displaySizes.terrainSaturation / 100);
-const pavingSaturation = computed(() => displaySizes.pavingSaturation / 100);
-const iconFactor = computed(() => displaySizes.iconSize / 100);
-const infoFactor = computed(() => displaySizes.infoSize / 100);
+const terrainSaturation = computed(() => displayPreferences.terrainSaturation / 100);
+const pavingSaturation = computed(() => displayPreferences.pavingSaturation / 100);
+const iconFactor = computed(() => displayPreferences.iconSize / 100);
+const infoFactor = computed(() => displayPreferences.infoSize / 100);
 let markerScale: AtlasMarkerScale | undefined;
 let labelScale: AtlasMarkerScale | undefined;
-let preferencesLoaded = false;
 
 function resourceColor(id: number) {
   return atlasResourceColor(id, resourceColors.value);
@@ -265,7 +261,7 @@ const oceanBackdropStyle = computed(() => {
   return {
     "--atlas-ocean-color":
       terrainSaturation.value !== 1 && showTerrain.value && currentHasTerrain.value
-        ? vibrantAtlasColor(base, terrainSaturation.value)
+        ? atlasColorSaturation(base, terrainSaturation.value)
         : base,
   };
 });
@@ -794,25 +790,6 @@ function regionStyle(
 
 async function load() {
   if (!target.value) return;
-  if (!preferencesLoaded) {
-    preferencesLoaded = true;
-    try {
-      const preferences = readAtlasPreferences(localStorage.getItem(ATLAS_PREFERENCES_KEY));
-      disabledRegions.value = preferences.disabledRegions;
-      showResourceIcons.value = preferences.showResourceIcons;
-      showPlayerNames.value = preferences.showPlayerNames;
-      displaySizes.terrainSaturation = preferences.terrainSaturation;
-      displaySizes.pavingSaturation = preferences.pavingSaturation;
-      showGrid.value = preferences.showGrid;
-      showRegionNumbers.value = preferences.showRegionNumbers;
-      showRegionNames.value = preferences.showRegionNames;
-      resourceColors.value = preferences.resourceColors;
-      displaySizes.iconSize = preferences.iconSize;
-      displaySizes.infoSize = preferences.infoSize;
-    } catch {
-      // The atlas still works if browser storage is blocked.
-    }
-  }
   cancel?.abort();
   map?.dispose();
   map = undefined;
@@ -1499,55 +1476,6 @@ watch(resourceIcons, (icons) => setResourceIcons?.(icons));
 watch(resourceColors, (colors) => setResourceColors?.(colors));
 watch(iconFactor, (factor) => markerScale?.set(factor));
 watch(infoFactor, (factor) => labelScale?.set(factor));
-watch(
-  [
-    disabledRegions,
-    showResourceIcons,
-    showPlayerNames,
-    () => displaySizes.terrainSaturation,
-    () => displaySizes.pavingSaturation,
-    showGrid,
-    showRegionNumbers,
-    showRegionNames,
-    resourceColors,
-    () => displaySizes.iconSize,
-    () => displaySizes.infoSize,
-  ],
-  ([
-    disabledRegions,
-    showResourceIcons,
-    showPlayerNames,
-    terrainSaturation,
-    pavingSaturation,
-    showGrid,
-    showRegionNumbers,
-    showRegionNames,
-    resourceColors,
-    iconSize,
-    infoSize,
-  ]) => {
-    try {
-      localStorage.setItem(
-        ATLAS_PREFERENCES_KEY,
-        JSON.stringify({
-          disabledRegions,
-          showResourceIcons,
-          showPlayerNames,
-          terrainSaturation,
-          pavingSaturation,
-          showGrid,
-          showRegionNumbers,
-          showRegionNames,
-          resourceColors,
-          iconSize,
-          infoSize,
-        }),
-      );
-    } catch {
-      // Keep the current preferences in memory when storage is unavailable.
-    }
-  },
-);
 watch(disabledRegionIds, () => {
   invalidateClaims?.();
   void setClaimsVisible?.(showClaims.value);
@@ -2241,21 +2169,21 @@ onBeforeUnmount(() => {
               <div class="atlas-display-size">
                 <input
                   :id="`atlas-display-${key}`"
-                  v-model.number="displaySizes[key]"
+                  v-model.number="displayPreferences[key]"
                   type="range"
                   :min="range.min"
                   :max="range.max"
                   :step="range.step"
-                  :aria-valuetext="`${displaySizes[key]}%`"
+                  :aria-valuetext="`${displayPreferences[key]}%`"
                 />
-                <span class="atlas-display-value" aria-hidden="true">{{ displaySizes[key] }}%</span>
+                <span class="atlas-display-value" aria-hidden="true">{{ displayPreferences[key] }}%</span>
               </div>
               <button
                 class="atlas-display-reset"
                 type="button"
                 :aria-label="`Reset ${label.toLowerCase()}`"
-                :disabled="displaySizes[key] === range.default"
-                @click="displaySizes[key] = range.default"
+                :disabled="displayPreferences[key] === range.default"
+                @click="displayPreferences[key] = range.default"
               >
                 Reset
               </button>

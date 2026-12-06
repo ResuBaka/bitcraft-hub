@@ -1,12 +1,25 @@
 <script setup lang="ts">
+import {
+  terrainAt,
+  terrainKind,
+  terrainDescription,
+  type TERRAIN_COLORS,
+  type ClaimTerrain,
+  type ClaimSurroundings,
+} from "~/utils/claimTerrain";
+import { boxIndices, selectionPath } from "~/utils/claimSelection";
 import { buildingGeometry } from "~/utils/claimBuildingOutline";
 import type { ComparisonCell } from "~/utils/claimLayers";
-import { useElementSize } from "@vueuse/core";
+import { pavingMarks, waterRipples } from "~/utils/claimMaterialMarks";
+import { useDevicePixelRatio, useElementSize } from "@vueuse/core";
 import { hexKey, type PlanCell, type PlanAppearance } from "~/utils/claimPlanner";
 import {
+  bigHexAt,
+  bigHexCells,
   boardHeight,
   boardWidth,
   HEX_WIDTH,
+  HEX_OUTLINE as outline,
   maxBoardZoom,
   minBoardZoom,
   hexAt,
@@ -14,29 +27,48 @@ import {
   traceBrush,
   type BrushPoint,
 } from "~/utils/claimBrush";
-import { PAVING_TEXTURE_COLORS } from "~/utils/pavingColors";
 import { PAVING_TILE_DETAILS } from "~/utils/pavingPreviewCatalog";
 
+type MovePreview = {
+  anchor?: number;
+  occupied: ReadonlySet<number>;
+  perimeter: ReadonlySet<number>;
+};
 const props = defineProps<{
   cells: Map<string, PlanCell>;
+  terrain?: ClaimTerrain;
+  surroundings?: ClaimSurroundings;
+  viewingTerrain: boolean;
+  terrainStyle: { fills: typeof TERRAIN_COLORS; ripple: string };
+  pavingStyle: { fill: (id: number) => string; seam: string };
+  surroundingPaving?: ReadonlyMap<number, string>;
   gridX: number;
   gridZ: number;
   comparison?: Map<string, ComparisonCell>;
   cols: number;
   rows: number;
+  bigHexOrigin?: readonly [number, number];
   buildingPreview?: (index: number) => { cells: number[]; perimeter: number[]; error?: string };
   preview: (index: number) => PlanAppearance;
   disabled: boolean;
+  selecting: boolean;
+  moveSource?: MovePreview;
+  dragSource?: MovePreview;
+  highlighted: ReadonlySet<number>;
   drag: boolean;
   pan: boolean;
 }>();
+const { pixelRatio } = useDevicePixelRatio();
 const zoom = defineModel<number>("zoom", { required: true });
 const emit = defineEmits<{
+  moveSelection: [from: number, to: number];
+  cancelMove: [];
+  pick: [indices: number[], extend: boolean];
+  clearSelection: [];
   start: [];
   stroke: [indices: number[]];
   nearEdge: [x: number, z: number];
 }>();
-const palette = usePavingPalette();
 const mode = useColorMode();
 const canvas = ref<HTMLCanvasElement>();
 const viewport = ref<HTMLDivElement>();
@@ -46,22 +78,28 @@ const gridHeight = computed(() => boardHeight(props.rows));
 // Keep the initial fit when rows are added: a stationary pointer stays over the same world hex.
 const initialCols = props.cols,
   initialRows = props.rows;
+const margin = computed(() => props.surroundings?.margin ?? 0);
 const scale = computed(() => {
-  const w = width.value / boardWidth(initialCols),
-    h = height.value / boardHeight(initialRows);
+  const w = width.value / boardWidth(initialCols + 2 * margin.value),
+    h = height.value / boardHeight(initialRows + 2 * margin.value);
   const fit =
-    initialCols > 32 || initialRows > 32 ? Math.max(0.01, Math.min(w, h)) : Math.max(0.65, w, h);
+    margin.value || initialCols > 32 || initialRows > 32
+      ? Math.max(0.01, Math.min(w, h))
+      : Math.max(0.65, w, h);
   return zoom.value * fit;
 });
 const selected = ref(Math.floor(props.rows / 2) * props.cols + Math.floor((props.cols - 1) / 2));
 const center = computed(() => hexCenter(selected.value, props.cols));
 const info = computed(() => {
   const cell = props.cells.get(hexKey(selected.value, props.cols));
-  const paving = cell?.tile?.value;
+  const nearby = props.surroundingPaving?.get(selected.value);
+  const paving = cell?.tile?.value ?? nearby;
   const comparison = props.comparison?.get(hexKey(selected.value, props.cols));
   return [
     `Hex (${selected.value % props.cols}, ${Math.floor(selected.value / props.cols)})`,
-    paving && (PAVING_TILE_DETAILS.get(Number(paving))?.name ?? "Paving"),
+    terrainDescription(props.terrain, selected.value),
+    paving && (PAVING_TILE_DETAILS.get(Number(paving))?.name ?? `Paving #${paving}`),
+    nearby && !cell?.tile?.value && "Surrounding paving",
     cell?.claim?.value && "Claimed",
     cell?.building?.value,
     comparison?.status &&
@@ -76,7 +114,6 @@ const info = computed(() => {
     .join(" · ");
 });
 const half = HEX_WIDTH / 2;
-const outline = `M0,-20 L${half},-10 V10 L0,20 L${-half},10 V-10 Z`;
 const hex = new Path2D(outline);
 const ghost = computed(() => props.buildingPreview?.(selected.value));
 function outlines(indices: number[] | undefined) {
@@ -92,6 +129,7 @@ const perimeterPath = computed(() => outlines(ghost.value?.perimeter));
 interface Surface {
   ctx: CanvasRenderingContext2D;
   stampScale: number;
+  closeUp: boolean;
   stamps: Map<string, HTMLCanvasElement>;
 }
 let overview: Surface | undefined;
@@ -124,39 +162,103 @@ let empty = "",
   edge = "";
 let lastPoint: BrushPoint | undefined;
 let pointer: number | undefined;
+const selectionStart = ref<number>();
+let extendSelection = false;
+const moveGrab = ref<number>();
+let dragCandidate: MovePreview | undefined;
+const draggingSelection = shallowRef<MovePreview>();
+const movePaths = computed(() => {
+  const preview = props.moveSource ?? draggingSelection.value;
+  return (
+    preview && {
+      footprint: selectionPath(preview.occupied, props.cols),
+      perimeter: selectionPath(preview.perimeter, props.cols),
+    }
+  );
+});
+const moveTransform = computed(() => {
+  const anchor = draggingSelection.value
+    ? selectionStart.value
+    : (moveGrab.value ?? props.moveSource?.anchor);
+  if (anchor === undefined) return;
+  const from = hexCenter(anchor, props.cols);
+  return `translate(${center.value.x - from.x} ${center.value.y - from.y}) scale(${half} 10)`;
+});
+watch(
+  () => props.moveSource,
+  (source) => {
+    if (pointer !== undefined) finish(false);
+    if (source?.anchor !== undefined) {
+      selected.value = source.anchor;
+      canvas.value?.focus({ preventScroll: true });
+    }
+  },
+);
+const marquee = computed(() => {
+  if (
+    draggingSelection.value ||
+    selectionStart.value === undefined ||
+    selectionStart.value === selected.value
+  )
+    return;
+  const from = hexCenter(selectionStart.value, props.cols);
+  const to = center.value;
+  return {
+    x: Math.min(from.x, to.x) - half / 2,
+    y: Math.min(from.y, to.y) - 10,
+    width: Math.abs(from.x - to.x) + half,
+    height: Math.abs(from.y - to.y) + 20,
+  };
+});
 const visited = new Set<number>();
 
-// A hex's background, paving, claim border, and footprint are shared by many cells.
-// Rasterize each visual combination once per theme/palette/resolution.
-function hexStamp(
-  { stampScale, stamps }: Surface,
-  border: number,
-  tile: string | null | undefined,
+// Paint in logical coordinates, either into a reusable stamp or directly onto
+// the viewport at extreme magnification (where scaling a sprite would blur).
+function drawHex(
+  ctx: CanvasRenderingContext2D,
+  closeUp: boolean,
+  color: string,
+  mark: Path2D | undefined,
   claimed: boolean,
   building: boolean,
+  border: number,
   diff: ComparisonCell["status"],
+  highlighted: boolean,
 ) {
-  const color = tile
-    ? (palette.value[Number(tile)] ?? PAVING_TEXTURE_COLORS[Number(tile)] ?? "#887c68")
-    : empty;
-  const key = [color, claimed, building, diff, border].join("|");
-  const cached = stamps.get(key);
-  if (cached) return cached;
-  const image = document.createElement("canvas");
-  image.width = Math.ceil((HEX_WIDTH + 2) * stampScale);
-  image.height = Math.ceil(42 * stampScale);
-  const ctx = image.getContext("2d")!;
-  ctx.setTransform(stampScale, 0, 0, stampScale, image.width / 2, image.height / 2);
   ctx.fillStyle = color;
   ctx.fill(hex);
-  ctx.strokeStyle = edge;
+  // Cover resampling seams between colored hexes. A high-contrast hairline
+  // on every distant hex aliases into stripes across otherwise uniform terrain.
+  ctx.strokeStyle = color;
+  ctx.lineWidth = closeUp ? 1 : 2;
   ctx.stroke(hex);
+  if (mark) {
+    ctx.save();
+    ctx.clip(hex);
+    ctx.strokeStyle = mark === waterRipples ? props.terrainStyle.ripple : props.pavingStyle.seam;
+    ctx.lineWidth = 0.85;
+    ctx.lineCap = "round";
+    ctx.stroke(mark);
+    ctx.restore();
+  }
+  if (closeUp || color === empty) {
+    ctx.strokeStyle = edge;
+    ctx.globalAlpha = closeUp && color === empty ? 0.7 : 0.32;
+    ctx.lineWidth = 0.9;
+    ctx.stroke(hex);
+    ctx.globalAlpha = 1;
+  }
   if (claimed) {
     ctx.save();
-    ctx.scale(0.89, 0.89);
-    ctx.strokeStyle = mode.value === "dark" ? "rgba(91,210,212,.72)" : "rgba(8,145,163,.70)";
-    ctx.lineWidth = building ? 0.85 : 1.45;
-    ctx.stroke(hex);
+    if (closeUp) {
+      ctx.scale(0.91, 0.91);
+      ctx.strokeStyle = mode.value === "dark" ? "rgba(91,210,212,.72)" : "rgba(8,145,163,.70)";
+      ctx.lineWidth = building ? 0.85 : 1.45;
+      ctx.stroke(hex);
+    } else {
+      ctx.fillStyle = "rgba(32,172,184,.22)";
+      ctx.fill(hex);
+    }
     ctx.restore();
   }
   if (building) {
@@ -179,6 +281,7 @@ function hexStamp(
     }
   }
   if (diff) {
+    ctx.save();
     ctx.scale(0.76, 0.76);
     ctx.strokeStyle = {
       match: "#22c55e",
@@ -188,20 +291,22 @@ function hexStamp(
     }[diff];
     ctx.lineWidth = 4;
     ctx.stroke(hex);
+    ctx.restore();
   }
-  // Bound retained sprite pixels even if an editor cycles through many palette combinations.
-  const limit = Math.floor((8 * 1024 * 1024) / (4 * image.width * image.height));
-  if (stamps.size >= limit) stamps.delete(stamps.keys().next().value!);
-  stamps.set(key, image);
-  return image;
+  if (highlighted) {
+    ctx.fillStyle = "rgba(56,189,248,.42)";
+    ctx.fill(hex);
+    ctx.scale(0.9, 0.9);
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = "#075985";
+    ctx.stroke(hex);
+    ctx.scale(0.92, 0.92);
+    ctx.strokeStyle = "#e0f2fe";
+    ctx.stroke(hex);
+  }
 }
 
-function paintCell(
-  surface: Surface,
-  index: number,
-  cell: PlanAppearance | undefined,
-  marker: boolean,
-) {
+function paintCell(surface: Surface, index: number, cell: PlanAppearance | undefined) {
   const { ctx: context, stampScale } = surface;
   const key = hexKey(index, props.cols);
   const { x, y } = hexCenter(index, props.cols);
@@ -210,18 +315,54 @@ function paintCell(
   const border = building
     ? (buildings.value.borders.get(key) ?? (cell?.building?.cells ? 0 : 63))
     : 0;
-  const stamp = hexStamp(
-    surface,
-    border,
-    cell?.tile?.value,
-    !!cell?.claim?.value,
-    !!building,
-    diff,
-  );
-  const w = stamp.width / stampScale,
-    h = stamp.height / stampScale;
-  context.drawImage(stamp, x - w / 2, y - h / 2, w, h);
-  if (marker && building && (!cell?.building?.cells?.length || cell.building.cells[0] === index)) {
+  const natural = terrainAt(props.terrain, index);
+  const tile = cell?.tile?.value ?? props.surroundingPaving?.get(index);
+  const color = tile
+    ? props.pavingStyle.fill(Number(tile))
+    : natural
+      ? props.terrainStyle.fills[terrainKind(natural[1])]
+      : empty;
+  let mark: Path2D | undefined;
+  if (surface.closeUp) {
+    if (tile) mark = pavingMarks.get(Number(tile));
+    else if (natural && natural[1] > 0) mark = waterRipples;
+  }
+  const claimed = !!cell?.claim?.value;
+  const highlighted = props.highlighted.has(index);
+  if (stampScale > 4) {
+    context.save();
+    context.translate(x, y);
+    drawHex(context, surface.closeUp, color, mark, claimed, !!building, border, diff, highlighted);
+    context.restore();
+  } else {
+    const cacheKey = [
+      color,
+      surface.closeUp ? tile : "",
+      mark === waterRipples,
+      claimed,
+      !!building,
+      diff,
+      border,
+      highlighted,
+    ].join("|");
+    let stamp = surface.stamps.get(cacheKey);
+    if (!stamp) {
+      stamp = document.createElement("canvas");
+      stamp.width = Math.ceil((HEX_WIDTH + 4) * stampScale);
+      stamp.height = Math.ceil(44 * stampScale);
+      const ctx = stamp.getContext("2d")!;
+      ctx.setTransform(stampScale, 0, 0, stampScale, stamp.width / 2, stamp.height / 2);
+      drawHex(ctx, surface.closeUp, color, mark, claimed, !!building, border, diff, highlighted);
+      const limit = Math.floor((8 * 1024 * 1024) / (4 * stamp.width * stamp.height));
+      if (surface.stamps.size >= limit) surface.stamps.delete(surface.stamps.keys().next().value!);
+      surface.stamps.set(cacheKey, stamp);
+    }
+    const w = stamp.width / stampScale,
+      h = stamp.height / stampScale;
+    context.drawImage(stamp, x - w / 2, y - h / 2, w, h);
+  }
+  // Footprint contours read at a distance; keep a symbol for legacy point markers.
+  if (!surface.closeUp && building && !cell?.building?.cells?.length) {
     context.save();
     context.translate(x, y);
     context.lineWidth = 1;
@@ -236,10 +377,6 @@ function paintCell(
     context.closePath();
     context.fill();
     context.stroke();
-    context.fillStyle = "white";
-    context.textAlign = "center";
-    context.font = "bold 9px sans-serif";
-    context.fillText(building.slice(0, 2).toUpperCase(), 0, 6);
     context.restore();
   }
 }
@@ -249,7 +386,7 @@ function resetSurface() {
   if (!el || !width.value || !height.value) return;
   // The overview only needs to be sharp up to the start of close-up detail.
   const resolution = Math.min(
-    Math.max(1, window.devicePixelRatio),
+    Math.max(1, pixelRatio.value),
     4096 / gridWidth.value,
     4096 / gridHeight.value,
   );
@@ -263,7 +400,12 @@ function resetSurface() {
   const style = getComputedStyle(el);
   empty = style.getPropertyValue("--ui-bg-elevated");
   edge = style.getPropertyValue("--ui-border-accented");
-  overview = { ctx: context, stampScale: Math.max(1, resolution), stamps: new Map() };
+  overview = {
+    closeUp: false,
+    ctx: context,
+    stampScale: Math.max(1, resolution),
+    stamps: new Map(),
+  };
 
   // Every empty row is identical apart from its odd-row offset. Blit one row
   // instead of visiting the board's entire bounding rectangle.
@@ -273,13 +415,11 @@ function resetSurface() {
   strip.height = Math.ceil((40 + 2 * margin) * sy);
   const row = strip.getContext("2d")!;
   row.setTransform(sx, 0, 0, sy, margin * sx, margin * sy);
-  row.fillStyle = empty;
-  row.strokeStyle = edge;
+
   for (let col = 0; col < props.cols; col++) {
     row.save();
     row.translate((col + 0.5) * HEX_WIDTH, 20);
-    row.fill(hex);
-    row.stroke(hex);
+    drawHex(row, false, empty, undefined, false, false, 0, undefined, false);
     row.restore();
   }
   for (let z = 0; z < props.rows; z++) {
@@ -291,12 +431,37 @@ function resetSurface() {
       strip.height / sy,
     );
   }
-  for (const [key, cell] of props.cells) {
-    if (!cell.tile?.value && !cell.claim?.value && !cell.building?.value) continue;
-    const [x, z] = key.split(",").map(Number);
-    paintCell(overview, z! * props.cols + x!, cell, true);
+  if (props.terrain) {
+    for (let i = 0; i < props.terrain.samples.length; i++) {
+      if (props.terrain.samples[i]) paintCell(overview, i, props.cells.get(hexKey(i, props.cols)));
+    }
   }
-  for (const i of visited) paintCell(overview, i, props.preview(i), true);
+  // Paving can have coverage even where the terrain atlas has no sample.
+  for (const i of props.surroundingPaving?.keys() ?? []) {
+    if (!props.terrain?.samples[i]) paintCell(overview, i, props.cells.get(hexKey(i, props.cols)));
+  }
+  for (const [key, cell] of props.cells) {
+    const [x, z] = key.split(",").map(Number);
+    const index = z! * props.cols + x!;
+    if (props.terrain?.samples[index] || props.surroundingPaving?.has(index)) continue;
+    if (
+      !cell.tile?.value &&
+      !cell.claim?.value &&
+      !cell.building?.value &&
+      !props.highlighted.has(z! * props.cols + x!)
+    )
+      continue;
+    paintCell(overview, z! * props.cols + x!, cell);
+  }
+  for (const i of props.highlighted) {
+    if (
+      !props.terrain?.samples[i] &&
+      !props.surroundingPaving?.has(i) &&
+      !props.cells.has(hexKey(i, props.cols))
+    )
+      paintCell(overview, i, undefined);
+  }
+  for (const i of visited) paintCell(overview, i, props.preview(i));
   refreshDetail(true);
 }
 
@@ -315,8 +480,12 @@ let detailFrame = 0;
 let detailResolution = 0;
 let zooming = false;
 let finishZoom: ReturnType<typeof setTimeout>;
-// Start sharpening before the overview markers give way to readable nameplates.
-const detailOpacity = computed(() => Math.max(0, Math.min(1, (scale.value - 0.65) / 0.25)));
+// Use displayed hex width, independent of board size or the zoom slider value.
+const hexPixels = computed(() => HEX_WIDTH * scale.value);
+const detailOpacity = computed(() => Math.max(0, Math.min(1, (hexPixels.value - 14) / 10)));
+const labelOpacity = computed(() => Math.max(0, Math.min(1, (hexPixels.value - 29) / 9)));
+// Nameplates grow more slowly than their footprints, leaving room for full names.
+const plateScale = computed(() => Math.min(1.2, 1.2 / Math.max(1, scale.value)));
 function releaseHiddenDetail() {
   if (detailOpacity.value || !detailCanvas.value) return;
   detailBox.value = undefined;
@@ -326,12 +495,12 @@ function releaseHiddenDetail() {
 }
 
 function drawCell(index: number, cell?: PlanAppearance) {
-  if (overview) paintCell(overview, index, cell, true);
+  if (overview) paintCell(overview, index, cell);
   const box = detailBox.value;
   if (!detail || !box) return;
   const { x, y } = hexCenter(index, props.cols);
   if (x + half >= box.left && x - half <= box.right && y + 20 >= box.top && y - 20 <= box.bottom) {
-    paintCell(detail, index, cell, false);
+    paintCell(detail, index, cell);
   }
 }
 
@@ -367,7 +536,7 @@ function refreshDetail(force = false) {
     h = box.bottom - box.top;
   // Render slightly ahead of the gesture: nearby zoom steps reuse this same sharp bitmap.
   // One screen pixel is sufficient while scaling. Resolve high-DPI detail after the last input.
-  const desired = s * (zooming ? Math.min(1, window.devicePixelRatio) : window.devicePixelRatio);
+  const desired = s * (zooming ? Math.min(1, pixelRatio.value) : pixelRatio.value);
   const bucket = 2 ** (Math.ceil(2 * Math.log2(desired)) / 2);
   const resolution = Math.min(bucket, 4096 / w, 4096 / h);
   const old = detailBox.value;
@@ -386,8 +555,9 @@ function refreshDetail(force = false) {
   el.height = Math.max(1, Math.ceil(h * resolution));
   const ctx = el.getContext("2d");
   if (!ctx) return;
-  const stampScale = Math.min(4, Math.max(1, Math.ceil(resolution)));
-  if (force || detail?.stampScale !== stampScale) detail = { ctx, stampScale, stamps: new Map() };
+  const stampScale = Math.max(1, Math.ceil(resolution));
+  if (force || detail?.stampScale !== stampScale)
+    detail = { ctx, closeUp: true, stampScale, stamps: new Map() };
   const surface = detail!;
   ctx.setTransform(
     el.width / w,
@@ -409,7 +579,6 @@ function refreshDetail(force = false) {
         surface,
         index,
         visited.has(index) ? props.preview(index) : props.cells.get(hexKey(index, props.cols)),
-        false,
       );
     }
   }
@@ -436,7 +605,7 @@ const measure = document.createElement("canvas").getContext("2d")!;
 measure.font = "600 10px system-ui";
 const nameplates = computed(() => {
   const box = detailBox.value;
-  if (!box) return [];
+  if (!box || !labelOpacity.value) return [];
   return buildings.value.labels.flatMap((label) => {
     if (
       label.x + label.width / 2 < box.left ||
@@ -446,7 +615,7 @@ const nameplates = computed(() => {
     )
       return [];
     let text = label.name;
-    const available = label.width - 12;
+    const available = label.width / plateScale.value - 12;
     if (measure.measureText(text).width > available) {
       const words = text.trim().split(/\s+/);
       text =
@@ -464,7 +633,7 @@ const nameplates = computed(() => {
       {
         ...label,
         text,
-        plateWidth: Math.min(label.width - 4, measure.measureText(text).width + 8),
+        plateWidth: Math.min(available + 8, measure.measureText(text).width + 8),
       },
     ];
   });
@@ -477,7 +646,22 @@ function scheduleSurface() {
       resetSurface();
     });
 }
-watch([gridWidth, gridHeight, () => mode.value, palette], scheduleSurface, { flush: "post" });
+watch(
+  [
+    gridWidth,
+    gridHeight,
+    pixelRatio,
+    () => mode.value,
+    () => props.terrainStyle,
+    () => props.pavingStyle,
+    () => props.terrain,
+    () => props.surroundingPaving,
+  ],
+  scheduleSurface,
+  {
+    flush: "post",
+  },
+);
 let wheelAnchor: BrushPoint | undefined;
 function wheelZoom(event: WheelEvent) {
   if (!event.deltaY || pointer !== undefined || panStart.value) return;
@@ -553,9 +737,31 @@ watch(
     }
   },
 );
+watch(
+  () => props.highlighted,
+  (current, previous) => {
+    if (redrawFrame) return;
+    const redraw = (i: number) => drawCell(i, props.cells.get(hexKey(i, props.cols)));
+    for (const i of previous) if (!current.has(i)) redraw(i);
+    for (const i of current) if (!previous.has(i)) redraw(i);
+  },
+);
 onMounted(scheduleSurface);
 
 const panStart = shallowRef<{ id: number; x: number; y: number; left: number; top: number }>();
+function centerOnCell([x, z]: [number, number]) {
+  const view = viewport.value,
+    el = canvas.value;
+  if (!view || !el) return;
+  view.scrollLeft =
+    el.offsetLeft + (x + 0.5 + (z & 1) / 2) * HEX_WIDTH * scale.value - view.clientWidth / 2;
+  view.scrollTop = el.offsetTop + (20 + 30 * z) * scale.value - view.clientHeight / 2;
+}
+defineExpose({
+  focus: () => canvas.value?.focus({ preventScroll: true }),
+  centerOnCell,
+  isInteracting: () => pointer !== undefined || !!panStart.value,
+});
 function startPan(event: PointerEvent) {
   if (event.button !== 1 || pointer !== undefined || panStart.value) return;
   event.preventDefault();
@@ -592,11 +798,32 @@ function point(event: PointerEvent, rect: DOMRect): BrushPoint {
     y: ((event.clientY - rect.top) * gridHeight.value) / rect.height,
   };
 }
-function visit(index: number) {
-  if (visited.has(index)) return;
-  visited.add(index);
-  drawCell(index, props.preview(index));
+const brushPointer = shallowRef<BrushPoint>();
+const bigBrush = computed(() =>
+  props.bigHexOrigin && !props.disabled && !props.pan
+    ? bigHexAt(brushPointer.value ?? center.value, props.bigHexOrigin)
+    : undefined,
+);
+const enclosedPath = computed(
+  () => bigBrush.value && outlines(bigHexCells(bigBrush.value, props.cols, props.rows)),
+);
+function visit(index: number, point: BrushPoint) {
+  const cells = props.bigHexOrigin
+    ? bigHexCells(bigHexAt(point, props.bigHexOrigin), props.cols, props.rows)
+    : [index];
+  for (const cell of cells) {
+    if (visited.has(cell)) continue;
+    visited.add(cell);
+    drawCell(cell, props.preview(cell));
+  }
 }
+watch(
+  () => props.bigHexOrigin,
+  () => {
+    brushPointer.value = undefined;
+    if (pointer !== undefined && visited.size) finish(false);
+  },
+);
 let edgeTimer: ReturnType<typeof setTimeout> | undefined;
 let scheduledEdge = "";
 function clearEdge() {
@@ -604,8 +831,15 @@ function clearEdge() {
   edgeTimer = undefined;
   scheduledEdge = "";
 }
-function considerGrowth(index: number) {
-  if (index < 0 || pointer !== undefined || panStart.value) {
+watch(() => props.viewingTerrain, clearEdge);
+function considerGrowth(index: number, painted = false) {
+  if (
+    (props.viewingTerrain && !painted) ||
+    props.selecting ||
+    index < 0 ||
+    pointer !== undefined ||
+    panStart.value
+  ) {
     clearEdge();
     return;
   }
@@ -630,6 +864,7 @@ watch(
   () => [props.gridX, props.gridZ, props.cols, props.rows] as const,
   async ([left, top, cols], [oldLeft, oldTop, oldCols]) => {
     clearEdge();
+    brushPointer.value = undefined;
     if (pointer !== undefined) finish(false);
     const dx = oldLeft - left,
       dz = oldTop - top;
@@ -651,7 +886,7 @@ function start(event: PointerEvent) {
     event.button !== 0 ||
     panStart.value ||
     props.pan ||
-    props.disabled ||
+    (props.disabled && !props.selecting) ||
     pointer !== undefined
   )
     return;
@@ -666,17 +901,39 @@ function start(event: PointerEvent) {
   pointer = event.pointerId;
   lastPoint = p;
   selected.value = index;
+  if (props.moveSource) {
+    moveGrab.value = props.moveSource.occupied.has(index) ? index : props.moveSource.anchor;
+    return;
+  }
+  if (props.selecting) {
+    selectionStart.value = index;
+    extendSelection = event.shiftKey || event.ctrlKey || event.metaKey;
+    dragCandidate =
+      !extendSelection && props.dragSource?.occupied.has(index) ? props.dragSource : undefined;
+    return;
+  }
+  if (props.bigHexOrigin) brushPointer.value = p;
   emit("start");
-  visit(index);
+  visit(index, p);
 }
 function move(event: PointerEvent) {
   if (!event.isPrimary || (pointer !== undefined && event.pointerId !== pointer)) return;
   const rect = canvas.value!.getBoundingClientRect();
   const end = point(event, rect);
   const index = hexAt(end.x, end.y, props.cols, props.rows);
-  if (index >= 0) selected.value = index;
+  if (index >= 0) {
+    brushPointer.value = props.bigHexOrigin ? end : undefined;
+    selected.value = index;
+    if (dragCandidate && selectionStart.value !== index) draggingSelection.value = dragCandidate;
+  }
   if (pointer === undefined) considerGrowth(index);
-  if (pointer === undefined || !props.drag) return;
+  if (
+    pointer === undefined ||
+    props.moveSource ||
+    selectionStart.value !== undefined ||
+    !props.drag
+  )
+    return;
   const samples = event.getCoalescedEvents?.() ?? [];
   for (const sample of [...samples, event]) {
     const p = point(sample, rect);
@@ -692,9 +949,34 @@ function finish(commit: boolean) {
   const indices = [...visited];
   visited.clear();
   if (canvas.value?.hasPointerCapture(id)) canvas.value.releasePointerCapture(id);
-  if (commit && !props.disabled) {
+  if (moveGrab.value !== undefined) {
+    const from = moveGrab.value;
+    moveGrab.value = undefined;
+    if (commit && props.moveSource?.anchor !== undefined)
+      emit(
+        "moveSelection",
+        from === selected.value ? props.moveSource.anchor : from,
+        selected.value,
+      );
+    return;
+  }
+  if (selectionStart.value !== undefined) {
+    const from = selectionStart.value;
+    const dragged = draggingSelection.value;
+    selectionStart.value = undefined;
+    draggingSelection.value = dragCandidate = undefined;
+    if (dragged) {
+      if (commit && dragged === props.dragSource && from !== selected.value)
+        emit("moveSelection", from, selected.value);
+      return;
+    }
+    if (commit && props.selecting)
+      emit("pick", boxIndices(from, selected.value, props.cols), extendSelection);
+    return;
+  }
+  if (commit && !props.disabled && !props.selecting) {
     emit("stroke", indices);
-    considerGrowth(selected.value);
+    considerGrowth(selected.value, true);
   }
   // Replace the preview with the optimistic result (or restore on cancellation).
   void nextTick(() => {
@@ -704,7 +986,11 @@ function finish(commit: boolean) {
 function end(event: PointerEvent) {
   if (event.pointerId !== pointer) return;
   move(event);
-  finish(true);
+  const pt = point(event, canvas.value!.getBoundingClientRect());
+  finish(
+    (!props.moveSource && !draggingSelection.value) ||
+      hexAt(pt.x, pt.y, props.cols, props.rows) >= 0,
+  );
 }
 function keys(event: KeyboardEvent) {
   if (
@@ -718,14 +1004,24 @@ function keys(event: KeyboardEvent) {
   }
   if (event.ctrlKey || event.metaKey || event.altKey) return;
   if (event.key === "Escape") {
+    if (props.moveSource) emit("cancelMove");
+    else if (props.selecting && pointer === undefined) emit("clearSelection");
     finish(false);
     return;
   }
   if (event.key === "Enter" || event.key === " ") {
     event.preventDefault();
-    if (!props.disabled && pointer === undefined) {
+    if (pointer !== undefined) return;
+    if (props.moveSource?.anchor !== undefined)
+      emit("moveSelection", props.moveSource.anchor, selected.value);
+    else if (props.selecting) emit("pick", [selected.value], event.shiftKey);
+    else if (!props.disabled) {
       emit("start");
-      emit("stroke", [selected.value]);
+      emit(
+        "stroke",
+        bigBrush.value ? bigHexCells(bigBrush.value, props.cols, props.rows) : [selected.value],
+      );
+      if (props.viewingTerrain) considerGrowth(selected.value, true);
     }
     return;
   }
@@ -737,6 +1033,7 @@ function keys(event: KeyboardEvent) {
   };
   const offset = keys[event.key];
   if (!offset) return;
+  brushPointer.value = undefined;
   event.preventDefault();
   selected.value =
     Math.max(0, Math.min(props.rows - 1, Math.floor(selected.value / props.cols) + offset[1])) *
@@ -758,8 +1055,13 @@ watch(
     if (disabled) finish(false);
   },
 );
+watch([() => props.selecting, () => props.pan], () => {
+  clearEdge();
+  finish(false);
+});
 onMounted(() => window.addEventListener("blur", cancelPan));
 function cancelPan() {
+  finish(false);
   endPan();
 }
 onBeforeUnmount(() => {
@@ -793,19 +1095,34 @@ onBeforeUnmount(() => {
       <!-- Allow edge hexes to pan to the center even when zoomed out. -->
       <div
         class="relative grid h-max min-h-full w-max min-w-full place-items-center"
-        :style="{ padding: `${height / 2}px ${width / 2}px` }"
+        :style="{
+          padding: `${height / 2 + margin * 30 * scale}px ${width / 2 + margin * HEX_WIDTH * scale}px`,
+        }"
       >
+        <ClaimPlannerWorldMargin
+          v-if="surroundings"
+          :data="surroundings"
+          :cols="cols"
+          :rows="rows"
+          :fills="terrainStyle.fills"
+          :paving-fill="pavingStyle.fill"
+          :scale="scale"
+        />
         <canvas
           ref="canvas"
-          class="block select-none"
+          class="relative block select-none"
           :style="{ width: gridWidth * scale + 'px', height: gridHeight * scale + 'px' }"
           :class="[
             pan ? 'touch-auto' : 'touch-none',
-            panStart ? 'cursor-grabbing' : !pan && 'cursor-crosshair',
+            panStart || draggingSelection
+              ? 'cursor-grabbing'
+              : moveSource
+                ? 'cursor-move'
+                : !pan && 'cursor-crosshair',
           ]"
           tabindex="0"
           role="application"
-          :aria-label="`Claim grid. ${info}. Arrow keys to move, Enter to place.`"
+          :aria-label="`Claim grid. ${info}. Arrow keys to move, Enter to ${moveSource ? 'move selection, Escape to cancel' : selecting ? 'select, Shift+Enter to extend, Escape to clear' : 'place, Escape for Select mode'}.`"
           @pointerdown="start"
           @pointermove="move"
           @pointerleave="clearEdge"
@@ -842,7 +1159,7 @@ onBeforeUnmount(() => {
         >
           <g
             class="transition-opacity duration-100 motion-reduce:transition-none"
-            :style="{ opacity: detailBox ? detailOpacity : 0 }"
+            :style="{ opacity: detailBox ? labelOpacity : 0 }"
             font-family="system-ui,sans-serif"
             font-weight="600"
             font-size="10"
@@ -851,7 +1168,7 @@ onBeforeUnmount(() => {
             <g
               v-for="plate in nameplates"
               :key="plate.x + ',' + plate.y"
-              :transform="`translate(${plate.x} ${plate.y})`"
+              :transform="`translate(${plate.x} ${plate.y}) scale(${plateScale})`"
             >
               <rect
                 :x="-plate.plateWidth / 2"
@@ -867,6 +1184,36 @@ onBeforeUnmount(() => {
               <text y="3.5" fill="#fff5df">{{ plate.text }}</text>
             </g>
           </g>
+          <rect
+            v-if="marquee"
+            v-bind="marquee"
+            fill="#38bdf8"
+            fill-opacity=".16"
+            stroke="#0284c7"
+            stroke-width="1.5"
+            vector-effect="non-scaling-stroke"
+          />
+          <path
+            v-if="movePaths?.perimeter"
+            :d="movePaths.perimeter"
+            :transform="moveTransform"
+            vector-effect="non-scaling-stroke"
+            fill-rule="evenodd"
+            fill="#f59e0b"
+            fill-opacity=".25"
+            stroke="#b45309"
+            stroke-dasharray="3 2"
+          />
+          <path
+            v-if="movePaths"
+            :d="movePaths.footprint"
+            fill-rule="evenodd"
+            vector-effect="non-scaling-stroke"
+            :transform="moveTransform"
+            fill="#38bdf8"
+            fill-opacity=".4"
+            stroke="#075985"
+          />
           <path
             v-if="perimeterPath"
             :d="perimeterPath"
@@ -881,12 +1228,18 @@ onBeforeUnmount(() => {
             fill-opacity=".4"
             stroke="currentColor"
           />
+          <path v-if="enclosedPath" :d="enclosedPath" fill="var(--ui-primary)" fill-opacity=".15" />
           <path
+            vector-effect="non-scaling-stroke"
             :d="outline"
-            :transform="`translate(${center.x} ${center.y}) scale(0.94)`"
+            :transform="
+              bigBrush
+                ? `translate(${bigBrush.x} ${bigBrush.y}) scale(3)`
+                : `translate(${center.x} ${center.y}) scale(0.94)`
+            "
             fill="none"
             stroke="var(--ui-primary)"
-            stroke-width="2"
+            :stroke-width="Math.min(2, Math.max(0.7, hexPixels / 12))"
           />
         </svg>
       </div>

@@ -1,7 +1,9 @@
 mod footprint;
 mod grid;
 pub(crate) mod import;
+mod moves;
 mod sharing;
+mod terrain;
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
@@ -16,7 +18,10 @@ use sea_orm::{
 };
 use serde::{Deserialize, Serialize};
 
-pub(super) fn routes() -> Router<DatabaseConnection> {
+pub(super) fn routes(
+    state: crate::AppState,
+    atlas_directory: std::path::PathBuf,
+) -> Router<DatabaseConnection> {
     Router::new()
         .route("/api/bitcraft/claim-plans", post(create))
         .route(
@@ -38,6 +43,12 @@ pub(super) fn routes() -> Router<DatabaseConnection> {
         .route(
             "/api/bitcraft/claim-plans/{id}/unlock",
             post(sharing::unlock),
+        )
+        .route(
+            "/api/bitcraft/claim-plans/{id}/terrain",
+            get(terrain::read)
+                .with_state(state)
+                .layer(axum::Extension(atlas_directory)),
         )
         .route("/api/bitcraft/claim-plans/{id}/grow", post(grid::grow))
         .route("/api/bitcraft/claim-plans/{id}", get(read).post(edit))
@@ -129,6 +140,7 @@ struct Cursor {
 
 #[derive(Serialize, FromQueryResult)]
 struct Change {
+    move_group: Option<i32>,
     perimeter: Option<Vec<i32>>,
     building_id: Option<i32>,
     direction: Option<i32>,
@@ -192,7 +204,10 @@ async fn read(
     let grid = grid::Grid::from_query_result(&plan, "").map_err(database_error)?;
     let name = plan.try_get("", "name").map_err(database_error)?;
     let changes = Change::find_by_statement(sql(
-        "SELECT * FROM claim_plan_change WHERE plan = $1 AND revision > $2 ORDER BY revision LIMIT $3",
+        "WITH page AS (SELECT revision,move_group FROM claim_plan_change WHERE plan=$1 AND revision>$2 ORDER BY revision LIMIT $3),
+         tail AS (SELECT * FROM page ORDER BY revision DESC LIMIT 1)
+         SELECT c.* FROM claim_plan_change c,tail WHERE c.plan=$1 AND c.revision>$2
+         AND (c.revision<=tail.revision OR c.move_group=tail.move_group) ORDER BY c.revision",
         [id.clone().into(), cursor.after.into(), PAGE_SIZE.into()],
     )).all(&tx).await.map_err(database_error)?;
     let live=LiveLayer::find_by_statement(sql("SELECT l.layer,l.claim::text AS claim FROM claim_plan_live l JOIN claim_plan_available_layer c ON c.plan=l.plan AND c.layer=l.layer WHERE l.plan=$1 ORDER BY l.layer",[id.into()])).all(&tx).await.map_err(database_error)?;
@@ -206,13 +221,13 @@ async fn read(
             parts: plan.try_get("", "parts").map_err(database_error)?,
             live,
             name,
-            more: changes.len() == PAGE_SIZE as usize,
+            more: changes.len() >= PAGE_SIZE as usize,
             changes,
         }),
     ))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 enum Field {
     Tile,
@@ -247,6 +262,10 @@ struct BrushCell {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 enum Action {
+    Move(moves::SelectionMove),
+    Rotate {
+        revisions: Vec<i32>,
+    },
     #[serde(rename = "delete_layer")]
     DeleteLayer {
         layer: i32,
@@ -288,12 +307,27 @@ struct Edit {
     action: Action,
 }
 
+#[derive(Debug, PartialEq)]
+struct EditError(StatusCode, std::borrow::Cow<'static, str>);
+
+impl From<Error> for EditError {
+    fn from((status, message): Error) -> Self {
+        Self(status, message.into())
+    }
+}
+
+impl IntoResponse for EditError {
+    fn into_response(self) -> axum::response::Response {
+        (self.0, self.1).into_response()
+    }
+}
+
 async fn edit(
     State(db): State<DatabaseConnection>,
     Path(id): Path<String>,
     headers: HeaderMap,
     Json(body): Json<Edit>,
-) -> Result<Json<i32>, Error> {
+) -> Result<Json<i32>, EditError> {
     append(&db, &id, headers, body).await.map(Json)
 }
 
@@ -302,7 +336,7 @@ async fn append(
     link: &str,
     headers: HeaderMap,
     mut body: Edit,
-) -> Result<i32, Error> {
+) -> Result<i32, EditError> {
     let author = label(&body.author, 40)?;
     let request_id = label(&body.request_id, 64)?;
     let tx = db.begin().await.map_err(database_error)?;
@@ -319,7 +353,7 @@ async fn append(
         .await
         .map_err(database_error)?
     {
-        return row.try_get("", "revision").map_err(database_error);
+        return Ok(row.try_get("", "revision").map_err(database_error)?);
     }
     if matches!(body.action, Action::Set { .. } | Action::Brush { .. })
         && body.grid_version != grid.grid_version
@@ -342,6 +376,19 @@ async fn append(
         .map_err(database_error)?;
 
     let editor = body.editor.as_deref().map(|s| label(s, 64)).transpose()?;
+    let mut batch = moves::Batch::new(&tx, id, revision, &author, editor.as_deref(), &request_id);
+    if matches!(body.action, Action::Move(_) | Action::Rotate { .. }) {
+        if body.grid_version != grid.grid_version {
+            return Err(CONFLICT.into());
+        }
+        match body.action {
+            Action::Move(selection) => batch.apply(grid, selection).await?,
+            Action::Rotate { revisions } => batch.rotate(grid, revisions).await?,
+            _ => unreachable!(),
+        }
+        tx.commit().await.map_err(database_error)?;
+        return Ok(revision);
+    }
     let mut indices = None;
     let mut perimeter = None;
     let mut building_id = None;
@@ -358,20 +405,24 @@ async fn append(
         ),
         Action::DeleteLayer { layer } => {
             if layer == 0 {
-                return Err((StatusCode::BAD_REQUEST, "Ground cannot be deleted."));
+                return Err((StatusCode::BAD_REQUEST, "Ground cannot be deleted.").into());
             }
             require_layer(&tx, id, layer).await?;
             (layer, 0, 0, "delete_layer".to_owned(), None, None)
         }
-        Action::Revert { revision } | Action::Redo { revision } => {
-            let change = toggle_target(&tx, id, revision, redo, cols).await?;
+        Action::Revert { revision: target } | Action::Redo { revision: target } => {
+            if batch.toggle(target, redo, cols).await? {
+                tx.commit().await.map_err(database_error)?;
+                return Ok(revision);
+            }
+            let change = toggle_target(&tx, id, target, redo, cols).await?;
             (
                 change.layer,
                 change.x,
                 change.z,
                 change.kind,
                 None,
-                Some(revision),
+                Some(target),
             )
         }
         action => {
@@ -385,7 +436,7 @@ async fn append(
                     expected,
                 } => {
                     if !(0..cols).contains(&x) || !(0..rows).contains(&z) {
-                        return Err((StatusCode::BAD_REQUEST, "Tile outside the grid."));
+                        return Err((StatusCode::BAD_REQUEST, "Tile outside the grid.").into());
                     }
                     (
                         layer,
@@ -419,7 +470,7 @@ async fn append(
                     .map_err(database_error)?
                     .is_some()
             {
-                return Err((StatusCode::BAD_REQUEST, "Live claim layers are read-only."));
+                return Err((StatusCode::BAD_REQUEST, "Live claim layers are read-only.").into());
             }
             let value = value.as_deref().map(|s| label(s, 100)).transpose()?;
             if let Some(v) = &value {
@@ -429,7 +480,7 @@ async fn append(
                     Field::Building => true,
                 };
                 if !valid {
-                    return Err((StatusCode::BAD_REQUEST, "Invalid tile value."));
+                    return Err((StatusCode::BAD_REQUEST, "Invalid tile value.").into());
                 }
             }
             let mut anchor = None;
@@ -443,11 +494,12 @@ async fn append(
                     return Err((
                         StatusCode::BAD_REQUEST,
                         "Invalid building position or rotation.",
-                    ));
+                    )
+                        .into());
                 }
                 let desc = footprint::description(&tx, b.id).await?;
                 if value.as_deref() != Some(desc.name.as_str()) {
-                    return Err(CONFLICT);
+                    return Err(CONFLICT.into());
                 }
                 let submitted: std::collections::HashSet<_> =
                     cells.iter().map(|c| c.index).collect();
@@ -472,7 +524,8 @@ async fn append(
                     return Err((
                         StatusCode::BAD_REQUEST,
                         "Footprint does not match the building description.",
-                    ));
+                    )
+                        .into());
                 }
                 perimeter = Some(
                     shape
@@ -488,19 +541,21 @@ async fn append(
                 return Err((
                     StatusCode::BAD_REQUEST,
                     "Select a building description for a multi-hex placement.",
-                ));
+                )
+                    .into());
             }
             let painted =
                 validate_stroke(&tx, id, layer, field.name(), &value, &cells, cols, rows).await?;
             if matches!(field, Field::Building) {
                 if value.is_some() {
-                    require_clearance(
+                    require_building_space(
                         &tx,
                         id,
                         layer,
                         &painted,
                         perimeter.as_deref().unwrap_or_default(),
                         cols,
+                        &[],
                     )
                     .await?;
                 } else {
@@ -545,7 +600,7 @@ async fn toggle_target(
     revision: i32,
     redo: bool,
     cols: i32,
-) -> Result<Change, Error> {
+) -> Result<Change, EditError> {
     let change = Change::find_by_statement(sql(
         "SELECT * FROM claim_plan_change WHERE plan = $1 AND revision = $2 AND reverts IS NULL",
         [id.into(), revision.into()],
@@ -563,7 +618,7 @@ async fn toggle_target(
         .map_err(database_error)?
         .is_some();
     if active == redo {
-        return Err(CONFLICT);
+        return Err(CONFLICT.into());
     }
     if change.kind == "building" {
         let footprint = change
@@ -571,13 +626,14 @@ async fn toggle_target(
             .clone()
             .unwrap_or_else(|| vec![change.z * cols + change.x]);
         if redo == change.value.is_some() {
-            require_clearance(
+            require_building_space(
                 tx,
                 id,
                 change.layer,
                 &footprint,
                 change.perimeter.as_deref().unwrap_or_default(),
                 cols,
+                &[],
             )
             .await?;
         }
@@ -588,7 +644,8 @@ async fn toggle_target(
             return Err((
                 StatusCode::CONFLICT,
                 "Undo overlapping building edits first.",
-            ));
+            )
+                .into());
         }
     }
     if change.kind == "layer" && !redo {
@@ -601,7 +658,8 @@ async fn toggle_target(
             return Err((
                 StatusCode::CONFLICT,
                 "Undo the edits on this layer before removing it.",
-            ));
+            )
+                .into());
         }
     }
     // Restoring a layer or undoing its deletion makes it available again.
@@ -693,40 +751,57 @@ async fn validate_stroke(
     Ok(painted)
 }
 
-// A cleared placement still exists in the append-only history. Its representative
-// hex tells us whether its perimeter is currently reserved. Perimeters may overlap.
-async fn require_clearance(
+// A footprint cell belongs to its latest active edit. A perimeter is reserved
+// while the placement still owns its representative cell. Perimeters can overlap.
+async fn require_building_space(
     tx: &sea_orm::DatabaseTransaction,
     id: &str,
     layer: i32,
     cells: &[i32],
     perimeter: &[i32],
     cols: i32,
-) -> Result<(), Error> {
-    let occupied = tx
-        .query_one_raw(sql(
-            "SELECT 1 FROM claim_plan_active_change b
+    vacated: &[i32],
+) -> Result<(), EditError> {
+    #[derive(FromQueryResult)]
+    struct Blocker {
+        name: String,
+        x: i32,
+        z: i32,
+        hex: i32,
+        reserved: bool,
+    }
+    let blocker = Blocker::find_by_statement(sql(
+        "SELECT b.value AS name,b.x,b.z,hit.hex,hit.reserved FROM claim_plan_active_change b
+         CROSS JOIN LATERAL (
+             SELECT i AS hex,i AS owner_hex,false AS reserved
+             FROM unnest(COALESCE(b.cells,ARRAY[b.z*$5+b.x])) i WHERE i=ANY($3) OR i=ANY($4)
+             UNION ALL
+             SELECT i,COALESCE(b.cells[1],b.z*$5+b.x),true
+             FROM unnest(b.perimeter) i WHERE i=ANY($3)
+         ) hit
          WHERE b.plan=$1 AND b.layer=$2 AND b.kind='building' AND b.value IS NOT NULL
-           AND (b.perimeter && $3 OR COALESCE(b.cells,ARRAY[b.z*$5+b.x]) && $4)
+           AND b.revision <> ALL($6)
+           AND (b.perimeter && $3 OR COALESCE(b.cells,ARRAY[b.z*$5+b.x]) && ($3 || $4))
            AND NOT EXISTS (SELECT 1 FROM claim_plan_active_change later
                WHERE later.plan=b.plan AND later.layer=b.layer AND later.kind=b.kind
-               AND later.revision>b.revision AND COALESCE(b.cells[1],b.z*$5+b.x)
-                 = ANY(COALESCE(later.cells,ARRAY[later.z*$5+later.x])))
+               AND later.revision>b.revision AND hit.owner_hex=ANY(COALESCE(later.cells,ARRAY[later.z*$5+later.x])))
          LIMIT 1",
-            [
-                id.into(),
-                layer.into(),
-                cells.to_vec().into(),
-                perimeter.to_vec().into(),
-                cols.into(),
-            ],
-        ))
-        .await
-        .map_err(database_error)?;
-    if occupied.is_some() {
-        return Err((
+        [id.into(),layer.into(),cells.to_vec().into(),perimeter.to_vec().into(),cols.into(),vacated.to_vec().into()]
+    )).one(tx).await.map_err(database_error)?;
+    if let Some(b) = blocker {
+        let reason = if b.reserved { "reserves" } else { "occupies" };
+        return Err(EditError(
             StatusCode::CONFLICT,
-            "This building needs clearance around its footprint.",
+            format!(
+                "{} at ({}, {}) {} hex ({}, {}) on this layer.",
+                b.name,
+                b.x,
+                b.z,
+                reason,
+                b.hex % cols,
+                b.hex / cols
+            )
+            .into(),
         ));
     }
     Ok(())
@@ -818,7 +893,7 @@ mod tests {
             send("competing", set(0, Field::Tile, "2", 0))
         );
         let tile = match (first, competing) {
-            (Ok(tile), Err(CONFLICT)) | (Err(CONFLICT), Ok(tile)) => tile,
+            (Ok(tile), Err(err)) | (Err(err), Ok(tile)) if err == CONFLICT.into() => tile,
             other => panic!("expected exactly one accepted edit: {other:?}"),
         };
         let (replacement, building) = tokio::join!(
@@ -830,7 +905,7 @@ mod tests {
         let revert = |revision| Action::Revert { revision };
         assert!(send("occupied", revert(layer)).await.is_err());
         send("undo-first", revert(tile)).await.unwrap();
-        assert_eq!(send("undo-again", revert(tile)).await, Err(CONFLICT));
+        assert_eq!(send("undo-again", revert(tile)).await, Err(CONFLICT.into()));
         let active = Change::find_by_statement(sql(
             "SELECT * FROM claim_plan_active_change WHERE plan = $1 ORDER BY revision",
             [id.clone().into()],
@@ -850,10 +925,10 @@ mod tests {
         send("undo-layer", revert(layer)).await.unwrap();
         assert_eq!(
             send("missing-layer", set(0, Field::Claim, "claimed", 0)).await,
-            Err(CONFLICT)
+            Err(CONFLICT.into())
         );
         let redo = |revision| Action::Redo { revision };
-        assert_eq!(send("orphan-redo", redo(tile)).await, Err(CONFLICT));
+        assert_eq!(send("orphan-redo", redo(tile)).await, Err(CONFLICT.into()));
         send("redo-layer", redo(layer)).await.unwrap();
         let brush = |second_expected| Action::Brush {
             building: None,
@@ -871,14 +946,17 @@ mod tests {
                 },
             ],
         };
-        assert_eq!(send("stale-stroke", brush(123)).await, Err(CONFLICT));
+        assert_eq!(send("stale-stroke", brush(123)).await, Err(CONFLICT.into()));
         let stroke = send("stroke", brush(0)).await.unwrap();
         let over = send("over", set(0, Field::Tile, "14", stroke))
             .await
             .unwrap();
         send("undo-stroke", revert(stroke)).await.unwrap();
         send("redo-stroke", redo(stroke)).await.unwrap();
-        assert_eq!(send("duplicate-redo", redo(stroke)).await, Err(CONFLICT));
+        assert_eq!(
+            send("duplicate-redo", redo(stroke)).await,
+            Err(CONFLICT.into())
+        );
         // Restoring the stroke keeps it under the later single-hex replacement.
         send("original-order", set(0, Field::Tile, "1", over))
             .await

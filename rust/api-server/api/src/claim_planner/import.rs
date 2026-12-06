@@ -15,6 +15,88 @@ struct LiveBuilding {
     z: Option<i64>,
 }
 
+#[derive(FromQueryResult)]
+pub(super) struct Landmark {
+    building_id: i32,
+    direction: i32,
+    x: i32,
+    z: i32,
+}
+
+impl Landmark {
+    pub(super) fn coordinates(self) -> ((i32, i32), Cell) {
+        ((self.building_id, self.direction), (self.x, self.z))
+    }
+}
+
+// Old imports did not save their world origin. Match their original anchors (even if
+// later edited) against present buildings of the same type and rotation.
+pub(super) async fn recover_origin(
+    tx: &DatabaseTransaction,
+    id: &str,
+    name: &str,
+    grid: &Grid,
+    landmarks: impl Iterator<Item = ((i32, i32), Cell)>,
+    preferred: Option<Cell>,
+) -> Result<Option<Cell>, Error> {
+    let old = Landmark::find_by_statement(sql(
+        "SELECT building_id,direction,x,z FROM claim_plan_change
+         WHERE plan=$1 AND layer=0 AND building_id IS NOT NULL AND author='Claim import'
+         AND EXISTS(SELECT 1 FROM claim_plan p WHERE p.id=$1 AND p.name=$2)",
+        [id.into(), name.into()],
+    ))
+    .all(tx)
+    .await
+    .map_err(database_error)?;
+    if old.is_empty() {
+        return Ok(None);
+    }
+    let mut by_kind = HashMap::<_, HashSet<Cell>>::new();
+    for (kind, cell) in landmarks {
+        by_kind.entry(kind).or_default().insert(cell);
+    }
+    let Some(seed) = old
+        .iter()
+        .filter(|b| by_kind.contains_key(&(b.building_id, b.direction)))
+        .min_by_key(|b| by_kind[&(b.building_id, b.direction)].len())
+    else {
+        return Ok(None);
+    };
+    let mut candidates = Vec::new();
+    for &(x, z) in &by_kind[&(seed.building_id, seed.direction)] {
+        let offset = (x - seed.x - grid.grid_x, z - seed.z - grid.grid_z);
+        if offset.1 % 2 != 0 {
+            continue;
+        }
+        let score = old
+            .iter()
+            .filter(|b| {
+                by_kind
+                    .get(&(b.building_id, b.direction))
+                    .is_some_and(|cells| {
+                        cells
+                            .contains(&(b.x + grid.grid_x + offset.0, b.z + grid.grid_z + offset.1))
+                    })
+            })
+            .count();
+        if score >= old.len().min(3) {
+            let distance = preferred.map_or(0, |(x, z)| {
+                offset.0.abs_diff(x) as u64 + offset.1.abs_diff(z) as u64
+            });
+            candidates.push((score, std::cmp::Reverse(distance), offset));
+        }
+    }
+    candidates.sort_unstable_by(|a, b| b.cmp(a));
+    let Some(&(score, _, offset)) = candidates.first() else {
+        return Ok(None);
+    };
+    // Without a known claim boundary, don't show terrain for an ambiguous match.
+    if preferred.is_none() && candidates.get(1).is_some_and(|c| c.0 == score) {
+        return Ok(None);
+    }
+    Ok(Some(offset))
+}
+
 struct Building {
     id: i32,
     name: String,
@@ -24,12 +106,20 @@ struct Building {
     perimeter: Vec<Cell>,
 }
 
+#[derive(Default, Deserialize)]
+pub(crate) struct ImportOptions {
+    #[serde(default)]
+    separate_layers: Vec<Field>,
+}
+
 pub(crate) async fn create(
     State(state): State<AppState>,
     Path(claim): Path<i64>,
+    options: Option<Json<ImportOptions>>,
 ) -> Result<impl IntoResponse, Error> {
     let (name, snapshot) = load(&state, claim).await?;
-    let plan = persist(&state.conn, name, claim, snapshot).await?;
+    let options = options.map(|Json(options)| options).unwrap_or_default();
+    let plan = persist(&state.conn, name, claim, snapshot, &options).await?;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(plan)))
 }
 
@@ -210,6 +300,7 @@ async fn persist(
     name: String,
     claim: i64,
     snap: Snapshot,
+    options: &ImportOptions,
 ) -> Result<CreatedPlan, Error> {
     let (cols, rows) = (snap.cols, snap.rows);
     let tx = db.begin().await.map_err(database_error)?;
@@ -232,7 +323,7 @@ async fn persist(
         revision: 0,
         cols,
     };
-    write_snapshot(&mut writer, &snap, 0, 0, 0).await?;
+    write_snapshot(&mut writer, &snap, 0, 0, 0, options).await?;
     tx.commit().await.map_err(database_error)?;
     Ok(plan)
 }
@@ -243,20 +334,42 @@ async fn write_snapshot(
     base: i32,
     x: i32,
     z: i32,
+    options: &ImportOptions,
 ) -> Result<(), Error> {
     let cols = writer.cols;
     let index = |i: i32| (i / snap.cols + z) * cols + i % snap.cols + x;
     let indices = |v: &[i32]| v.iter().copied().map(index).collect::<Vec<_>>();
+    let claim_layer = writer
+        .layer_for(options, Field::Claim, base, "Claim tiles")
+        .await?;
+    let paving_layer = writer
+        .layer_for(options, Field::Tile, base, "Paving")
+        .await?;
+    let building_layer = writer
+        .layer_for(options, Field::Building, base, "Buildings")
+        .await?;
     writer
-        .write(base, "claim", "claimed", indices(&snap.claimed), None)
+        .write(
+            claim_layer,
+            "claim",
+            "claimed",
+            indices(&snap.claimed),
+            None,
+        )
         .await?;
     for (material, cells) in &snap.paving {
         writer
-            .write(base, "tile", &material.to_string(), indices(cells), None)
+            .write(
+                paving_layer,
+                "tile",
+                &material.to_string(),
+                indices(cells),
+                None,
+            )
             .await?;
     }
     // Real structures can overlap (e.g. on platforms). Keep both intact and individually editable.
-    let mut occupied = vec![(base, HashSet::<i32>::new(), HashSet::<i32>::new())];
+    let mut occupied = vec![(building_layer, HashSet::<i32>::new(), HashSet::<i32>::new())];
     for building in &snap.buildings {
         let cells = indices(&building.cells);
         let perimeter = indices(&building.perimeter);
@@ -268,19 +381,13 @@ async fn write_snapshot(
         }) {
             Some(i) => i,
             None => {
-                let name = format!("Structures {}", occupied.len() + 1);
-                let layer = writer.revision + 1;
-                writer.write(layer, "layer", &name, vec![], None).await?;
-                if base != 0 {
-                    writer
-                        .tx
-                        .execute_raw(sql(
-                            "INSERT INTO claim_plan_part(plan,layer,parent) VALUES($1,$2,$3)",
-                            [writer.plan.into(), layer.into(), base.into()],
-                        ))
-                        .await
-                        .map_err(database_error)?;
-                }
+                let prefix = if building_layer == base {
+                    "Structures"
+                } else {
+                    "Buildings"
+                };
+                let name = format!("{prefix} {}", occupied.len() + 1);
+                let layer = writer.add_layer(base, &name).await?;
                 occupied.push((layer, HashSet::new(), HashSet::new()));
                 occupied.len() - 1
             }
@@ -313,6 +420,37 @@ struct ImportWriter<'a> {
 }
 
 impl ImportWriter<'_> {
+    async fn layer_for(
+        &mut self,
+        options: &ImportOptions,
+        field: Field,
+        base: i32,
+        name: &str,
+    ) -> Result<i32, Error> {
+        if options.separate_layers.contains(&field) {
+            self.add_layer(base, name).await
+        } else {
+            Ok(base)
+        }
+    }
+
+    async fn add_layer(&mut self, parent: i32, name: &str) -> Result<i32, Error> {
+        let layer = self.revision + 1;
+        self.write(layer, "layer", name, vec![], None).await?;
+        // Ground has no creation revision. New-plan imports use top-level layers;
+        // attached imports keep every part under the claim's existing group.
+        if parent != 0 {
+            self.tx
+                .execute_raw(sql(
+                    "INSERT INTO claim_plan_part(plan,layer,parent) VALUES($1,$2,$3)",
+                    [self.plan.into(), layer.into(), parent.into()],
+                ))
+                .await
+                .map_err(database_error)?;
+        }
+        Ok(layer)
+    }
+
     async fn write(
         &mut self,
         layer: i32,
@@ -369,6 +507,7 @@ mod tests {
                 vec![building(), building()],
             )
             .unwrap(),
+            &ImportOptions::default(),
         )
         .await
         .unwrap();
