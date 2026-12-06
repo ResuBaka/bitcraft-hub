@@ -47,6 +47,7 @@ tower-cookies = "0.11.0"
 dotenvy = "0.15.7"
 metrics = { version = "0.24.6", default-features = false }
 metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
+ring = "0.17.14"
 nanoid = "0.5.0"
 config = "0.15.27"
 kanal = "0.1.1"

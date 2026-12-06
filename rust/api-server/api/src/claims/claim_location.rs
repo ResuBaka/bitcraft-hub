@@ -744,6 +744,44 @@ impl ClaimLocationSubscriptions {
         out
     }
 
+    /// Read one ready region, including edits that have not yet been compacted.
+    pub(crate) fn planner_tiles(
+        &self,
+        region: Region,
+        claim: u64,
+    ) -> Option<std::collections::HashSet<TileCoordinates>> {
+        let regions = self.regions.read();
+        let region = regions.get(&region)?.read();
+        let Overworld::Ready(index) = &region.overworld else {
+            return None;
+        };
+        if !region.initial_applied
+            || region
+                .missing_locations
+                .values()
+                .any(|&owner| owner == claim)
+        {
+            return None;
+        }
+        let base = &index.base;
+        let mut tiles = std::collections::HashSet::new();
+        if let Some(slot) = base.claims.iter().position(|&id| id == claim) {
+            for (i, &owner) in base.claim_slots.iter().enumerate() {
+                if owner as usize == slot && !index.edits.contains_key(&base.ids[i]) {
+                    tiles.insert(unpack(base.coords[i]));
+                }
+            }
+        }
+        tiles.extend(
+            base.wide_by_id
+                .values()
+                .chain(index.edits.values().flatten())
+                .filter(|t| t.claim == claim)
+                .map(|t| t.coords),
+        );
+        Some(tiles)
+    }
+
     pub(super) fn map_tiles(
         &self,
         bounds: Bounds,
@@ -1123,15 +1161,20 @@ mod tests {
     fn tiles_can_move_between_the_overworld_and_interiors() {
         let index = ClaimLocationSubscriptions::default();
         index.reset(1);
+        assert_eq!(index.planner_tiles(1, 99), None);
         index.claims_initial(1, []);
         index.locations_initial(1, []);
         index.finish_initial(1);
         index.claim(1, 42, Some(99));
+        assert_eq!(index.planner_tiles(1, 99), None);
         assert_eq!(index.lookup(1, 1, 1000, 2000), ClaimAtLocation::Unknown);
         index.location(1, 42, Some((7, 1, 2)));
         assert_eq!(index.lookup(1, 1, 1000, 2000), ClaimAtLocation::Unclaimed);
         index.claim(1, 42, Some(101));
         index.location(1, 42, Some((1, 1, 2)));
+        assert_eq!(index.planner_tiles(1, 101), Some([(1, 2)].into()));
+        assert!(index.planner_tiles(1, 99).unwrap().is_empty());
+        assert_eq!(index.planner_tiles(2, 101), None);
         assert_eq!(index.lookup(1, 1, 1000, 2000), ClaimAtLocation::Claim(101));
         index.location(1, 42, Some((7, 1, 2)));
         assert_eq!(index.lookup(1, 1, 1000, 2000), ClaimAtLocation::Unclaimed);

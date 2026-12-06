@@ -40,6 +40,7 @@ const items = computed(() => [
         label: "Account Overview",
         to: "/tools/account-overview",
       },
+      { label: "Claim Planner", to: "/tools/claim-planner" },
     ],
   },
 ]);

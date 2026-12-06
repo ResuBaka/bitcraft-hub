@@ -74,6 +74,14 @@ mod m20261126_000002_atlas_resource_locations;
 mod m20261126_000003_atlas_resource_subscription;
 mod m20261126_000004_atlas_resource_clusters;
 mod m20261126_000005_atlas_resource_cluster_positions;
+mod m20261205_000002_claim_planner;
+mod m20261205_000003_claim_brush;
+mod m20261206_000001_claim_import;
+mod m20261206_000002_claim_layers;
+mod m20261206_000003_claim_sharing;
+mod m20261206_000004_claim_edit_code;
+mod m20261206_000005_claim_layer_deletion;
+mod m20261206_000006_construction_recipe_buildings;
 
 pub struct Migrator;
 
@@ -155,6 +163,14 @@ impl MigratorTrait for Migrator {
             Box::new(m20261126_000003_atlas_resource_subscription::Migration),
             Box::new(m20261126_000004_atlas_resource_clusters::Migration),
             Box::new(m20261126_000005_atlas_resource_cluster_positions::Migration),
+            Box::new(m20261205_000002_claim_planner::Migration),
+            Box::new(m20261205_000003_claim_brush::Migration),
+            Box::new(m20261206_000001_claim_import::Migration),
+            Box::new(m20261206_000002_claim_layers::Migration),
+            Box::new(m20261206_000003_claim_sharing::Migration),
+            Box::new(m20261206_000004_claim_edit_code::Migration),
+            Box::new(m20261206_000005_claim_layer_deletion::Migration),
+            Box::new(m20261206_000006_construction_recipe_buildings::Migration),
         ]
     }
 }

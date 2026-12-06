@@ -1,4 +1,5 @@
 pub(crate) mod subscriptions;
+mod construction_recipes;
 pub(super) mod atlas_players;
 pub(super) mod atlas_roads;
 
@@ -1091,6 +1092,7 @@ pub(crate) fn start_websocket_bitcraft_logic(
             crafting_recipe_desc: crafting_recipe_desc_tx.clone(),
             skill_desc: skill_desc_tx.clone(),
             building_desc: building_desc_tx.clone(),
+            construction_recipe_desc: construction_recipes::start(&global_app_state),
             collectible_desc: collectible_desc_tx.clone(),
             claim_tech_desc: claim_tech_desc_worker.tx(),
             resource_desc: resource_desc_tx.clone(),

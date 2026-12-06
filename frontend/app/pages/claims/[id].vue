@@ -1123,6 +1123,8 @@ watch(
         <UCard :ui="{ body: 'sm:p-1 p-0', header: 'sm:p-3 p-0' }">
           <div>
             <nav class="flex flex-wrap gap-2 p-4" aria-label="Claim information">
+              <UButton size="xs" variant="subtle" icon="i-lucide-map" label="Import into Claim Planner"
+                :to="{path: '/tools/claim-planner', query: {claim: route.params.id.toString()}, hash: '#import-claim'}" />
               <UButton
                 v-for="item in tabItems"
                 :key="item.value"

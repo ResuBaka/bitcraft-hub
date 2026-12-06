@@ -3,6 +3,7 @@
 mod auction_listing_state;
 mod buildings;
 mod cargo_desc;
+mod claim_planner;
 mod claim_tech_desc;
 mod claim_tech_state;
 mod claims;
@@ -1200,6 +1201,10 @@ fn create_app(config: &Config, state: AppState, prometheus: PrometheusHandle) ->
         )
         .merge(player_state::get_routes())
         .merge(claims::get_routes())
+        .merge(claim_planner::routes().with_state(state.conn.clone()))
+        .route("/api/bitcraft/claim-plans/{id}/claim-layers", axum::routing::post(claim_planner::import::attach))
+        .route("/api/bitcraft/claim-plans/{id}/live/{layer}", axum::routing::get(claim_planner::import::refresh))
+        .route("/api/bitcraft/claim-plans/import/{claim}", axum::routing::post(claim_planner::import::create))
         .merge(empires::get_routes())
         .merge(buildings::get_routes())
         .merge(inventory::get_routes())
@@ -1315,6 +1320,7 @@ fn create_app(config: &Config, state: AppState, prometheus: PrometheusHandle) ->
                         .map(|origin| origin.parse::<HeaderValue>().unwrap())
                         .collect::<Vec<HeaderValue>>(),
                 )
+                .allow_headers([axum::http::header::CONTENT_TYPE, axum::http::header::AUTHORIZATION, axum::http::HeaderName::from_static("x-plan-edit-code")])
                 .allow_methods(Any),
         )
         .layer(CompressionLayer::new())

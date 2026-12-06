@@ -195,6 +195,28 @@ impl AtlasRoads {
         self.regions.write().remove(&region);
     }
 
+    pub(crate) fn planner_paving(
+        &self,
+        region: Region,
+        tiles: &std::collections::HashSet<Cell>,
+    ) -> Option<HashMap<Cell, i32>> {
+        let regions = self.regions.read();
+        let roads = regions.get(&region).filter(|r| r.ready)?;
+        let chunks: std::collections::HashSet<_> = tiles.iter().copied().map(chunk).collect();
+        let mut paving = HashMap::<Cell, i32>::new();
+        for group in chunks.iter().filter_map(|c| roads.chunks.get(c)) {
+            for &(cell, id) in group.keys() {
+                if tiles.contains(&cell) {
+                    paving
+                        .entry(cell)
+                        .and_modify(|v| *v = (*v).min(id))
+                        .or_insert(id);
+                }
+            }
+        }
+        Some(paving)
+    }
+
     fn viewport_cells(
         &self,
         bounds: Viewport,

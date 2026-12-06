@@ -28,6 +28,17 @@ useSeoMeta({
           />
         </div>
       </UCard>
+      <UCard>
+        <div class="flex h-full flex-col items-start gap-4">
+          <div>
+            <h2 class="text-lg font-semibold">Claim Planner</h2>
+            <p class="mt-1 text-sm text-muted">
+              Plan paving, claim tiles and buildings together on a layered hex grid.
+            </p>
+          </div>
+          <UButton to="/tools/claim-planner" label="Open Claim Planner" trailing-icon="i-lucide-arrow-right" />
+        </div>
+      </UCard>
     </div>
   </UContainer>
 </template>

@@ -195,6 +195,7 @@ shared_tables!(
     crafting_recipe_desc: CraftingRecipeDesc => global,
     skill_desc: SkillDesc => global,
     building_desc: BuildingDesc => global,
+    construction_recipe_desc: ConstructionRecipeDesc => global,
     collectible_desc: CollectibleDesc => global,
     claim_tech_desc: ClaimTechDesc => global,
     resource_desc: ResourceDesc => global,
