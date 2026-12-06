@@ -1109,7 +1109,8 @@ pub(crate) fn start_websocket_bitcraft_logic(
         let mut remove_desc = false;
 
         let handshakes = Arc::new(tokio::sync::Semaphore::new(1));
-        let snapshots = Arc::new(tokio::sync::Semaphore::new(1));
+        let startup_slots = usize::from(config.spacetimedb.startup_slots.get());
+        let snapshots = Arc::new(tokio::sync::Semaphore::new(startup_slots));
         let mut previous_startup = None;
         // Register every configured region before spawning any connection task,
         // including regions still waiting behind the startup gate.

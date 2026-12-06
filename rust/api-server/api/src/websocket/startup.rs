@@ -1,4 +1,4 @@
-//! Pipeline one regional WebSocket handshake ahead of the active initial snapshot.
+//! Pipeline one regional WebSocket handshake ahead of the active initial snapshots.
 use std::{future::Future, sync::Arc};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;

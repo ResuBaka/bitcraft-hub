@@ -130,11 +130,14 @@ from PostgreSQL. The sockets process handshake and disconnect events during
 that load. Table subscriptions and HTTP serving start only after the load
 succeeds, so live updates cannot be overwritten by the startup reads.
 
-While SpacetimeDB delivers one region's initial snapshot, the API opens the
-next region's WebSocket in configuration order. That socket waits to subscribe
-until the SDK reports the previous snapshot applied. Only one regional snapshot
-and one handshake ahead of it are allowed at a time, including on reconnect.
-A failed region releases its slot before retry backoff so others can start.
+Set `startup_slots` under `[spacetimedb]` (or
+`BITCRAFT_HUB_API__SPACETIMEDB__STARTUP_SLOTS`) to limit how many regional
+initial snapshots can load at once. The default is `1`. For example, with
+`startup_slots = 3`, three regions can load snapshots while one more WebSocket
+connects and waits to subscribe. First attempts start in configuration order;
+reconnects share the same slots. A region releases its slot when the SDK
+reports its snapshot applied or the attempt ends. Established connections and
+the global connection do not count toward the limit.
 
 When `[spacetimedb].database` is set, the global connection supplies the shared
 description tables (including equipment, tools, food and buffs), player names,

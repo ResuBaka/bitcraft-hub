@@ -210,6 +210,8 @@ impl From<UpstreamCompression> for spacetimedb_sdk::Compression {
 #[serde(default)]
 pub(crate) struct SpacetimeDbConfig {
     pub(crate) compression: UpstreamCompression,
+    /// Maximum concurrent regional initial snapshots, including reconnects.
+    pub(crate) startup_slots: std::num::NonZeroU16,
     /// Application-side initial snapshot chunks for inventory/vault only.
     /// Zero restores the original single-vector handoff for A/B comparisons.
     pub(crate) initial_batch_rows: usize,
@@ -236,6 +238,7 @@ impl Default for SpacetimeDbConfig {
             // TEMPORARY: zero subscriptions by default while diagnosing sync RSS.
             skip_state_tables: false,
             initial_batch_rows: 1_000,
+            startup_slots: std::num::NonZeroU16::MIN,
             compression: UpstreamCompression::default(),
             domain: "localhost".to_string(),
             protocol: "https://".to_string(),
@@ -392,6 +395,16 @@ impl Config {
 #[cfg(test)]
 mod spacetimedb_url_tests {
     use super::Config;
+
+    #[test]
+    fn regional_startup_slots_default_to_one_and_must_be_positive() {
+        let default: Config = serde_json::from_str(r#"{"spacetimedb":{}}"#).unwrap();
+        assert_eq!(default.spacetimedb.startup_slots.get(), 1);
+        let configured: Config =
+            serde_json::from_str(r#"{"spacetimedb":{"startup_slots":3}}"#).unwrap();
+        assert_eq!(configured.spacetimedb.startup_slots.get(), 3);
+        assert!(serde_json::from_str::<Config>(r#"{"spacetimedb":{"startup_slots":0}}"#).is_err());
+    }
 
     #[test]
     fn uses_default_or_configured_base_port() {
