@@ -2976,6 +2976,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a282da65faaf38286cf3be983213fcf1d2e2a58700e808f83f4ea9a4804bc0"
 
 [[package]]
+name = "memmap2"
+version = "0.9.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6b0ca1155a9ecc25aa12e8313a119f32edf0255fea2f44839c4ac0a12b2ac157"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "memoffset"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4188,6 +4197,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a0d197bd2c9dc6e53b84da9556a69ba4cdfab8619eb41a8bd1cc2027a0f6b1d"
 
 [[package]]
+name = "ruzstd"
+version = "0.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7c1c839d570d835527c9a5e4db7cb2198683a988cb9d7293fc8674e6bd58fc8"
+dependencies = [
+ "twox-hash",
+]
+
+[[package]]
 name = "ryu"
 version = "1.0.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4858,7 +4876,7 @@ dependencies = [
 [[package]]
 name = "spacetimedb-bindings-macro"
 version = "2.10.1"
-source = "git+https://github.com/ResuBaka/SpacetimeDB?branch=feature%2Fno-client-cache-feature#33b669986d612fab53ee5069377c46c1bbef0681"
+source = "git+https://github.com/ResuBaka/SpacetimeDB?branch=feature%2Fno-client-cache-feature#26827fdbce5405f9a56ec2005659540b88040bf5"
 dependencies = [
  "heck 0.4.1",
  "humantime",
@@ -4870,7 +4888,7 @@ dependencies = [
 [[package]]
 name = "spacetimedb-client-api-messages"
 version = "2.10.1"
-source = "git+https://github.com/ResuBaka/SpacetimeDB?branch=feature%2Fno-client-cache-feature#33b669986d612fab53ee5069377c46c1bbef0681"
+source = "git+https://github.com/ResuBaka/SpacetimeDB?branch=feature%2Fno-client-cache-feature#26827fdbce5405f9a56ec2005659540b88040bf5"
 dependencies = [
  "bytes",
  "bytestring",
@@ -4889,7 +4907,7 @@ dependencies = [
 [[package]]
 name = "spacetimedb-data-structures"
 version = "2.10.1"
-source = "git+https://github.com/ResuBaka/SpacetimeDB?branch=feature%2Fno-client-cache-feature#33b669986d612fab53ee5069377c46c1bbef0681"
+source = "git+https://github.com/ResuBaka/SpacetimeDB?branch=feature%2Fno-client-cache-feature#26827fdbce5405f9a56ec2005659540b88040bf5"
 dependencies = [
  "ahash 0.8.12",
  "crossbeam-queue",
@@ -4903,7 +4921,7 @@ dependencies = [
 [[package]]
 name = "spacetimedb-lib"
 version = "2.10.1"
-source = "git+https://github.com/ResuBaka/SpacetimeDB?branch=feature%2Fno-client-cache-feature#33b669986d612fab53ee5069377c46c1bbef0681"
+source = "git+https://github.com/ResuBaka/SpacetimeDB?branch=feature%2Fno-client-cache-feature#26827fdbce5405f9a56ec2005659540b88040bf5"
 dependencies = [
  "anyhow",
  "blake3",
@@ -4919,7 +4937,7 @@ dependencies = [
 [[package]]
 name = "spacetimedb-metrics"
 version = "2.10.1"
-source = "git+https://github.com/ResuBaka/SpacetimeDB?branch=feature%2Fno-client-cache-feature#33b669986d612fab53ee5069377c46c1bbef0681"
+source = "git+https://github.com/ResuBaka/SpacetimeDB?branch=feature%2Fno-client-cache-feature#26827fdbce5405f9a56ec2005659540b88040bf5"
 dependencies = [
  "arrayvec",
  "itertools 0.12.1",
@@ -4930,7 +4948,7 @@ dependencies = [
 [[package]]
 name = "spacetimedb-primitives"
 version = "2.10.1"
-source = "git+https://github.com/ResuBaka/SpacetimeDB?branch=feature%2Fno-client-cache-feature#33b669986d612fab53ee5069377c46c1bbef0681"
+source = "git+https://github.com/ResuBaka/SpacetimeDB?branch=feature%2Fno-client-cache-feature#26827fdbce5405f9a56ec2005659540b88040bf5"
 dependencies = [
  "bitflags",
  "either",
@@ -4942,7 +4960,7 @@ dependencies = [
 [[package]]
 name = "spacetimedb-query-builder"
 version = "2.10.1"
-source = "git+https://github.com/ResuBaka/SpacetimeDB?branch=feature%2Fno-client-cache-feature#33b669986d612fab53ee5069377c46c1bbef0681"
+source = "git+https://github.com/ResuBaka/SpacetimeDB?branch=feature%2Fno-client-cache-feature#26827fdbce5405f9a56ec2005659540b88040bf5"
 dependencies = [
  "spacetimedb-lib",
 ]
@@ -4950,7 +4968,7 @@ dependencies = [
 [[package]]
 name = "spacetimedb-sats"
 version = "2.10.1"
-source = "git+https://github.com/ResuBaka/SpacetimeDB?branch=feature%2Fno-client-cache-feature#33b669986d612fab53ee5069377c46c1bbef0681"
+source = "git+https://github.com/ResuBaka/SpacetimeDB?branch=feature%2Fno-client-cache-feature#26827fdbce5405f9a56ec2005659540b88040bf5"
 dependencies = [
  "anyhow",
  "arrayvec",
@@ -4981,7 +4999,7 @@ dependencies = [
 [[package]]
 name = "spacetimedb-sdk"
 version = "2.10.1"
-source = "git+https://github.com/ResuBaka/SpacetimeDB?branch=feature%2Fno-client-cache-feature#33b669986d612fab53ee5069377c46c1bbef0681"
+source = "git+https://github.com/ResuBaka/SpacetimeDB?branch=feature%2Fno-client-cache-feature#26827fdbce5405f9a56ec2005659540b88040bf5"
 dependencies = [
  "brotli 9.1.1",
  "bytes",
@@ -4992,10 +5010,12 @@ dependencies = [
  "http",
  "libdeflater",
  "log",
+ "memmap2",
  "native-tls",
  "once_cell",
  "prometheus",
  "rustls-platform-verifier",
+ "ruzstd",
  "spacetimedb-client-api-messages",
  "spacetimedb-data-structures",
  "spacetimedb-lib",
@@ -5007,6 +5027,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "tokio-websockets",
+ "zstd",
 ]
 
 [[package]]
@@ -5794,6 +5815,12 @@ dependencies = [
  "syn 2.0.117",
  "termcolor",
 ]
+
+[[package]]
+name = "twox-hash"
+version = "2.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 
 [[package]]
 name = "typeid"
