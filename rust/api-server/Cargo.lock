@@ -4876,7 +4876,7 @@ dependencies = [
 [[package]]
 name = "spacetimedb-bindings-macro"
 version = "2.10.1"
-source = "git+https://github.com/ResuBaka/SpacetimeDB?branch=feature%2Fno-client-cache-feature#26827fdbce5405f9a56ec2005659540b88040bf5"
+source = "git+https://github.com/ResuBaka/SpacetimeDB?branch=feature%2Fno-client-cache-feature#62b6ec8d0a438b81b8e9165de2c924605c046514"
 dependencies = [
  "heck 0.4.1",
  "humantime",
@@ -4888,7 +4888,7 @@ dependencies = [
 [[package]]
 name = "spacetimedb-client-api-messages"
 version = "2.10.1"
-source = "git+https://github.com/ResuBaka/SpacetimeDB?branch=feature%2Fno-client-cache-feature#26827fdbce5405f9a56ec2005659540b88040bf5"
+source = "git+https://github.com/ResuBaka/SpacetimeDB?branch=feature%2Fno-client-cache-feature#62b6ec8d0a438b81b8e9165de2c924605c046514"
 dependencies = [
  "bytes",
  "bytestring",
@@ -4907,7 +4907,7 @@ dependencies = [
 [[package]]
 name = "spacetimedb-data-structures"
 version = "2.10.1"
-source = "git+https://github.com/ResuBaka/SpacetimeDB?branch=feature%2Fno-client-cache-feature#26827fdbce5405f9a56ec2005659540b88040bf5"
+source = "git+https://github.com/ResuBaka/SpacetimeDB?branch=feature%2Fno-client-cache-feature#62b6ec8d0a438b81b8e9165de2c924605c046514"
 dependencies = [
  "ahash 0.8.12",
  "crossbeam-queue",
@@ -4921,7 +4921,7 @@ dependencies = [
 [[package]]
 name = "spacetimedb-lib"
 version = "2.10.1"
-source = "git+https://github.com/ResuBaka/SpacetimeDB?branch=feature%2Fno-client-cache-feature#26827fdbce5405f9a56ec2005659540b88040bf5"
+source = "git+https://github.com/ResuBaka/SpacetimeDB?branch=feature%2Fno-client-cache-feature#62b6ec8d0a438b81b8e9165de2c924605c046514"
 dependencies = [
  "anyhow",
  "blake3",
@@ -4937,7 +4937,7 @@ dependencies = [
 [[package]]
 name = "spacetimedb-metrics"
 version = "2.10.1"
-source = "git+https://github.com/ResuBaka/SpacetimeDB?branch=feature%2Fno-client-cache-feature#26827fdbce5405f9a56ec2005659540b88040bf5"
+source = "git+https://github.com/ResuBaka/SpacetimeDB?branch=feature%2Fno-client-cache-feature#62b6ec8d0a438b81b8e9165de2c924605c046514"
 dependencies = [
  "arrayvec",
  "itertools 0.12.1",
@@ -4948,7 +4948,7 @@ dependencies = [
 [[package]]
 name = "spacetimedb-primitives"
 version = "2.10.1"
-source = "git+https://github.com/ResuBaka/SpacetimeDB?branch=feature%2Fno-client-cache-feature#26827fdbce5405f9a56ec2005659540b88040bf5"
+source = "git+https://github.com/ResuBaka/SpacetimeDB?branch=feature%2Fno-client-cache-feature#62b6ec8d0a438b81b8e9165de2c924605c046514"
 dependencies = [
  "bitflags",
  "either",
@@ -4960,7 +4960,7 @@ dependencies = [
 [[package]]
 name = "spacetimedb-query-builder"
 version = "2.10.1"
-source = "git+https://github.com/ResuBaka/SpacetimeDB?branch=feature%2Fno-client-cache-feature#26827fdbce5405f9a56ec2005659540b88040bf5"
+source = "git+https://github.com/ResuBaka/SpacetimeDB?branch=feature%2Fno-client-cache-feature#62b6ec8d0a438b81b8e9165de2c924605c046514"
 dependencies = [
  "spacetimedb-lib",
 ]
@@ -4968,7 +4968,7 @@ dependencies = [
 [[package]]
 name = "spacetimedb-sats"
 version = "2.10.1"
-source = "git+https://github.com/ResuBaka/SpacetimeDB?branch=feature%2Fno-client-cache-feature#26827fdbce5405f9a56ec2005659540b88040bf5"
+source = "git+https://github.com/ResuBaka/SpacetimeDB?branch=feature%2Fno-client-cache-feature#62b6ec8d0a438b81b8e9165de2c924605c046514"
 dependencies = [
  "anyhow",
  "arrayvec",
@@ -4999,7 +4999,7 @@ dependencies = [
 [[package]]
 name = "spacetimedb-sdk"
 version = "2.10.1"
-source = "git+https://github.com/ResuBaka/SpacetimeDB?branch=feature%2Fno-client-cache-feature#26827fdbce5405f9a56ec2005659540b88040bf5"
+source = "git+https://github.com/ResuBaka/SpacetimeDB?branch=feature%2Fno-client-cache-feature#62b6ec8d0a438b81b8e9165de2c924605c046514"
 dependencies = [
  "brotli 9.1.1",
  "bytes",
