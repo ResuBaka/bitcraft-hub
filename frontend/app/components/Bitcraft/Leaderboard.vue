@@ -402,6 +402,7 @@ const columnsForSkill = (skill: string) => {
               <UTable
                 :key="selectedSkills"
                 :columns="columnsForSkill(selectedSkills)"
+                :ui="{ th: 'py-3', td: 'py-3' }"
                 :data="rows"
                 :loading="pending && rows.length === 0"
                 :watch-options="{ deep: false }"

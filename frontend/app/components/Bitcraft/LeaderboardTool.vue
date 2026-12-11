@@ -9,7 +9,7 @@ defineProps<{ tool?: LeaderboardTool }>();
   <NuxtLink
     v-if="tool"
     :to="{ name: 'items-type-id', params: { type: 'Item', id: tool.item_id } }"
-    class="inline-flex items-center gap-2 hover:underline"
+    class="inline-flex items-center gap-2 align-middle hover:underline"
   >
     <BitcraftInventoryImg :key="tool.item_id" :item="tool" :width="24" :height="24" aria-hidden="true" />
     {{ tool.name }}

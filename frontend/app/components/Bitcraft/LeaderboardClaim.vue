@@ -357,6 +357,7 @@ const columnsForSkill = computed(() => {
           <UTable
             :key="selectedSkills"
             :columns="columnsForSkill"
+            :ui="{ th: 'py-3', td: 'py-3' }"
             :data="leaderboard?.leaderboard?.[selectedSkills] || []"
             :loading="pending"
             :watch-options="{ deep: false }"
