@@ -23,6 +23,11 @@ pub(crate) const BLOCK_INITIAL_ROWS: bool = cfg!(not(any(
     target_arch = "wasm32",
 )));
 
+// The native gzip path must agree with these cutoffs: slice and streaming
+// decoding report different errors for some malformed messages.
+pub(crate) const SMALL_WIRE_BYTES: usize = 4096;
+pub(crate) const SMALL_PLAIN_BYTES: usize = 8192;
+
 pub(crate) fn decode(raw: &[u8]) -> Result<ServerMessage, WsError> {
     decode_frame(raw, false)
 }
@@ -41,12 +46,7 @@ fn decode_frame(raw: &[u8], block_initial: bool) -> Result<ServerMessage, WsErro
             decode_stream(brotli::Decompressor::new(bytes, 4096), "brotli", block_initial)
         }
         [SERVER_MSG_COMPRESSION_TAG_GZIP, bytes @ ..] => {
-            let gzip = flate2::bufread::GzDecoder::new(bytes);
-            if raw.len() <= 4096 {
-                decode_small(gzip, "gzip", block_initial)
-            } else {
-                decode_stream(gzip, "gzip", block_initial)
-            }
+            decode_gzip(flate2::bufread::GzDecoder::new(bytes), raw.len(), block_initial)
         }
         [SERVER_MSG_COMPRESSION_TAG_ZSTD, bytes @ ..] => {
             let decompress_error = |source| WsError::Decompress {
@@ -56,7 +56,7 @@ fn decode_frame(raw: &[u8], block_initial: bool) -> Result<ServerMessage, WsErro
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let reader = zstd::stream::read::Decoder::with_buffer(bytes).map_err(decompress_error)?;
-                if raw.len() <= 4096 {
+                if raw.len() <= SMALL_WIRE_BYTES {
                     decode_small(reader, "zstd", block_initial)
                 } else {
                     decode_stream(reader, "zstd", block_initial)
@@ -76,10 +76,18 @@ fn decode_frame(raw: &[u8], block_initial: bool) -> Result<ServerMessage, WsErro
     }
 }
 
+pub(crate) fn decode_gzip(reader: impl Read, wire_len: usize, block_initial: bool) -> Result<ServerMessage, WsError> {
+    if wire_len <= SMALL_WIRE_BYTES {
+        decode_small(reader, "gzip", block_initial)
+    } else {
+        decode_stream(reader, "gzip", block_initial)
+    }
+}
+
 // Small transactions usually fit in one slice. Never size this buffer from
 // the wire, and never return a decoded message before checking the trailer.
 fn decode_small(mut reader: impl Read, scheme: &'static str, block_initial: bool) -> Result<ServerMessage, WsError> {
-    let mut scratch = [0; 8192];
+    let mut scratch = [0; SMALL_PLAIN_BYTES];
     let mut n = 0;
     while n < scratch.len() {
         match reader.read(&mut scratch[n..]) {
@@ -220,6 +228,27 @@ pub(crate) fn initial_capacity(rows: &BsatnRowList) -> Option<usize> {
         .flatten()
 }
 
+fn valid_initial_offsets(offsets: &[RowOffset], len: usize) -> bool {
+    if offsets.last().is_some_and(|&end| end > len as u64) {
+        return false;
+    }
+
+    // A non-short-circuiting comparison lets LLVM vectorize adjacent pairs.
+    // On AVX2 the standard library's is_sorted was faster on Region 14.
+    #[cfg(all(feature = "simd-row-offsets", target_arch = "x86_64"))]
+    if offsets.len() >= 64
+        && let Some(simd) = fearless_simd::Level::new().as_avx512()
+    {
+        use fearless_simd::Simd;
+        return simd.vectorize(|| {
+            offsets
+                .windows(2)
+                .fold(true, |valid, pair| valid & (pair[0] <= pair[1]))
+        });
+    }
+    offsets.is_sorted()
+}
+
 impl<R: Read> Decoder<'_, R> {
     fn connection_message(&mut self) -> Result<ServerMessage, DecodeError> {
         // Peek at the v2 BSATN sum tag without consuming it on the usual
@@ -286,7 +315,7 @@ impl<R: Read> Decoder<'_, R> {
             RowSizeHint::RowOffsets(offsets) => {
                 // Variable rows stay contiguous. Reject impossible ranges
                 // before the row iterator can slice out of bounds.
-                if offsets.last().is_some_and(|&end| end > len as u64) || !offsets.is_sorted() {
+                if !valid_initial_offsets(offsets, len) {
                     return Err(DecodeError::Other("invalid initial row offsets".into()));
                 }
             }
@@ -650,6 +679,29 @@ mod tests {
     }
 
     #[test]
+    fn initial_offsets_allow_duplicates_and_check_every_boundary() {
+        for n in [0, 1, 2, 63, 64, 65, 95, 96, 97, 257] {
+            let mut offsets: Vec<_> = (0..n).map(|i| (i / 2) as RowOffset).collect();
+            let len = offsets.last().copied().unwrap_or_default() as usize;
+            assert!(valid_initial_offsets(&offsets, len));
+            for i in 0..n {
+                let old = offsets[i];
+                offsets[i] = u64::MAX;
+                assert!(!valid_initial_offsets(&offsets, len));
+                if i + 1 < n {
+                    // Out of order, but every offset is in range.
+                    offsets[i] = offsets[i + 1] + 1;
+                    assert!(!valid_initial_offsets(&offsets, len + 1));
+                }
+                offsets[i] = old;
+            }
+            if len > 0 {
+                assert!(!valid_initial_offsets(&offsets, len - 1));
+            }
+        }
+    }
+
+    #[test]
     fn contiguous_variable_list_preserves_offsets_and_rejects_late_failure() {
         let len = INITIAL_BLOCK_BYTES + 1;
         let mut raw = snapshot(vec![table(
@@ -688,11 +740,14 @@ mod tests {
         if !BLOCK_INITIAL_ROWS {
             return;
         }
+        let mut offsets: Vec<RowOffset> = (0..129).collect();
+        offsets.swap(63, 64);
         for hint in [
             RowSizeHint::FixedSize(0),
             RowSizeHint::FixedSize(3),
             RowSizeHint::RowOffsets([0, 7, 4].into()),
             RowSizeHint::RowOffsets([0, 9000].into()),
+            RowSizeHint::RowOffsets(offsets.into()),
         ] {
             let mut wire = gzip(&snapshot(vec![table("bad", hint, vec![0; 8192])]));
             assert!(matches!(

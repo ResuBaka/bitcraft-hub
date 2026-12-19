@@ -105,6 +105,18 @@ where
         self.apply_to_client_cache(cache)
     }
 
+    /// Cacheless bindings can dispatch one borrowed table at a time. Older
+    /// bindings still construct an applied diff through the original API.
+    fn invoke_row_callbacks_without_cache(
+        &self,
+        event: &<Self::Module as SpacetimeModule>::EventContext,
+        callbacks: &mut DbCallbacks<Self::Module>,
+        deduplicate_rows: bool,
+    ) {
+        self.apply_to_client_cache_with_row_deduplication(&mut ClientCache::new(None), deduplicate_rows)
+            .invoke_row_callbacks(event, callbacks);
+    }
+
     /// Mark table updates represented in this message as initial subscription batches.
     fn mark_initial(&mut self) {}
 
@@ -242,6 +254,14 @@ where
     fn unsubscribe(self) -> crate::Result<()>;
 }
 
+// Without retained bytes, the wrapper is layout-identical to Row. Let
+// bytemuck check this so slice and owned initial callbacks can share storage.
+#[cfg_attr(
+    not(any(feature = "client-cache", feature = "retain-row-bytes")),
+    repr(transparent),
+    derive(bytemuck::TransparentWrapper),
+    transparent(Row)
+)]
 #[derive(Debug)]
 pub struct WithBsatn<Row> {
     /// Serialized row bytes, retained with `client-cache` or `retain-row-bytes`.
@@ -438,6 +458,20 @@ impl<Row: DeserializeOwned + Debug> TableUpdate<Row> {
         if let Some(count) = crate::streaming_decompression::initial_capacity(&rows) {
             inserts.reserve_exact(count);
         }
+        if let Some((width, bytes)) = rows.fixed_size_rows() {
+            // Buffered messages can reach this point without going through the
+            // streaming decoder's range checks. Never iterate a partial row.
+            let width = usize::from(width);
+            if width == 0 || !bytes.len().is_multiple_of(width) {
+                return Err(InternalError::failed_parse(std::any::type_name::<Row>(), "fixed-size row list").into());
+            }
+            // Keep the original row bytes if a consumer needs them.
+            #[cfg(not(any(feature = "client-cache", feature = "retain-row-bytes")))]
+            if Row::__extend_bsatn_rows(width, bytes, inserts, |row| WithBsatn { row, bsatn: [] }) {
+                self.present = true;
+                return Ok(());
+            }
+        }
         if let Err(err) = Self::parse_from_row_list(inserts, &rows) {
             inserts.truncate(start);
             return Err(err);
@@ -487,14 +521,14 @@ impl<Row: DeserializeOwned + Debug> TableUpdate<Row> {
 
     fn parse_from_row_list(sink: &mut Vec<WithBsatn<Row>>, raw_rows: &ws::common::BsatnRowList) -> crate::Result<()> {
         #[cfg(not(any(feature = "client-cache", feature = "retain-row-bytes")))]
-        if sink.capacity() == 0 {
-            if let Some(bytes) = raw_rows.single_row_slice() {
-                *sink = vec![WithBsatn {
-                    row: Self::decode_row(bytes)?,
-                    bsatn: [],
-                }];
-                return Ok(());
-            }
+        if sink.capacity() == 0
+            && let Some(bytes) = raw_rows.single_row_slice()
+        {
+            *sink = vec![WithBsatn {
+                row: Self::decode_row(bytes)?,
+                bsatn: [],
+            }];
+            return Ok(());
         }
         sink.reserve(raw_rows.len());
         #[cfg(any(feature = "client-cache", feature = "retain-row-bytes"))]
@@ -559,6 +593,47 @@ pub fn transaction_update_iter_table_updates(
 mod table_update_append_tests {
     use super::*;
     use spacetimedb_client_api_messages::websocket::common::RowSizeHint;
+
+    #[test]
+    fn packed_initial_rows_follow_wire_width_and_append_in_order() {
+        use spacetimedb_lib::de::Deserialize;
+
+        #[derive(Debug, Deserialize, PartialEq)]
+        #[sats(crate = spacetimedb_lib)]
+        struct Padded {
+            kind: u8,
+            id: u64,
+            x: i32,
+        }
+
+        let bytes: Vec<_> = (0..129u64)
+            .flat_map(|id| bsatn::to_vec(&(7u8, id, -(id as i32))).unwrap())
+            .collect();
+        let mut direct = Vec::new();
+        assert!(!Padded::__extend_bsatn_rows(12, &bytes, &mut direct, |r| r));
+        let short = &bytes[..bytes.len() - 1];
+        assert!(!Padded::__extend_bsatn_rows(13, short, &mut direct, |r| r));
+        assert!(direct.is_empty());
+        assert!(Padded::__extend_bsatn_rows(13, &bytes, &mut direct, |r| r));
+        let mut parsed = TableUpdate::<Padded>::default();
+        for block in bytes.chunks(64 * 13) {
+            let rows = BsatnRowList::new(RowSizeHint::FixedSize(13), Bytes::copy_from_slice(block));
+            parsed.append_initial_rows(rows).unwrap();
+        }
+        for width in [0, 13] {
+            let invalid = BsatnRowList::new(RowSizeHint::FixedSize(width), Bytes::copy_from_slice(short));
+            assert!(parsed.append_initial_rows(invalid).is_err());
+        }
+        assert_eq!(parsed.inserts().len(), 129);
+        for (i, row) in parsed.inserts().iter().enumerate() {
+            assert_eq!(direct[i], row.row);
+            assert_eq!(row.row.kind, 7);
+            assert_eq!(row.row.id, i as u64);
+            assert_eq!(row.row.x, -(i as i32));
+            #[cfg(any(feature = "client-cache", feature = "retain-row-bytes"))]
+            assert_eq!(row.bsatn, &bytes[i * 13..][..13]);
+        }
+    }
 
     fn raw_rows(values: &[u32]) -> BsatnRowList {
         let bytes = values

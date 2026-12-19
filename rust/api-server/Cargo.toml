@@ -35,8 +35,8 @@ rayon = "1.12.0"
 anyhow = "1.0.105"
 clap = { version = "4.6.9", features = ["derive"] }
 axum-codec = { version = "0.0.20", features = ["serde", "json", "msgpack"] }
-#spacetimedb-sdk = { path = "../../../SpacetimeDB/sdks/rust", default-features = false, features = ["streaming-decompression"] }
-spacetimedb-sdk = { git = "https://github.com/ResuBaka/SpacetimeDB", branch = "feature/no-client-cache-feature", default-features = false, features = ["streaming-decompression", "native-small-gzip"] }
+# Keep the vendored SDK, its SpacetimeDB dependencies and the bindings on the same revision.
+spacetimedb-sdk = { git = "https://github.com/ResuBaka/SpacetimeDB", rev = "b89d7282c3ab06c4c9bc9e45c06b65dd4e2095ff", default-features = false, features = ["streaming-decompression", "native-small-gzip"] }
 ts-rs = "12.0.1"
 tracing = "0.1.44"
 chrono = "0.4.45"

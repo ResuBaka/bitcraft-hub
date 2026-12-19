@@ -70,6 +70,8 @@ pub mod __codegen {
     pub use spacetimedb_query_builder as __query_builder;
     pub use spacetimedb_sats as __sats;
 
+    /// Generated updates can use callback order throughout when there is no cache to apply.
+    pub const CLIENT_CACHE: bool = cfg!(feature = "client-cache");
     pub use crate::__if_client_cache;
     pub use crate::callbacks::{CallbackId, DbCallbacks};
     #[cfg(feature = "client-cache")]

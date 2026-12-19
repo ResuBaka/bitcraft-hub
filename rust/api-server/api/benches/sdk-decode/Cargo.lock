@@ -158,6 +158,20 @@ name = "bytemuck"
 version = "1.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5c76a5792e44e4abe34d3abf15636779261d45a7450612059293d1d2cfc63422"
+dependencies = [
+ "bytemuck_derive",
+]
+
+[[package]]
+name = "bytemuck_derive"
+version = "1.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a1f896587b6f2c069c73d2f0913e2d590c3990285cd2f0b6aa02b786b4c679c"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.3",
+]
 
 [[package]]
 name = "bytes"
@@ -190,6 +204,8 @@ version = "1.2.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5c1599538de2394445747c8cf7935946e3cc27e9625f889d979bfb2aaf569362"
 dependencies = [
+ "jobserver",
+ "libc",
  "shlex",
 ]
 
@@ -608,8 +624,19 @@ checksum = "26145e563e54f2cadc477553f1ec5ee650b00862f0a58bcd12cbdc5f0ea2d2f4"
 dependencies = [
  "cfg-if",
  "libc",
- "r-efi",
+ "r-efi 5.3.0",
  "wasi 0.14.2+wasi-0.2.4",
+]
+
+[[package]]
+name = "getrandom"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "r-efi 6.0.0",
 ]
 
 [[package]]
@@ -844,6 +871,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "jobserver"
+version = "0.1.36"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a1cd2b3c7d559deea925c21c9ec750b70fccb124d77d9d66bdaad54796a61be2"
+dependencies = [
+ "getrandom 0.4.3",
+ "libc",
+]
+
+[[package]]
 name = "js-sys"
 version = "0.3.77"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -886,6 +923,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "68ab91017fe16c622486840e4c83c9a37afeff978bd239b5293d61ece587de66"
 
 [[package]]
+name = "libdeflate-sys"
+version = "1.27.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1be553e65dd566bc924b53a099b6ada959e724965b3599d4414f8e472ef393a0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "libdeflater"
+version = "1.27.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5820a4ffd7233da18345b0e2e3566baaf126e05ca6a373036dd21299427ef6c9"
+dependencies = [
+ "libdeflate-sys",
+]
+
+[[package]]
 name = "linux-raw-sys"
 version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -911,6 +966,15 @@ name = "memchr"
 version = "2.7.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a282da65faaf38286cf3be983213fcf1d2e2a58700e808f83f4ea9a4804bc0"
+
+[[package]]
+name = "memmap2"
+version = "0.9.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6b0ca1155a9ecc25aa12e8313a119f32edf0255fea2f44839c4ac0a12b2ac157"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "miniz_oxide"
@@ -1157,6 +1221,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "69cdb34c158ceb288df11e18b4bd39de994f6657d83847bdffdbd7f346754b0f"
 
 [[package]]
+name = "r-efi"
+version = "6.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
+
+[[package]]
 name = "rand"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1348,6 +1418,15 @@ name = "rustversion"
 version = "1.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a0d197bd2c9dc6e53b84da9556a69ba4cdfab8619eb41a8bd1cc2027a0f6b1d"
+
+[[package]]
+name = "ruzstd"
+version = "0.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7c1c839d570d835527c9a5e4db7cb2198683a988cb9d7293fc8674e6bd58fc8"
+dependencies = [
+ "twox-hash",
+]
 
 [[package]]
 name = "ryu"
@@ -1610,7 +1689,7 @@ dependencies = [
 [[package]]
 name = "spacetimedb-bindings-macro"
 version = "2.10.1"
-source = "git+https://github.com/ResuBaka/SpacetimeDB?branch=feature%2Fno-client-cache-feature#d83d75e88d363d31e9fd20f5f41203cbca1f280b"
+source = "git+https://github.com/ResuBaka/SpacetimeDB?rev=b89d7282c3ab06c4c9bc9e45c06b65dd4e2095ff#b89d7282c3ab06c4c9bc9e45c06b65dd4e2095ff"
 dependencies = [
  "heck 0.4.1",
  "humantime",
@@ -1622,7 +1701,7 @@ dependencies = [
 [[package]]
 name = "spacetimedb-client-api-messages"
 version = "2.10.1"
-source = "git+https://github.com/ResuBaka/SpacetimeDB?branch=feature%2Fno-client-cache-feature#d83d75e88d363d31e9fd20f5f41203cbca1f280b"
+source = "git+https://github.com/ResuBaka/SpacetimeDB?rev=b89d7282c3ab06c4c9bc9e45c06b65dd4e2095ff#b89d7282c3ab06c4c9bc9e45c06b65dd4e2095ff"
 dependencies = [
  "bytes",
  "bytestring",
@@ -1641,7 +1720,7 @@ dependencies = [
 [[package]]
 name = "spacetimedb-data-structures"
 version = "2.10.1"
-source = "git+https://github.com/ResuBaka/SpacetimeDB?branch=feature%2Fno-client-cache-feature#d83d75e88d363d31e9fd20f5f41203cbca1f280b"
+source = "git+https://github.com/ResuBaka/SpacetimeDB?rev=b89d7282c3ab06c4c9bc9e45c06b65dd4e2095ff#b89d7282c3ab06c4c9bc9e45c06b65dd4e2095ff"
 dependencies = [
  "ahash",
  "crossbeam-queue",
@@ -1655,7 +1734,7 @@ dependencies = [
 [[package]]
 name = "spacetimedb-lib"
 version = "2.10.1"
-source = "git+https://github.com/ResuBaka/SpacetimeDB?branch=feature%2Fno-client-cache-feature#d83d75e88d363d31e9fd20f5f41203cbca1f280b"
+source = "git+https://github.com/ResuBaka/SpacetimeDB?rev=b89d7282c3ab06c4c9bc9e45c06b65dd4e2095ff#b89d7282c3ab06c4c9bc9e45c06b65dd4e2095ff"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1671,7 +1750,7 @@ dependencies = [
 [[package]]
 name = "spacetimedb-metrics"
 version = "2.10.1"
-source = "git+https://github.com/ResuBaka/SpacetimeDB?branch=feature%2Fno-client-cache-feature#d83d75e88d363d31e9fd20f5f41203cbca1f280b"
+source = "git+https://github.com/ResuBaka/SpacetimeDB?rev=b89d7282c3ab06c4c9bc9e45c06b65dd4e2095ff#b89d7282c3ab06c4c9bc9e45c06b65dd4e2095ff"
 dependencies = [
  "arrayvec",
  "itertools",
@@ -1682,7 +1761,7 @@ dependencies = [
 [[package]]
 name = "spacetimedb-primitives"
 version = "2.10.1"
-source = "git+https://github.com/ResuBaka/SpacetimeDB?branch=feature%2Fno-client-cache-feature#d83d75e88d363d31e9fd20f5f41203cbca1f280b"
+source = "git+https://github.com/ResuBaka/SpacetimeDB?rev=b89d7282c3ab06c4c9bc9e45c06b65dd4e2095ff#b89d7282c3ab06c4c9bc9e45c06b65dd4e2095ff"
 dependencies = [
  "bitflags",
  "either",
@@ -1694,7 +1773,7 @@ dependencies = [
 [[package]]
 name = "spacetimedb-query-builder"
 version = "2.10.1"
-source = "git+https://github.com/ResuBaka/SpacetimeDB?branch=feature%2Fno-client-cache-feature#d83d75e88d363d31e9fd20f5f41203cbca1f280b"
+source = "git+https://github.com/ResuBaka/SpacetimeDB?rev=b89d7282c3ab06c4c9bc9e45c06b65dd4e2095ff#b89d7282c3ab06c4c9bc9e45c06b65dd4e2095ff"
 dependencies = [
  "spacetimedb-lib",
 ]
@@ -1702,7 +1781,7 @@ dependencies = [
 [[package]]
 name = "spacetimedb-sats"
 version = "2.10.1"
-source = "git+https://github.com/ResuBaka/SpacetimeDB?branch=feature%2Fno-client-cache-feature#d83d75e88d363d31e9fd20f5f41203cbca1f280b"
+source = "git+https://github.com/ResuBaka/SpacetimeDB?rev=b89d7282c3ab06c4c9bc9e45c06b65dd4e2095ff#b89d7282c3ab06c4c9bc9e45c06b65dd4e2095ff"
 dependencies = [
  "anyhow",
  "arrayvec",
@@ -1733,20 +1812,24 @@ dependencies = [
 [[package]]
 name = "spacetimedb-sdk"
 version = "2.10.1"
-source = "git+https://github.com/ResuBaka/SpacetimeDB?branch=feature%2Fno-client-cache-feature#d83d75e88d363d31e9fd20f5f41203cbca1f280b"
+source = "git+https://github.com/ResuBaka/SpacetimeDB?rev=b89d7282c3ab06c4c9bc9e45c06b65dd4e2095ff#b89d7282c3ab06c4c9bc9e45c06b65dd4e2095ff"
 dependencies = [
  "brotli",
+ "bytemuck",
  "bytes",
  "flate2",
  "futures",
  "futures-channel",
  "home",
  "http",
+ "libdeflater",
  "log",
+ "memmap2",
  "native-tls",
  "once_cell",
  "prometheus",
  "rustls-platform-verifier",
+ "ruzstd",
  "spacetimedb-client-api-messages",
  "spacetimedb-data-structures",
  "spacetimedb-lib",
@@ -1758,6 +1841,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "tokio-websockets",
+ "zstd",
 ]
 
 [[package]]
@@ -1976,6 +2060,12 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
 ]
+
+[[package]]
+name = "twox-hash"
+version = "2.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 
 [[package]]
 name = "typenum"
@@ -2319,3 +2409,31 @@ name = "zmij"
 version = "1.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94f63c051f4fe3c1509da62131a678643c5b6fbdc9273b2b79d4378ebda003d2"
+
+[[package]]
+name = "zstd"
+version = "0.13.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b04655dc7bf4abd8ebe23dac6bef20fceea52a29ad19e37a4101b3951d7e8b45"
+dependencies = [
+ "zstd-safe",
+]
+
+[[package]]
+name = "zstd-safe"
+version = "7.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df2575690b2a3eccad509fe7898cdde32a5afca06a06449ff4dcfb318c7b7281"
+dependencies = [
+ "zstd-sys",
+]
+
+[[package]]
+name = "zstd-sys"
+version = "2.2.0+zstd.1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
+dependencies = [
+ "cc",
+ "pkg-config",
+]

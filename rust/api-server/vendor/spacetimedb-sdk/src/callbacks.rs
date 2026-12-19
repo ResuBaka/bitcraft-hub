@@ -93,6 +93,22 @@ impl<M: SpacetimeModule> DbCallbacks<M> {
             .is_some_and(|callbacks| callbacks.has_callbacks.load(Ordering::Relaxed))
     }
 
+    /// Dispatch an uncached update without constructing a module-wide diff.
+    /// Skip primary-key pairing entirely if no listener has seen this table.
+    pub fn invoke_table_update<'r, Row: Any + Clone>(
+        &mut self,
+        table_name: &'static str,
+        update: &'r crate::spacetime_module::TableUpdate<Row>,
+        event: &M::EventContext,
+        pair: impl FnOnce(TableAppliedDiff<'r, Row>) -> TableAppliedDiff<'r, Row>,
+    ) {
+        if update.has_changes()
+            && let Some(callbacks) = self.table_callbacks.get_mut(table_name)
+        {
+            callbacks.invoke(&pair(TableAppliedDiff::from_raw(update)), event);
+        }
+    }
+
     /// Invoke all row callbacks for rows modified by `applied_diff` for the table `table_name`.
     pub fn invoke_table_row_callbacks<Row: Any + Clone>(
         &mut self,
@@ -105,29 +121,106 @@ impl<M: SpacetimeModule> DbCallbacks<M> {
         }
         // Registration creates entries; dispatch must not create one for an
         // unseen table or probe the registry once to check and again to invoke.
-        let Some(table_callbacks) = self.table_callbacks.get_mut(table_name) else {
+        if let Some(callbacks) = self.table_callbacks.get_mut(table_name) {
+            callbacks.invoke(applied_diff, event);
+        }
+    }
+}
+
+impl<M: SpacetimeModule> TableCallbacks<M> {
+    fn invoke<Row: Any + Clone>(&mut self, applied_diff: &TableAppliedDiff<Row>, event: &M::EventContext) {
+        if !self.on_initial.is_empty()
+            && let Some(initial_rows) = applied_diff.initial_rows()
+        {
+            invoke_initial_callbacks(&mut self.on_initial, event, initial_rows);
             return;
-        };
-        if !table_callbacks.on_initial.is_empty() {
-            if let Some(initial_rows) = applied_diff.initial_rows() {
-                invoke_initial_callbacks(&mut table_callbacks.on_initial, event, initial_rows);
-                return;
+        }
+        dispatch_rows(&mut self.on_insert, applied_diff.inserts(), |callback, row| {
+            callback(event, row)
+        });
+        dispatch_rows(&mut self.on_delete, applied_diff.deletes(), |callback, row| {
+            callback(event, row)
+        });
+        dispatch_rows(&mut self.on_update, applied_diff.updates(), |callback, (old, new)| {
+            callback(event, old, new)
+        });
+    }
+}
+
+fn dispatch_rows<C, R: Copy>(
+    callbacks: &mut HashMap<CallbackId, C>,
+    rows: impl Iterator<Item = R>,
+    mut invoke: impl FnMut(&mut C, R),
+) {
+    match callbacks.len() {
+        0 => {}
+        1 => {
+            // Registrations are queued until dispatch ends. Find the sole
+            // listener once for the entire batch, even in a sparse map.
+            let callback = callbacks.values_mut().next().unwrap();
+            rows.for_each(|row| invoke(callback, row));
+        }
+        // Keep row-major order when listeners can observe one another.
+        _ => rows.for_each(|row| {
+            for callback in callbacks.values_mut() {
+                invoke(callback, row);
+            }
+        }),
+    }
+}
+
+#[cfg(test)]
+mod row_callback_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "row callback microbenchmark"]
+    #[allow(clippy::disallowed_macros, reason = "print timings for --nocapture")]
+    fn bench_row_dispatch() {
+        use std::{hint::black_box, time::Instant};
+
+        type Listener = Box<dyn FnMut(&dyn Any)>;
+        for count in [1, 3] {
+            let mut callbacks: HashMap<_, Listener> = HashMap::default();
+            for _ in 0..count {
+                callbacks.insert(
+                    CallbackId::get_next(),
+                    Box::new(|r| {
+                        black_box(*r.downcast_ref::<u32>().unwrap());
+                    }),
+                );
+            }
+            for n in [1, 4096] {
+                let rows = (0..n as u32).collect::<Vec<_>>();
+                let iters = 4_000_000 / n;
+                let start = Instant::now();
+                for _ in 0..iters {
+                    dispatch_rows(black_box(&mut callbacks), black_box(&rows).iter(), |cb, r| cb(r));
+                }
+                println!(
+                    "dispatch {count} {n} {:.2}",
+                    start.elapsed().as_nanos() as f64 / iters as f64
+                );
             }
         }
-        if !table_callbacks.on_insert.is_empty() {
-            for row in applied_diff.inserts() {
-                table_callbacks.invoke_on_insert(event, row);
-            }
-        }
-        if !table_callbacks.on_delete.is_empty() {
-            for row in applied_diff.deletes() {
-                table_callbacks.invoke_on_delete(event, row);
-            }
-        }
-        if !table_callbacks.on_update.is_empty() {
-            for (del, ins) in applied_diff.updates() {
-                table_callbacks.invoke_on_update(event, del, ins);
-            }
+    }
+
+    #[test]
+    fn dispatch_preserves_row_order_and_visits_all_listeners_per_row() {
+        let mut callbacks = HashMap::default();
+        dispatch_rows(
+            &mut callbacks,
+            std::iter::from_fn(|| panic!("no listeners")),
+            |_, _: usize| {},
+        );
+        for id in 0..3 {
+            callbacks.insert(CallbackId::get_next(), id);
+            let mut calls = Vec::new();
+            dispatch_rows(&mut callbacks, 0..5, |cb, row| calls.push((row, *cb)));
+            let expected: Vec<_> = (0..5)
+                .flat_map(|row| callbacks.values().map(move |&cb| (row, cb)))
+                .collect();
+            assert_eq!(calls, expected);
         }
     }
 }
@@ -142,10 +235,32 @@ pub(crate) type RowCallback<M> = Box<dyn FnMut(&<M as SpacetimeModule>::EventCon
 type InsertCallbackMap<M> = HashMap<CallbackId, RowCallback<M>>;
 type DeleteCallbackMap<M> = HashMap<CallbackId, RowCallback<M>>;
 
+type BorrowedInitialCallback<Context> = Box<dyn FnMut(&Context, &dyn Any) + Send + 'static>;
+type OwnedInitialCallback<Context> = Box<dyn FnMut(&Context, Box<dyn Any>) + Send + 'static>;
+
 pub(crate) enum InitialCallbackKind<Context> {
-    Cloned(Box<dyn FnMut(&Context, &dyn Any) + Send + 'static>),
-    Borrowed(Box<dyn FnMut(&Context, &dyn Any) + Send + 'static>),
-    Owned(Box<dyn FnMut(&Context, Box<dyn Any>) + Send + 'static>),
+    #[cfg(any(feature = "client-cache", feature = "retain-row-bytes"))]
+    Cloned(BorrowedInitialCallback<Context>),
+    Borrowed(BorrowedInitialCallback<Context>),
+    Owned(OwnedInitialCallback<Context>),
+}
+
+impl<Context> InitialCallbackKind<Context> {
+    pub(crate) fn slice<Row: 'static>(mut callback: impl FnMut(&Context, &[Row]) + Send + 'static) -> Self {
+        #[cfg(not(any(feature = "client-cache", feature = "retain-row-bytes")))]
+        {
+            use crate::spacetime_module::WithBsatn;
+            use bytemuck::TransparentWrapper;
+            Self::Borrowed(Box::new(move |ctx, rows| {
+                let rows = rows.downcast_ref::<Vec<WithBsatn<Row>>>().unwrap();
+                callback(ctx, WithBsatn::peel_slice(rows));
+            }))
+        }
+        #[cfg(any(feature = "client-cache", feature = "retain-row-bytes"))]
+        Self::Cloned(Box::new(move |ctx, rows| {
+            callback(ctx, rows.downcast_ref::<Vec<Row>>().unwrap());
+        }))
+    }
 }
 
 pub(crate) type InitialCallback<M> = InitialCallbackKind<<M as SpacetimeModule>::EventContext>;
@@ -161,12 +276,14 @@ fn invoke_initial_callbacks<Context, Row: Any + Clone>(
 ) {
     // Preserve the legacy slice API, but materialize its clone only when there
     // is a legacy listener. Borrowed-only users never allocate a snapshot copy.
+    #[cfg(any(feature = "client-cache", feature = "retain-row-bytes"))]
     let cloned = callbacks
         .values()
         .any(|callback| matches!(callback, InitialCallbackKind::Cloned(_)))
         .then(|| rows.iter().map(|row| row.row.clone()).collect::<Vec<_>>());
     for callback in callbacks.values_mut() {
         match callback {
+            #[cfg(any(feature = "client-cache", feature = "retain-row-bytes"))]
             InitialCallbackKind::Cloned(callback) => callback(ctx, cloned.as_ref().unwrap()),
             InitialCallbackKind::Borrowed(callback) => callback(ctx, rows),
             InitialCallbackKind::Owned(_) => {} // dispatched after diff borrows end
@@ -189,7 +306,12 @@ fn invoke_owned_initial_callbacks<Context, Row: Any + Clone>(
     if remaining == 0 {
         return;
     }
-    #[cfg(not(feature = "client-cache"))]
+    #[cfg(not(any(feature = "client-cache", feature = "retain-row-bytes")))]
+    let rows = {
+        use bytemuck::allocation::TransparentWrapperAlloc;
+        crate::spacetime_module::WithBsatn::peel_vec(std::mem::take(&mut update.lists_mut().inserts))
+    };
+    #[cfg(all(not(feature = "client-cache"), feature = "retain-row-bytes"))]
     let rows = std::mem::take(&mut update.lists_mut().inserts)
         .into_iter()
         .map(|row| row.row)
@@ -214,6 +336,33 @@ fn invoke_owned_initial_callbacks<Context, Row: Any + Clone>(
 mod initial_callback_tests {
     use super::*;
     use crate::{spacetime_module::WithBsatn, InitialRows};
+
+    #[test]
+    #[ignore = "initial callback microbenchmark"]
+    #[allow(clippy::disallowed_macros, reason = "print timings for --nocapture")]
+    fn bench_initial_slice() {
+        use std::{hint::black_box, time::Instant};
+
+        let rows: Vec<_> = (0..4096)
+            .map(|i| WithBsatn {
+                bsatn: Default::default(),
+                row: format!("item-{i}"),
+            })
+            .collect();
+        let mut callbacks = HashMap::default();
+        callbacks.insert(
+            CallbackId::get_next(),
+            InitialCallbackKind::slice(|_: &(), rows: &[String]| {
+                // Read every row as a listener would, without retaining its data.
+                black_box(rows.iter().map(String::len).sum::<usize>());
+            }),
+        );
+        let start = Instant::now();
+        for _ in 0..500 {
+            invoke_initial_callbacks(&mut callbacks, &(), black_box(&rows));
+        }
+        println!("slice 4096 {:.2}", start.elapsed().as_nanos() as f64 / 500.);
+    }
 
     #[derive(Debug)]
     struct Row {
@@ -272,7 +421,8 @@ mod initial_callback_tests {
     }
 
     #[test]
-    fn mixed_callbacks_keep_legacy_slice_compatibility_and_share_one_clone() {
+    fn mixed_callbacks_share_one_slice_and_clone_only_with_retained_bytes() {
+        const RETAINED: bool = cfg!(any(feature = "client-cache", feature = "retain-row-bytes"));
         let clones = Arc::new(AtomicUsize::new(0));
         let rows = rows(&clones);
         let original = &rows[0].row as *const Row as usize;
@@ -293,25 +443,26 @@ mod initial_callback_tests {
             legacy_ids.push(id);
             callbacks.insert(
                 id,
-                InitialCallbackKind::Cloned(Box::new(move |_, erased| {
-                    let rows = erased.downcast_ref::<Vec<Row>>().unwrap();
+                InitialCallbackKind::slice(move |_, rows: &[Row]| {
                     assert_eq!(rows.len(), 5);
-                    assert_ne!(rows.as_ptr() as usize, original);
+                    assert_eq!(rows[4].value, "row-4");
+                    assert_eq!(rows.as_ptr() as usize != original, RETAINED);
                     pointers.lock().unwrap().push(rows.as_ptr() as usize);
-                })),
+                }),
             );
         }
         invoke_initial_callbacks(&mut callbacks, &(), &rows);
-        assert_eq!(clones.load(Ordering::Relaxed), rows.len());
+        let expected_clones = if RETAINED { rows.len() } else { 0 };
+        assert_eq!(clones.load(Ordering::Relaxed), expected_clones);
         let observed = pointers.lock().unwrap();
         assert_eq!(observed[0], observed[1]);
         drop(observed);
-        // Removing legacy listeners restores zero-clone dispatch.
+        // Borrowed-only dispatch never creates a copy.
         for id in legacy_ids {
             callbacks.remove(&id);
         }
         invoke_initial_callbacks(&mut callbacks, &(), &rows);
-        assert_eq!(clones.load(Ordering::Relaxed), rows.len());
+        assert_eq!(clones.load(Ordering::Relaxed), expected_clones);
         callbacks.remove(&borrowed_id);
         assert!(callbacks.is_empty());
     }
@@ -347,6 +498,7 @@ mod initial_callback_tests {
         let clones = Arc::new(AtomicUsize::new(0));
         let mut update = initial(rows(&clones));
         let payload = update.inserts()[0].row.value.as_ptr() as usize;
+        let storage = update.inserts().as_ptr() as usize;
         let received = Arc::new(std::sync::Mutex::new(None));
         let output = Arc::clone(&received);
         let mut callbacks: HashMap<_, InitialCallbackKind<()>> = HashMap::default();
@@ -356,6 +508,9 @@ mod initial_callback_tests {
                 let rows = *erased.downcast::<Vec<Row>>().unwrap();
                 if !cfg!(feature = "client-cache") {
                     assert_eq!(rows[0].value.as_ptr() as usize, payload);
+                }
+                if !cfg!(any(feature = "client-cache", feature = "retain-row-bytes")) {
+                    assert_eq!(rows.as_ptr() as usize, storage);
                 }
                 *output.lock().unwrap() = Some(rows);
             })),
@@ -416,18 +571,16 @@ mod initial_callback_tests {
         let mut callbacks: HashMap<_, InitialCallbackKind<()>> = HashMap::default();
         for borrowed in [true, false] {
             let calls = Arc::clone(&calls);
-            let callback = Box::new(move |_: &(), rows: &dyn Any| {
-                if borrowed {
-                    assert_eq!(rows.downcast_ref::<Vec<WithBsatn<Row>>>().unwrap().len(), 5);
-                } else {
-                    assert_eq!(rows.downcast_ref::<Vec<Row>>().unwrap().len(), 5);
-                }
-                calls.fetch_add(1, Ordering::Relaxed);
-            });
             let callback = if borrowed {
-                InitialCallbackKind::Borrowed(callback)
+                InitialCallbackKind::Borrowed(Box::new(move |_: &(), rows| {
+                    assert_eq!(rows.downcast_ref::<Vec<WithBsatn<Row>>>().unwrap().len(), 5);
+                    calls.fetch_add(1, Ordering::Relaxed);
+                }))
             } else {
-                InitialCallbackKind::Cloned(callback)
+                InitialCallbackKind::slice(move |_, rows: &[Row]| {
+                    assert_eq!(rows.len(), 5);
+                    calls.fetch_add(1, Ordering::Relaxed);
+                })
             };
             callbacks.insert(CallbackId::get_next(), callback);
         }
@@ -445,7 +598,13 @@ mod initial_callback_tests {
         assert_eq!(calls.load(Ordering::Relaxed), 3);
         assert_eq!(
             clones.load(Ordering::Relaxed),
-            if cfg!(feature = "client-cache") { 10 } else { 5 }
+            if cfg!(feature = "client-cache") {
+                10
+            } else if cfg!(feature = "retain-row-bytes") {
+                5
+            } else {
+                0
+            }
         );
     }
 
@@ -597,24 +756,6 @@ impl<M: SpacetimeModule> TableCallbacks<M> {
 
         if !self.check_if_still_has_callbacks() {
             self.has_callbacks.store(false, Ordering::SeqCst);
-        }
-    }
-
-    fn invoke_on_insert(&mut self, ctx: &M::EventContext, row: &dyn Any) {
-        for callback in self.on_insert.values_mut() {
-            callback(ctx, row);
-        }
-    }
-
-    fn invoke_on_delete(&mut self, ctx: &M::EventContext, row: &dyn Any) {
-        for callback in self.on_delete.values_mut() {
-            callback(ctx, row);
-        }
-    }
-
-    fn invoke_on_update(&mut self, ctx: &M::EventContext, old: &dyn Any, new: &dyn Any) {
-        for callback in self.on_update.values_mut() {
-            callback(ctx, old, new);
         }
     }
 }

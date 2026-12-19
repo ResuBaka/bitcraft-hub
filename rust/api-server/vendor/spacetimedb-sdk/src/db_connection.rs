@@ -18,6 +18,8 @@
 //!
 //! This module is internal, and may incompatibly change without warning.
 
+#[cfg(feature = "client-cache")]
+use crate::{client_cache::ClientCache, spacetime_module::AppliedDiff as _};
 use crate::{
     Event, ReducerEvent, Status,
     __codegen::{InternalError, Reducer},
@@ -25,8 +27,8 @@ use crate::{
         CallbackId, DbCallbacks, InitialCallback, ProcedureCallback, ProcedureCallbacks, ReducerCallback,
         ReducerCallbacks, RowCallback, UpdateCallback,
     },
-    client_cache::{ClientCache, TableHandle},
-    spacetime_module::{AbstractEventContext, AppliedDiff, DbConnection, DbUpdate, InModule, SpacetimeModule},
+    client_cache::TableHandle,
+    spacetime_module::{AbstractEventContext, DbConnection, DbUpdate, InModule, SpacetimeModule},
     subscription::{PendingUnsubscribeResult, SubscriptionHandleImpl, SubscriptionManager},
     websocket::{WsConnection, WsParams},
 };
@@ -82,6 +84,7 @@ struct SharedConnection<M: SpacetimeModule> {
     send_chan: SharedCell<Option<mpsc::UnboundedSender<ws::v2::ClientMessage>>>,
 
     /// The client cache, which stores subscribed rows.
+    #[cfg(feature = "client-cache")]
     cache: SharedCell<ClientCache<M>>,
 
     /// Receiver channel for WebSocket messages,
@@ -302,9 +305,10 @@ impl<M: SpacetimeModule> DbContextImpl<M> {
     ) {
         // Lock the client cache in a restricted scope,
         // so that it will be unlocked when callbacks run.
+        #[cfg(feature = "client-cache")]
         let applied_diff = {
             let mut cache = self.shared.cache.lock().unwrap();
-            update.apply_to_client_cache_with_row_deduplication(&mut *cache, self.shared.deduplicate_rows)
+            update.apply_to_client_cache_with_row_deduplication(&mut cache, self.shared.deduplicate_rows)
         };
         let mut inner = self.shared.inner.lock().unwrap();
 
@@ -313,10 +317,18 @@ impl<M: SpacetimeModule> DbContextImpl<M> {
         // Avoid a second generated table walk for live updates.
         let is_initial = matches!(event, Event::SubscribeApplied);
         let row_event_ctx = self.make_event_ctx(event);
-        applied_diff.invoke_row_callbacks(&row_event_ctx, &mut inner.db_callbacks);
-        // The diff borrows decoded rows. Only move them after every borrowed
-        // listener has returned and those borrows are gone.
-        drop(applied_diff);
+        #[cfg(feature = "client-cache")]
+        {
+            applied_diff.invoke_row_callbacks(&row_event_ctx, &mut inner.db_callbacks);
+            drop(applied_diff);
+        }
+        #[cfg(not(feature = "client-cache"))]
+        update.invoke_row_callbacks_without_cache(
+            &row_event_ctx,
+            &mut inner.db_callbacks,
+            self.shared.deduplicate_rows,
+        );
+        // Move initial rows only after every borrowed listener has returned.
         if is_initial {
             update.invoke_owned_initial_callbacks(&row_event_ctx, &mut inner.db_callbacks);
         }
@@ -769,10 +781,10 @@ impl<M: SpacetimeModule> DbContextImpl<M> {
         &self,
         table_name: &'static str,
     ) -> TableHandle<Row> {
-        let client_cache = Arc::clone(&self.shared.cache);
         let pending_mutations = self.shared.pending_mutations_send.clone();
         TableHandle {
-            client_cache,
+            #[cfg(feature = "client-cache")]
+            client_cache: Arc::clone(&self.shared.cache),
             pending_mutations,
             table_name,
         }
@@ -1006,11 +1018,14 @@ but you must call one of them, or else the connection will never progress.
     /// to construct a [`DbContextImpl`].
     #[cfg(not(feature = "browser"))]
     fn build_impl(self) -> crate::Result<DbContextImpl<M>> {
-        let payload_capture = self.payload_capture.map(|(path, limit)| {
-            crate::payload_capture::PayloadCapture::create(&path, limit).map_err(|e| {
-                InternalError::new(format!("Failed to create BSATN capture file '{path:?}'")).with_cause(e)
+        let payload_capture = self
+            .payload_capture
+            .map(|(path, limit)| {
+                crate::payload_capture::PayloadCapture::create(&path, limit).map_err(|e| {
+                    InternalError::new(format!("Failed to create BSATN capture file '{path:?}'")).with_cause(e)
+                })
             })
-        }).transpose()?;
+            .transpose()?;
         let extra_logging = self
             .additional_logging_path
             .map(|path| {
@@ -1319,11 +1334,12 @@ fn build_db_ctx<M: SpacetimeModule>(
     deduplicate_rows: bool,
     extra_logging: Option<SharedCell<File>>,
 ) -> DbContextImpl<M> {
-    #[allow(unused_mut)]
-    let mut cache = ClientCache::new(extra_logging.clone());
     #[cfg(feature = "client-cache")]
-    M::register_tables(&mut cache);
-    let cache = Arc::new(StdMutex::new(cache));
+    let cache = {
+        let mut cache = ClientCache::new(extra_logging.clone());
+        M::register_tables(&mut cache);
+        Arc::new(StdMutex::new(cache))
+    };
 
     DbContextImpl {
         shared: Arc::new(SharedConnection {
@@ -1331,6 +1347,7 @@ fn build_db_ctx<M: SpacetimeModule>(
             runtime: runtime_handle,
             inner: inner_ctx,
             send_chan: Arc::new(StdMutex::new(Some(raw_msg_send))),
+            #[cfg(feature = "client-cache")]
             cache,
             recv: parsed_msg_recv,
             pending_mutations_send,
