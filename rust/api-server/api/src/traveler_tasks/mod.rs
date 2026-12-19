@@ -1,8 +1,7 @@
 use std::collections::HashMap;
 
-use axum::{Router, extract::State};
+use axum::{Router, extract::State, http::StatusCode};
 use entity::{npc_desc, traveler_task_desc};
-use hyper::StatusCode;
 
 use crate::{AppRouter, AppState};
 

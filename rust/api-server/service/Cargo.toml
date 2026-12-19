@@ -5,7 +5,6 @@ edition = "2024"
 rust-version = "1.94.0"
 
 [dependencies]
-chrono =  { workspace = true }
 entity = { path = "../entity" }
 tokio = { workspace = true }
 

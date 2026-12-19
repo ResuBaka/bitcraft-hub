@@ -20,28 +20,52 @@ const OCEAN: [u8; 3] = [0x28, 0x2f, 0x41];
 const OCEAN_BACKGROUND: Rgba<u8> = Rgba([OCEAN[0], OCEAN[1], OCEAN[2], 255]);
 const WATER_FEATHER_CELLS: usize = 24;
 const LAND_SLOPE_STRENGTH: f32 = 0.3;
-// Indices are BitCraft's Biome values. Approximate the revealed in-game
-// map palette rather than the charcoal colors of unexplored tiles.
-const BIOMES: [[u8; 3]; 19] = [
-    [75, 80, 68],       // Dev
-    [0x41, 0x4a, 0x32], // Calm Forest
-    [0x42, 0x49, 0x38], // Pine Woods
-    [104, 109, 108],    // Snowy Peaks
-    [0x62, 0x62, 0x4a], // Breezy Grasslands
-    [0x45, 0x3e, 0x2f], // Autumn Forest
-    [72, 78, 66],       // Misty Tundra
-    [100, 88, 65],      // Desert Wasteland
-    [63, 68, 46],       // Swamp
-    [0x4c, 0x4a, 0x56], // Rocky Garden
-    OCEAN,              // Open Ocean
-    [0x65, 0x6d, 0x53], // Safe Meadows (Starter Town)
-    [66, 65, 72],       // Cave
-    [53, 65, 48],       // Jungle
-    [63, 75, 55],       // Sapwoods
-    [103, 94, 73],      // Deserted Beach
-    [59, 72, 51],       // Tropical Canopy
-    [66, 59, 57],       // Volcanic Crag
-    OCEAN,              // Uncharted Ocean
+
+enum LandPalette {
+    Base([u8; 3]),
+    // Elevation and measured RGB, including the brightness from height.
+    Ramp(&'static [(i16, [u8; 3])]),
+}
+
+use LandPalette::{Base, Ramp};
+
+// Indices are BitCraft's Biome values. Snow and tundra were sampled from
+// revealed map areas in Keldan and Veska at the corresponding terrain heights.
+const BIOMES: [LandPalette; 19] = [
+    Base([75, 80, 68]),       // Dev
+    Base([0x41, 0x4a, 0x32]), // Calm Forest
+    Base([0x42, 0x49, 0x38]), // Pine Woods
+    Ramp(&[
+        // Snowy Peaks
+        (145, [158, 158, 156]),
+        (217, [172, 172, 170]),
+        (249, [181, 181, 179]),
+        (281, [196, 196, 194]),
+    ]),
+    Base([0x62, 0x62, 0x4a]), // Breezy Grasslands
+    Base([0x45, 0x3e, 0x2f]), // Autumn Forest
+    Ramp(&[
+        // Misty Tundra
+        (25, [80, 68, 71]),
+        (89, [92, 80, 82]),
+        (153, [107, 95, 97]),
+        (217, [128, 119, 120]),
+        (265, [152, 144, 145]),
+        (297, [175, 168, 168]),
+        (329, [178, 171, 171]),
+    ]),
+    Base([100, 88, 65]),      // Desert Wasteland
+    Base([63, 68, 46]),       // Swamp
+    Base([0x4c, 0x4a, 0x56]), // Rocky Garden
+    Base(OCEAN),              // Open Ocean
+    Base([0x65, 0x6d, 0x53]), // Safe Meadows (Starter Town)
+    Base([66, 65, 72]),       // Cave
+    Base([53, 65, 48]),       // Jungle
+    Base([63, 75, 55]),       // Sapwoods
+    Base([103, 94, 73]),      // Deserted Beach
+    Base([59, 72, 51]),       // Tropical Canopy
+    Base([66, 59, 57]),       // Volcanic Crag
+    Base(OCEAN),              // Uncharted Ocean
 ];
 
 pub(super) type Coord = (i32, i32);
@@ -283,7 +307,9 @@ impl World {
                     for dx in 0..2 {
                         let coord = (x * 2 + dx, y * 2 + dy);
                         if children.contains(&coord) {
-                            let tile = image::open(tile_path(root, z, coord))?.into_rgba8();
+                            let tile = load_tile(&tile_path(root, z, coord))?
+                                .to_image()
+                                .into_rgba8();
                             imageops::replace(
                                 &mut image,
                                 &tile,
@@ -404,12 +430,7 @@ impl ColorWorld {
                             + i32::from(south))
                         .clamp(-18, 18) as f32
                             * LAND_SLOPE_STRENGTH;
-                        let relief = (f32::from(elevation) * 0.14).clamp(0., 10.);
-                        let color = BIOMES
-                            .get(usize::from(chunk.biomes[i]))
-                            .copied()
-                            .unwrap_or(BIOMES[0]);
-                        tint(color, [relief; 3], shade)
+                        land_color(chunk.biomes[i], elevation, shade)
                     })
                     .collect(),
             );
@@ -429,6 +450,31 @@ impl ColorWorld {
         }
         let chunk = self.chunks[(z / CHUNK * self.size.0 + x / CHUNK) as usize].as_ref()?;
         Some(chunk[(z % CHUNK * CHUNK + x % CHUNK) as usize])
+    }
+}
+
+fn land_color(biome: u8, elevation: i16, shade: f32) -> Rgba<u8> {
+    match BIOMES.get(usize::from(biome)).unwrap_or(&BIOMES[0]) {
+        Base(color) => {
+            let relief = (f32::from(elevation) * 0.14).clamp(0., 10.);
+            tint(*color, [relief; 3], shade)
+        }
+        Ramp(stops) => {
+            // Keep the slope lighting, but don't add the generic relief twice.
+            let mut lower = stops[0];
+            for &upper in &stops[1..] {
+                if elevation < upper.0 {
+                    let t =
+                        f32::from(elevation.max(lower.0) - lower.0) / f32::from(upper.0 - lower.0);
+                    let delta = std::array::from_fn(|i| {
+                        (f32::from(upper.1[i]) - f32::from(lower.1[i])) * t
+                    });
+                    return tint(lower.1, delta, shade);
+                }
+                lower = upper;
+            }
+            tint(lower.1, [0.; 3], shade)
+        }
     }
 }
 
@@ -521,14 +567,24 @@ fn tile_path(root: &Path, z: u8, (x, y): TileCoord) -> PathBuf {
 fn save(root: &Path, z: u8, coord: TileCoord, image: &RgbaImage) -> Result<()> {
     let path = tile_path(root, z, coord);
     std::fs::create_dir_all(path.parent().unwrap())?;
-    image
-        .save(&path)
-        .with_context(|| format!("Could not write {}", path.display()))
+    // For lossless WebP, quality controls compression effort, not pixel fidelity.
+    let encoded = webp::Encoder::from_rgba(image.as_raw(), image.width(), image.height())
+        .encode_simple(true, 0.0)
+        .map_err(|err| anyhow::anyhow!("Lossless WebP encoder failed: {err:?}"))?;
+    std::fs::write(&path, &*encoded).with_context(|| format!("Could not write {}", path.display()))
+}
+
+fn load_tile(path: &Path) -> Result<webp::WebPImage> {
+    let bytes =
+        std::fs::read(path).with_context(|| format!("Could not read {}", path.display()))?;
+    webp::Decoder::new(&bytes)
+        .decode()
+        .with_context(|| format!("Could not decode {}", path.display()))
 }
 
 fn encode_delivery_tile(path: &Path, quality: u8) -> Result<()> {
-    let image = image::open(path)?.into_rgb8();
-    let encoded = webp::Encoder::from_rgb(image.as_raw(), image.width(), image.height())
+    let image = load_tile(path)?;
+    let encoded = webp::Encoder::new(&image, image.layout(), image.width(), image.height())
         .encode_simple(false, f32::from(quality))
         .map_err(|err| anyhow::anyhow!("WebP encoder failed: {err:?}"))?;
     std::fs::write(path, &*encoded)?;
@@ -607,10 +663,29 @@ mod tests {
         ] {
             assert_eq!(
                 colors.sample(CHUNK + x, CHUNK + z),
-                Some(tint(BIOMES[1], [0.; 3], shade * LAND_SLOPE_STRENGTH)),
+                Some(tint(
+                    [0x41, 0x4a, 0x32],
+                    [0.; 3],
+                    shade * LAND_SLOPE_STRENGTH
+                )),
                 "incorrect shading at local terrain cell ({x}, {z})"
             );
         }
+    }
+
+    #[test]
+    fn snow_and_tundra_keep_height_contrast_above_the_normal_relief_cap() {
+        use game_module::module_bindings::Biome;
+
+        let snow = Biome::SnowyPeaks as u8;
+        let tundra = Biome::Tundra as u8;
+        let forest = Biome::CalmForest as u8;
+        assert_eq!(land_color(forest, 90, 0.), land_color(forest, 300, 0.));
+        assert_eq!(land_color(tundra, 89, 0.), Rgba([92, 80, 82, 255]));
+        assert_eq!(land_color(tundra, 241, 0.), Rgba([140, 131, 132, 255]));
+        assert_eq!(land_color(tundra, 350, 0.), Rgba([178, 171, 171, 255]));
+        assert_eq!(land_color(snow, 241, 0.), Rgba([178, 178, 176, 255]));
+        assert_eq!(land_color(snow, 265, -3.), Rgba([185, 185, 183, 255]));
     }
 
     #[test]
@@ -659,7 +734,7 @@ mod tests {
         assert_eq!(colors.sample(CHUNK, z), Some(unblended));
         assert_eq!(
             colors.sample(0, CHUNK + 1),
-            Some(tint(BIOMES[1], [0.; 3], 0.))
+            Some(tint([0x41, 0x4a, 0x32], [0.; 3], 0.))
         );
     }
 
@@ -719,7 +794,11 @@ mod tests {
         assert!(manifest.tiles.last().unwrap().len() < 4);
         let tile = std::fs::read(tile_path(&root, 0, (0, 0))).unwrap();
         assert_eq!(&tile[12..16], b"VP8 ");
-        let image = image::load_from_memory(&tile).unwrap().into_rgba8();
+        let image = webp::Decoder::new(&tile)
+            .decode()
+            .unwrap()
+            .to_image()
+            .into_rgba8();
         assert!(image.pixels().all(|p| p[3] == 255));
         let distance = |pixel: &Rgba<u8>| {
             (0..3)

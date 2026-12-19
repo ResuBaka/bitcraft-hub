@@ -35,7 +35,7 @@ fn is_terrain_version(version: &str) -> bool {
     version.len() == 16 && version.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 pub(crate) struct RegionFilter(Option<Vec<Region>>);
 
 impl RegionFilter {

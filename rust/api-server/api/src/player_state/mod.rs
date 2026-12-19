@@ -11,7 +11,7 @@ use axum::http::{StatusCode, header};
 use entity::player_state::TeleportLocation;
 use entity::vault_state_collectibles::VaultStateCollectibleWithDesc;
 use entity::{mobile_entity_state, player_state, player_username_state};
-use log::error;
+use tracing::error;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect};
 use serde::{Deserialize, Serialize};
 use service::Query as QueryCore;

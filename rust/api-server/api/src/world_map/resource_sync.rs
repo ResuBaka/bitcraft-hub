@@ -30,6 +30,9 @@ const QUERIES: [&str; 2] = [
      ON location_state.entity_id = resource_state.entity_id WHERE location_state.dimension = 1",
 ];
 const WRITE_BATCH: usize = 3_000;
+// Each changed entity can touch two buckets at every zoom level. Bound the
+// incremental work for large replacements and rebuild from the stage instead.
+const MAX_CLUSTER_CHANGES: u64 = 16_384;
 const COPY_ROWS: usize = 16_384;
 const COPY_HEADER: &[u8] = b"PGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0";
 const COPY_ROW_BYTES: usize = 2 + 4 * 4 + 8 + 3 * 4;
@@ -207,8 +210,12 @@ struct SnapshotTimings {
     copy_ms: u64,
     stage_index_ms: u64,
     analyze_ms: u64,
+    diff_ms: u64,
     merge_ms: u64,
     merged_rows: u64,
+    prune_ms: u64,
+    deleted_rows: u64,
+    cluster_rebuilt: bool,
     cluster_ms: u64,
     cleanup_ms: u64,
     commit_ms: u64,
@@ -313,6 +320,11 @@ async fn replace_snapshot(
     // connection out of the general request pool even on shutdown.
     conn.close_on_drop();
     let mut txn = conn.begin().await?;
+    // The cluster deltas depend on the exact old rows compared below. Fail
+    // and retry on a concurrent overwrite rather than applying stale deltas.
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *txn)
+        .await?;
     sqlx::query(
         "CREATE TEMP TABLE atlas_resource_stage (
             entity_id bigint NOT NULL, resource_id integer NOT NULL,
@@ -321,54 +333,91 @@ async fn replace_snapshot(
     )
     .execute(&mut *txn)
     .await?;
+    let (has_entries, clusters_synced) = sqlx::query_as::<_, (bool, bool)>(
+        "SELECT EXISTS (SELECT FROM atlas_resource_entry WHERE region = $1),
+                COALESCE((SELECT clusters_synced FROM atlas_resource_region WHERE region = $1), false)",
+    )
+    .bind(region)
+    .fetch_one(&mut *txn)
+    .await?;
     let setup_ms = phase_ms();
     copy_snapshot(&mut txn, &data).await?;
     drop(data);
     let copy_ms = phase_ms();
-    // Build after COPY so incoming rows don't pay per-row B-tree maintenance.
-    sqlx::query("CREATE UNIQUE INDEX ON atlas_resource_stage (entity_id)")
-        .execute(&mut *txn)
-        .await?;
+    // Only reconnects need an ordered stage for the regional comparison.
+    if has_entries {
+        sqlx::query("CREATE UNIQUE INDEX ON atlas_resource_stage (entity_id)")
+            .execute(&mut *txn)
+            .await?;
+    }
     let stage_index_ms = phase_ms();
     sqlx::query("ANALYZE atlas_resource_stage")
         .execute(&mut *txn)
         .await?;
     let analyze_ms = phase_ms();
-    // Skip unchanged rows before ON CONFLICT so reconnects don't lock or
-    // probe the unique index again for every saved node.
-    let merged_rows = sqlx::query(
-        "INSERT INTO atlas_resource_entry AS dst (region, entity_id, resource_id, x, z)
-         SELECT $1, src.entity_id, src.resource_id, src.x, src.z
-         FROM atlas_resource_stage src
-         LEFT JOIN atlas_resource_entry old ON old.region = $1 AND old.entity_id = src.entity_id
-         WHERE old.entity_id IS NULL
-            OR (old.resource_id, old.x, old.z) IS DISTINCT FROM (src.resource_id, src.x, src.z)
-         ON CONFLICT (region, entity_id) DO UPDATE
-         SET resource_id = EXCLUDED.resource_id, x = EXCLUDED.x, z = EXCLUDED.z
-         WHERE (dst.resource_id, dst.x, dst.z) IS DISTINCT FROM (EXCLUDED.resource_id, EXCLUDED.x, EXCLUDED.z)",
-    ).bind(region).execute(&mut *txn).await?.rows_affected();
-    let merge_ms = phase_ms();
-    let deleted_rows = sqlx::query(
-        "DELETE FROM atlas_resource_entry dst WHERE dst.region = $1 AND NOT EXISTS (
-             SELECT 1 FROM atlas_resource_stage src WHERE src.entity_id = dst.entity_id
-         )",
-    )
+    // Compare both directions once. Filter the saved side *before* the FULL
+    // JOIN so other regions cannot appear as deletions. A NULL new resource_id
+    // unambiguously means deletion, even if the old entry was incomplete.
+    if has_entries {
+        sqlx::query(
+            "CREATE TEMP TABLE atlas_resource_diff ON COMMIT DROP AS
+             SELECT entity_id, old.resource_id AS old_id, old.x AS old_x, old.z AS old_z,
+                    src.resource_id, src.x, src.z
+             FROM atlas_resource_stage src
+             FULL JOIN (
+                 SELECT entity_id, resource_id, x, z FROM atlas_resource_entry WHERE region = $1
+             ) old USING (entity_id)
+             WHERE src.entity_id IS NULL OR old.entity_id IS NULL
+                OR (old.resource_id, old.x, old.z) IS DISTINCT FROM (src.resource_id, src.x, src.z)",
+        )
+        .bind(region)
+        .execute(&mut *txn)
+        .await?;
+        sqlx::query("ANALYZE atlas_resource_diff")
+            .execute(&mut *txn)
+            .await?;
+    }
+    let diff_ms = phase_ms();
+    let merged_rows = if has_entries {
+        sqlx::query(
+            "INSERT INTO atlas_resource_entry AS dst (region, entity_id, resource_id, x, z)
+             SELECT $1, entity_id, resource_id, x, z FROM atlas_resource_diff
+             WHERE resource_id IS NOT NULL
+             ON CONFLICT (region, entity_id) DO UPDATE
+             SET resource_id = EXCLUDED.resource_id, x = EXCLUDED.x, z = EXCLUDED.z
+             WHERE (dst.resource_id, dst.x, dst.z) IS DISTINCT FROM (EXCLUDED.resource_id, EXCLUDED.x, EXCLUDED.z)",
+        )
+    } else {
+        sqlx::query(
+            "INSERT INTO atlas_resource_entry (region, entity_id, resource_id, x, z)
+             SELECT $1, entity_id, resource_id, x, z FROM atlas_resource_stage",
+        )
+    }
     .bind(region)
     .execute(&mut *txn)
     .await?
     .rows_affected();
-    let prune_ms = phase_ms();
-    if merged_rows != 0
-        || deleted_rows != 0
-        || !sqlx::query_scalar::<_, bool>(
-            "SELECT clusters_synced FROM atlas_resource_region WHERE region = $1",
+    let merge_ms = phase_ms();
+    let deleted_rows = if has_entries {
+        sqlx::query(
+            "DELETE FROM atlas_resource_entry dst USING atlas_resource_diff diff
+             WHERE diff.resource_id IS NULL AND dst.region = $1 AND dst.entity_id = diff.entity_id",
         )
         .bind(region)
-        .fetch_optional(&mut *txn)
+        .execute(&mut *txn)
         .await?
-        .unwrap_or(false)
-    {
+        .rows_affected()
+    } else {
+        0
+    };
+    let prune_ms = phase_ms();
+    let changed = merged_rows + deleted_rows;
+    let cluster_rebuilt =
+        !clusters_synced || changed > MAX_CLUSTER_CHANGES || (!has_entries && merged_rows > 0);
+    if cluster_rebuilt {
         resource_clusters::rebuild(&mut txn, region).await?;
+    } else if changed > 0 {
+        resource_clusters::apply_snapshot_diff(&mut txn, region).await?;
     }
     let cluster_ms = phase_ms();
     for sql in [
@@ -380,7 +429,7 @@ async fn replace_snapshot(
     ] {
         sqlx::query(sql).bind(region).execute(&mut *txn).await?;
     }
-    let cleanup_ms = prune_ms + phase_ms();
+    let cleanup_ms = phase_ms();
     if let Some(payload) = Change::whole(region).payload()? {
         sqlx::query("SELECT pg_notify($1, $2)")
             .bind(CHANNEL)
@@ -397,8 +446,12 @@ async fn replace_snapshot(
         copy_ms,
         stage_index_ms,
         analyze_ms,
+        diff_ms,
         merge_ms,
         merged_rows,
+        prune_ms,
+        deleted_rows,
+        cluster_rebuilt,
         cluster_ms,
         cleanup_ms,
         commit_ms,
@@ -442,7 +495,8 @@ async fn flush(db: &DatabaseConnection, region: Region, changes: Changes) -> Res
             DbBackend::Postgres,
             "SELECT pg_notify($1, $2)",
             [CHANNEL.into(), payload.into()],
-        )).await?;
+        ))
+        .await?;
     }
     txn.commit().await?;
     Ok(())
@@ -485,8 +539,12 @@ async fn drive(
         copy_ms = timings.copy_ms,
         stage_index_ms = timings.stage_index_ms,
         analyze_ms = timings.analyze_ms,
+        diff_ms = timings.diff_ms,
         merge_ms = timings.merge_ms,
         merged_rows = timings.merged_rows,
+        prune_ms = timings.prune_ms,
+        deleted_rows = timings.deleted_rows,
+        cluster_rebuilt = timings.cluster_rebuilt,
         cluster_ms = timings.cluster_ms,
         cleanup_ms = timings.cleanup_ms,
         commit_ms = timings.commit_ms,
@@ -642,6 +700,74 @@ mod tests {
         assert!(prepare_snapshot(duplicate).is_err());
     }
 
+    async fn check_snapshot_cluster_deltas(db: &DatabaseConnection) -> Result<()> {
+        let pool = db.get_postgres_connection_pool();
+        // Compare every zoom level and centroid against a forced rebuild.
+        // Include partial entries left by independent live projections.
+        let nodes = |rows: &[(u64, i32, i32, i32)]| {
+            let mut snapshot = Snapshot::default();
+            for &(entity_id, resource_id, x, z) in rows {
+                snapshot.resources.push(ResourceState {
+                    entity_id,
+                    resource_id,
+                    direction_index: 0,
+                });
+                snapshot.locations.push(LocationState {
+                    entity_id,
+                    chunk_index: 0,
+                    x,
+                    z,
+                    dimension: 1,
+                });
+            }
+            snapshot
+        };
+        let cold = replace_snapshot(
+            db,
+            7,
+            nodes(&[(1, 12, 47, 96), (2, 12, 3, 5), (3, 7, 0, 0), (4, 8, 15, 16)]),
+        )
+        .await?;
+        assert!(cold.cluster_rebuilt);
+        db.execute_unprepared(
+            "INSERT INTO atlas_resource_entry VALUES (7, 5, NULL, 1, 3), (7, 6, 12, NULL, NULL)",
+        )
+        .await?;
+        let next = || {
+            nodes(&[
+                (1, 12, 48, 97),
+                (2, 12, 3, 6),
+                (3, 9, 0, 0),
+                (5, 12, 1, 3),
+                (7, 8, 5, 5),
+            ])
+        };
+        let delta = replace_snapshot(db, 7, next()).await?;
+        assert_eq!((delta.merged_rows, delta.deleted_rows), (5, 2));
+        assert!(!delta.cluster_rebuilt);
+        let clusters = || {
+            sqlx::query_as::<_, (i32, i32, i32, i32, i32, i64, i64)>(
+                "SELECT level, resource_id, bucket_x, bucket_z, node_count, sum_x2, sum_z
+                 FROM atlas_resource_cluster WHERE region=7 ORDER BY 1, 2, 3, 4",
+            )
+            .fetch_all(pool)
+        };
+        let incremental = clusters().await?;
+        db.execute_unprepared(
+            "UPDATE atlas_resource_region SET clusters_synced=false WHERE region=7",
+        )
+        .await?;
+        let rebuilt = replace_snapshot(db, 7, next()).await?;
+        assert_eq!((rebuilt.merged_rows, rebuilt.deleted_rows), (0, 0));
+        assert!(rebuilt.cluster_rebuilt);
+        assert_eq!(clusters().await?, incremental);
+        let empty = replace_snapshot(db, 7, Snapshot::default()).await?;
+        assert_eq!(empty.deleted_rows, 5);
+        assert!(!empty.cluster_rebuilt);
+        assert!(clusters().await?.is_empty());
+        Ok(())
+    }
+
     #[tokio::test]
     #[ignore = "requires ATLAS_RESOURCE_TEST_URL; creates an isolated schema"]
     async fn copies_and_reconciles_snapshots_in_postgres() -> Result<()> {
@@ -690,8 +816,12 @@ mod tests {
                 snapshot.locations.reverse();
                 snapshot
             };
-            assert_eq!(replace_snapshot(&db, 7, make_snapshot()).await?.merged_rows, COPY_ROWS as u64 + 1);
-            assert_eq!(replace_snapshot(&db, 7, make_snapshot()).await?.merged_rows, 0);
+            let initial = replace_snapshot(&db, 7, make_snapshot()).await?;
+            assert_eq!((initial.merged_rows, initial.deleted_rows), (COPY_ROWS as u64 + 1, 1));
+            assert!(initial.cluster_rebuilt);
+            let unchanged = replace_snapshot(&db, 7, make_snapshot()).await?;
+            assert_eq!((unchanged.merged_rows, unchanged.deleted_rows), (0, 0));
+            assert!(!unchanged.cluster_rebuilt);
             let mut changed = make_snapshot();
             changed.locations[0].x = -15;
             assert_eq!(replace_snapshot(&db, 7, changed).await?.merged_rows, 1);
@@ -744,7 +874,11 @@ mod tests {
                 .bind(100 + COPY_ROWS as i64).fetch_one(pool).await?, -15);
             assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM atlas_resource_entry WHERE region=7")
                 .fetch_one(pool).await?, COPY_ROWS as i64);
-            assert_eq!(replace_snapshot(&db, 7, Snapshot::default()).await?.merged_rows, 0);
+            let cleared = replace_snapshot(&db, 7, Snapshot::default()).await?;
+            assert_eq!((cleared.merged_rows, cleared.deleted_rows), (0, COPY_ROWS as u64));
+            assert_eq!(base_count(6).await?, None);
+
+            check_snapshot_cluster_deltas(&db).await?;
             assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM atlas_resource_entry WHERE region=7")
                 .fetch_one(pool).await?, 0);
             assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM atlas_resource_entry WHERE region=8")

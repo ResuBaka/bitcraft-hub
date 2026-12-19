@@ -3,7 +3,7 @@
 //! renumbered or assigned to another player. Immediate scores and published
 //! rankings are separate snapshots.
 use super::{BucketDistribution, BucketLayout, EXCLUDED_USERS_FROM_LEADERBOARD, LeaderboardEntry};
-use crossbeam_channel::{Receiver, Sender, bounded};
+use kanal::{Receiver, Sender, bounded};
 use parking_lot::{Mutex, RwLock};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -15,7 +15,9 @@ use std::time::{Duration, Instant};
 // targeted rotations instead of scanning and merging the entire ranking.
 const RANK_REFRESH_INTERVAL: Duration = Duration::from_millis(100);
 const SPARSE_UPDATE_LIMIT: usize = 128;
-const MAX_RETAINED_PENDING_CAPACITY: usize = 16_384;
+// Size recycled maps for a live publication window, not the snapshot.
+const MAX_RETAINED_PENDING_CAPACITY: usize = 2_048;
+const PENDING_RESERVE: usize = 1_024;
 
 /// Check the adjacent player first: most score changes do not change rank.
 /// Fall back to the directional binary search for actual moves, preserving
@@ -69,7 +71,7 @@ struct PlayerIds {
 
 /// A stable identity slot, not a cached score/rank. Borrowing the registry ties
 /// its lifetime to the owner; slots are never renumbered or reused.
-pub(super) struct ResolvedPlayer<'a> {
+pub(crate) struct ResolvedPlayer<'a> {
     registry: &'a PlayerRegistry,
     index: Option<u32>,
 }
@@ -316,7 +318,7 @@ impl RankingWorker {
                     if !changes.is_empty() {
                         Leaderboard::apply_reused(&data, &players, &mut changes);
                         if changes.capacity() > MAX_RETAINED_PENDING_CAPACITY {
-                            changes.shrink_to(4_096);
+                            changes.shrink_to(PENDING_RESERVE);
                         }
                         published = true;
                     }
@@ -344,7 +346,8 @@ impl RankingWorker {
     }
 
     pub(super) fn notify_publication(&self) {
-        self.published.send_modify(|revision| *revision = revision.wrapping_add(1));
+        self.published
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
     }
 
     /// Call only after score producers stop. The final wake publishes pending
@@ -383,8 +386,8 @@ impl LeaderboardInner {
         reserve_vec(&mut self.sorted_players, count);
         reserve_vec(&mut self.scratch, count);
         reserve_vec(&mut self.ranks, count);
-        // This buffer is deliberately trimmed to 8,192 after publication.
-        reserve_vec(&mut self.updated_players, count.min(8_192));
+        // This buffer is deliberately trimmed to 1,024 after publication.
+        reserve_vec(&mut self.updated_players, count.min(1_024));
         // BTreeMap bucket nodes are allocated on demand; it has no reserve API.
     }
 
@@ -452,8 +455,8 @@ impl LeaderboardInner {
         self.scratch.extend(existing);
         self.scratch.extend(incoming);
         updated.clear();
-        if updated.capacity() > 8_192 {
-            updated.shrink_to(8_192);
+        if updated.capacity() > 1_024 {
+            updated.shrink_to(1_024);
         }
         self.updated_players = updated;
         std::mem::swap(&mut self.sorted_players, &mut self.scratch);
@@ -581,7 +584,7 @@ impl Leaderboard {
             state.scores.reserve_players(count);
             // Pending maps are swapped through the shared publisher and large
             // batches are trimmed there. Avoid full-player maps on every board.
-            let pending_count = count.min(MAX_RETAINED_PENDING_CAPACITY);
+            let pending_count = count.min(PENDING_RESERVE);
             let additional = pending_count.saturating_sub(state.pending.len());
             state.pending.reserve(additional);
         }
@@ -683,7 +686,7 @@ impl Leaderboard {
                 // map across producer/worker threads every refresh. Do not keep
                 // an unusually large startup map indefinitely.
                 if changes.capacity() > MAX_RETAINED_PENDING_CAPACITY {
-                    changes.shrink_to(4_096);
+                    changes.shrink_to(PENDING_RESERVE);
                 }
                 last_refresh = Some(Instant::now());
             }
@@ -721,7 +724,7 @@ impl Leaderboard {
         self.update_index(index, new_xp);
     }
 
-    pub(super) fn resolve_player(&self, user_id: i64) -> ResolvedPlayer<'_> {
+    pub(crate) fn resolve_player(&self, user_id: i64) -> ResolvedPlayer<'_> {
         ResolvedPlayer {
             registry: self.players.as_ref(),
             index: (!EXCLUDED_USERS_FROM_LEADERBOARD.contains(&user_id))
@@ -729,7 +732,7 @@ impl Leaderboard {
         }
     }
 
-    pub(super) fn update_resolved(&self, player: &ResolvedPlayer<'_>, new_xp: i64) {
+    pub(crate) fn update_resolved(&self, player: &ResolvedPlayer<'_>, new_xp: i64) {
         if let Some(index) = player.index_for(self) {
             self.update_index(index, new_xp);
         }
@@ -791,6 +794,32 @@ impl Leaderboard {
         self.state.lock().scores.get(index)
     }
 
+    /// Resolve a read-only roster once across boards, without registering unknown IDs.
+    pub(crate) fn lookup_players(
+        &self,
+        ids: impl Iterator<Item = i64>,
+    ) -> Vec<ResolvedPlayer<'_>> {
+        let players = self.players.inner.read();
+        ids.map(|id| ResolvedPlayer {
+            registry: self.players.as_ref(),
+            index: players.by_id.get(&id).copied(),
+        })
+        .collect()
+    }
+
+    pub(crate) fn read_scores(
+        &self,
+        players: &[ResolvedPlayer<'_>],
+        scores: &mut Vec<Option<i64>>,
+    ) {
+        scores.clear();
+        scores.reserve(players.len());
+        let state = self.state.lock();
+        scores.extend(players.iter().map(|player| {
+            player.index_for(self).and_then(|i| state.scores.get(i))
+        }));
+    }
+
     /// Return the last published rank, not a read-your-write rank. In particular,
     /// a newly inserted player has a score immediately but no rank until the
     /// asynchronous publisher processes their insertion.
@@ -800,7 +829,9 @@ impl Leaderboard {
     }
 
     pub(super) fn get_rank_resolved(&self, player: &ResolvedPlayer<'_>) -> Option<usize> {
-        player.index_for(self).and_then(|index| self.get_rank_index(index))
+        player
+            .index_for(self)
+            .and_then(|index| self.get_rank_index(index))
     }
 
     fn get_rank_index(&self, index: u32) -> Option<usize> {
@@ -817,7 +848,9 @@ impl Leaderboard {
         }
         // Keep the underlying scores current even while staff are hidden, so
         // removing a role restores the player without an XP or play-time update.
-        let hidden_above = staff.player_ids.iter()
+        let hidden_above = staff
+            .player_ids
+            .iter()
             .filter_map(|id| players.by_id.get(id))
             .filter_map(|&index| data.ranks.get(index as usize))
             .filter(|&&hidden_rank| hidden_rank != 0 && hidden_rank < rank)
@@ -935,6 +968,22 @@ mod tests {
             assert_eq!(wide.get_rank(id), None);
             assert_eq!(skill.get_rank(id), None);
         }
+    }
+
+    #[test]
+    fn roster_reads_keep_order_and_absence_across_boards() {
+        let players = Arc::new(PlayerRegistry::default());
+        let (first, _rx) = Leaderboard::paused(players.clone(), ScoreWidth::Wide);
+        let (second, _rx) = Leaderboard::paused(players.clone(), ScoreWidth::Skill);
+        first.update(1, 0);
+        second.update(2, -10);
+        let roster = first.lookup_players([2, 1, 3, 2].into_iter());
+        let mut scores = Vec::new();
+        first.read_scores(&roster, &mut scores);
+        assert_eq!(scores, [None, Some(0), None, None]);
+        second.read_scores(&roster, &mut scores);
+        assert_eq!(scores, [Some(-10), None, None, Some(-10)]);
+        assert_eq!(players.len(), 2);
     }
 
     #[test]
@@ -1381,22 +1430,22 @@ mod tests {
         );
     }
     #[test]
-    fn skill_board_handles_do_not_retain_map_locks() {
+    fn skill_board_handles_cover_dense_and_sparse_ids_without_retaining_locks() {
         let system = super::super::RankingSystem::default();
-        let board = system.ensure_skill_leaderboard(10);
-        let lookup = system.skill_leaderboard(10).unwrap();
+        let ids = [i64::MIN, -1, 0, 63, 64, i64::MAX];
+        let boards = ids.map(|id| system.ensure_skill_leaderboard(id));
         let snapshot = system.skill_boards();
-        assert!(Arc::ptr_eq(&board, &lookup));
-        assert!(Arc::ptr_eq(&board, &snapshot[0].1));
-        // This must succeed while all returned handles remain alive.
-        assert!(matches!(
-            system.skill_leaderboards.try_get_mut(&10),
-            dashmap::try_result::TryResult::Present(_)
-        ));
-        system.skill_leaderboards.remove(&10);
-        board.update(123, 42);
-        assert_eq!(lookup.get_value(&123), Some(42));
-        assert_eq!(snapshot[0].1.get_value(&123), Some(42));
+        assert_eq!(snapshot.len(), ids.len());
+        for (id, board) in ids.into_iter().zip(boards) {
+            let lookup = system.skill_leaderboard(id).unwrap();
+            let (_, saved) = snapshot.iter().find(|(key, _)| *key == id).unwrap();
+            assert!(Arc::ptr_eq(&board, &lookup));
+            assert!(Arc::ptr_eq(&board, saved));
+            assert!(system.sparse_skill_leaderboards.try_write().is_some());
+            board.update(123, 42);
+            assert_eq!(lookup.get_value(&123), Some(42));
+            assert_eq!(saved.get_value(&123), Some(42));
+        }
     }
 
     #[test]
@@ -1408,7 +1457,7 @@ mod tests {
                 .map(|_| {
                     scope.spawn(|| {
                         barrier.wait();
-                        system.ensure_skill_leaderboard(10)
+                        [10, -1].map(|id| system.ensure_skill_leaderboard(id))
                     })
                 })
                 .collect::<Vec<_>>();
@@ -1417,9 +1466,10 @@ mod tests {
                 .map(|thread| thread.join().unwrap())
                 .collect::<Vec<_>>()
         });
-        assert_eq!(system.skill_boards().len(), 1);
-        for board in &boards {
-            assert!(Arc::ptr_eq(&boards[0], board));
+        assert_eq!(system.skill_boards().len(), 2);
+        for pair in &boards {
+            assert!(Arc::ptr_eq(&boards[0][0], &pair[0]));
+            assert!(Arc::ptr_eq(&boards[0][1], &pair[1]));
         }
     }
 

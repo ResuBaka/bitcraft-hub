@@ -21,7 +21,7 @@ use entity::{
     building_state, cargo_desc, claim_tech_desc, inventory, inventory_changelog, item_desc,
     player_state,
 };
-use log::error;
+use tracing::error;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use serde::{Deserialize, Serialize};
 use service::Query as QueryCore;

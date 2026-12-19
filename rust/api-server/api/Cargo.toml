@@ -6,13 +6,20 @@ rust-version = "1.94.0"
 
 [features]
 bench = []
+system-allocator = ["dep:libc"]
 tokio-worker-queues = []
 spacetimedb-tokio-websockets-rustls = ["spacetimedb-sdk/tokio-websockets-rustls"]
 
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = { version = "0.2", optional = true }
+
 [dependencies]
+foldhash = "0.1.5"
+scopeguard = "1.2"
+hashlink = "0.11"
+itoa = "1"
 sea-orm = { workspace = true }
 tokio = { workspace = true }
-log = { workspace = true }
 axum = { workspace = true }
 sockudo-ws = { version = "3.1.1", default-features = false, features = ["axum-integration", "permessage-deflate", "fastrand"] }
 axum-extra = { version = "0.12.6", features = ["query"] }
@@ -20,7 +27,6 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 serde_yml = { workspace = true }
 toml = { workspace = true }
-hyper = { workspace = true }
 rayon = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
@@ -33,37 +39,37 @@ dashmap = { version = "6.2.1", features = ["serde"] }
 scc = "3.9.3"
 tokio-util = { version = "0.7.20", features = ["rt"] }
 futures = "0.3.34"
-tower = "0.5.3"
 service = { path = "../service" }
 entity = { path = "../entity" }
 migration = { path = "../migration" }
 game_module = { path = "../game_module" }
 game_global_module = { path = "../game_global_module" }
-tracing-subscriber = { version = "0.3.23", features = ["json", "serde", "serde_json"] }
+tracing-subscriber = { version = "0.3.23", features = ["json", "env-filter"] }
 tracing-appender = "0.2"
 tracing = { workspace = true }
-tower-http = { version = "0.7.1", features = ["fs", "cors", "compression-full"] }
-tower-cookies = "0.11.0"
+tower-http = { version = "0.7.1", features = ["cors", "compression-full"] }
 dotenvy = "0.15.7"
 metrics = { version = "0.24.6", default-features = false }
 metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
 ring = "0.17.14"
 nanoid = "0.5.0"
-config = "0.15.27"
+config = { version = "0.15.27", default-features = false, features = ["toml", "json", "yaml", "ini", "ron", "json5"] }
 kanal = "0.1.1"
 prometheus = "0.14.0"
 metrics-process = "2.4.3"
 chrono =  { workspace = true }
 sea-orm-cli =  { workspace = true }
-crossbeam-channel = "0.5.17"
-parking_lot = "0.13.0"
-image = { version = "0.25.10", default-features = false, features = ["webp"] }
-webp = { version = "0.3.1", default-features = false }
+parking_lot = "0.12.5"
+image = { version = "0.25.10", default-features = false }
+webp = "0.3.1"
+prost = "0.13.5"
 
 [dev-dependencies]
+tower = { version = "0.5.3", features = ["util"] }
 tokio = { workspace = true, features = ["test-util"] }
 criterion = "0.8.2"
 sea-orm = { workspace = true, features = ["mock"] }
+prost-build = "0.13.5"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 rustix = { version = "1", features = ["time"] }

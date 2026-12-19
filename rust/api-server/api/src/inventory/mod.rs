@@ -12,7 +12,7 @@ use entity::inventory::{
 };
 use entity::{cargo_desc, inventory, inventory_changelog, item_desc};
 use futures::TryStreamExt;
-use log::error;
+use tracing::error;
 use sea_orm::{DbBackend, FromQueryResult, Statement};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

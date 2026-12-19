@@ -7,7 +7,7 @@ rust-version = "1.94.0"
 [profile.release]
 debug = "line-tables-only"
 opt-level = 3
-lto = true
+lto = "thin"
 
 # Enable a small amount of optimization in the dev profile.
 [profile.dev]
@@ -23,16 +23,14 @@ members = [".", "api", "service", "entity", "migration", "game_module", "game_gl
 
 [workspace.dependencies]
 sea-orm = { version = "2.0.4", features = [ "sqlx-postgres", "runtime-tokio-rustls", "macros", "with-time" ] }
-sea-orm-cli = "2.0.4"
+sea-orm-cli = { version = "2.0.4", default-features = false, features = ["cli"] }
 sea-orm-migration = "2.0.4"
 serde_json = "1.0.154"
 serde_yml = "0.0.13"
 toml = "1.2.2"
 serde = { version = "1.0.229", features = ["derive"] }
-tokio = { version = "1.53.1", features = [ "full" ] }
-log = "0.4.35"
+tokio = { version = "1.54.1", features = [ "full" ] }
 axum = "0.8.9"
-hyper = { version = "1.13", features = ["full"] }
 rayon = "1.12.0"
 anyhow = "1.0.105"
 clap = { version = "4.6.9", features = ["derive"] }
@@ -49,13 +47,13 @@ rand = "0.10.4"
 default = [ "spacetimedb-tokio-websockets-rustls" ]
 # Use Rust's system allocator so Heaptrack can intercept individual allocations.
 # Keep mimalloc as the default for normal server builds.
-system-allocator = []
+system-allocator = ["api/system-allocator"]
 # Use Rustls instead of buffered native TLS for the upstream SpacetimeDB connection.
 spacetimedb-tokio-websockets-rustls = ["api/spacetimedb-tokio-websockets-rustls"]
 
 [dependencies]
 api = { path = "api", features = ["tokio-worker-queues"] }
-tokio = { version = "1.54.1", features = [ "full" ] }
+tokio = { workspace = true }
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 mimalloc-safe = { version = "0.1.71", features = ["v3"] }

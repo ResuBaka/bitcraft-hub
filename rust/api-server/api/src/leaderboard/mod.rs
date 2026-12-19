@@ -2,7 +2,7 @@ pub(crate) mod bitcraft;
 pub(crate) mod live;
 pub(crate) mod snapshots;
 mod tools;
-use tools::LeaderboardTool;
+pub(crate) use tools::LeaderboardTool;
 
 use crate::{AppRouter, AppState, leaderboard};
 use crate::skill_descriptions::skill_sort_key;
@@ -10,13 +10,12 @@ use indexmap::IndexMap;
 use axum::Router;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use dashmap::DashMap;
-use log::error;
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use service::Query;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, OnceLock};
+use tracing::error;
 use ts_rs::TS;
 
 #[macro_export]
@@ -662,7 +661,7 @@ mod bookkeeping_tests {
     use super::compact::LeaderboardOp;
     use super::*;
     use std::collections::BTreeMap;
-    use crossbeam_channel::Receiver;
+    use kanal::Receiver;
 
     #[test]
     fn bucket_layout_defaults_overrides_and_extreme_scores() {
@@ -699,7 +698,7 @@ mod bookkeeping_tests {
     }
 
     fn apply_pending(board: &Leaderboard, rx: &Receiver<()>) {
-        while rx.try_recv().is_ok() {}
+        while let Ok(Some(())) = rx.try_recv() {}
         let batch = std::mem::take(&mut board.state.lock().pending);
         Leaderboard::apply_changes(&board.data, &board.players, batch);
     }
@@ -866,7 +865,7 @@ mod bookkeeping_tests {
     fn repeated_player_updates_keep_one_pending_change_and_one_wakeup() {
         let (board, rx) = board();
         board.update(1, 0);
-        rx.try_recv().unwrap(); // publisher woke, but hasn't taken this batch yet
+        assert_eq!(rx.try_recv().unwrap(), Some(())); // publisher woke, hasn't taken this batch yet
         for xp in 1..100_000 {
             board.update(1, xp);
         }
@@ -885,7 +884,11 @@ mod bookkeeping_tests {
         assert_consistent(&board);
         assert!(board.state.lock().pending.is_empty());
         board.remove(1);
-        rx.try_recv().expect("first change after the drain must wake the publisher");
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            Some(()),
+            "first change after the drain must wake the publisher"
+        );
     }
 
     #[test]
@@ -953,7 +956,7 @@ mod bookkeeping_tests {
     fn updates_after_worker_drain_use_the_in_flight_batches_final_score() {
         let (board, rx) = board();
         board.update(1, 0);
-        rx.try_recv().unwrap();
+        assert_eq!(rx.try_recv().unwrap(), Some(()));
         let in_flight = std::mem::take(&mut board.state.lock().pending);
         // These mutations arrive after the worker takes its batch but before it
         // applies it, so their baseline must be the in-flight score of zero.
@@ -1027,7 +1030,7 @@ mod bookkeeping_tests {
 pub struct LeaderboardBenchHarness {
     leaderboard: Leaderboard,
     user_ids: Vec<i64>,
-    wakeups: crossbeam_channel::Receiver<()>,
+    wakeups: kanal::Receiver<()>,
 }
 
 #[cfg(feature = "bench")]
@@ -1046,7 +1049,7 @@ impl LeaderboardBenchHarness {
         }
         let changes = std::mem::take(&mut leaderboard.state.lock().pending);
         Leaderboard::apply_changes(&leaderboard.data, &leaderboard.players, changes);
-        while wakeups.try_recv().is_ok() {}
+        while let Ok(Some(())) = wakeups.try_recv() {}
 
         Self {
             leaderboard,
@@ -1081,7 +1084,7 @@ impl LeaderboardBenchHarness {
             let xp = index * 137 + (index % 53) * 17 + offset + position as i64;
             self.leaderboard.update(user_id, xp);
         }
-        while self.wakeups.try_recv().is_ok() {}
+        while let Ok(Some(())) = self.wakeups.try_recv() {}
         let changes = std::mem::take(&mut self.leaderboard.state.lock().pending);
         Leaderboard::apply_changes(&self.leaderboard.data, &self.leaderboard.players, changes);
     }
@@ -1091,7 +1094,10 @@ pub(crate) struct RankingSystem {
     bucket_config: crate::config::LeaderboardConfig,
     players: Arc<PlayerRegistry>,
     worker: RankingWorker,
-    skill_leaderboards: DashMap<i64, Arc<Leaderboard>>,
+    // Board identities never change. Like SkillDefinitions, cover common IDs
+    // directly without sizing an allocation from an upstream skill ID.
+    skill_leaderboards: [OnceLock<Arc<Leaderboard>>; 64],
+    sparse_skill_leaderboards: RwLock<HashMap<i64, Arc<Leaderboard>>>,
     pub global_leaderboard: Leaderboard,
     pub profession_leaderboard: Leaderboard,
     pub adventure_leaderboard: Leaderboard,
@@ -1120,7 +1126,8 @@ impl RankingSystem {
             )
         };
         Self {
-            skill_leaderboards: DashMap::new(),
+            skill_leaderboards: std::array::from_fn(|_| OnceLock::new()),
+            sparse_skill_leaderboards: RwLock::default(),
             global_leaderboard: board("global_experience"),
             profession_leaderboard: board("profession_experience"),
             adventure_leaderboard: board("adventure_experience"),
@@ -1267,38 +1274,52 @@ impl RankingSystem {
         }
     }
 
-    /// Do not let DashMap guards escape into code that locks a board, creates
-    /// another board, performs IO, or accesses another cache.
+    fn skill_slot(&self, skill_id: i64) -> Option<&OnceLock<Arc<Leaderboard>>> {
+        self.skill_leaderboards.get(usize::try_from(skill_id).ok()?)
+    }
+
     pub(crate) fn skill_leaderboard(&self, skill_id: i64) -> Option<Arc<Leaderboard>> {
-        self.skill_leaderboards
-            .get(&skill_id)
-            .map(|board| Arc::clone(board.value()))
+        if let Some(slot) = self.skill_slot(skill_id) {
+            return slot.get().cloned();
+        }
+        self.sparse_skill_leaderboards.read().get(&skill_id).cloned()
     }
 
     pub(crate) fn skill_boards(&self) -> Vec<(i64, Arc<Leaderboard>)> {
-        self.skill_leaderboards
+        let mut boards: Vec<_> = self
+            .skill_leaderboards
             .iter()
-            .map(|board| (*board.key(), Arc::clone(board.value())))
-            .collect()
+            .enumerate()
+            .filter_map(|(id, slot)| Some((id as i64, Arc::clone(slot.get()?))))
+            .collect();
+        boards.extend(
+            self.sparse_skill_leaderboards
+                .read()
+                .iter()
+                .map(|(&id, board)| (id, Arc::clone(board))),
+        );
+        boards
     }
 
     pub(crate) fn ensure_skill_leaderboard(&self, skill_id: i64) -> Arc<Leaderboard> {
-        if let Some(board) = self.skill_leaderboard(skill_id) {
-            return board;
+        let create = || {
+            Arc::new(Leaderboard::with_worker_and_buckets(
+                Arc::clone(&self.players),
+                ScoreWidth::Skill,
+                &self.worker,
+                Self::bucket_layout(&self.bucket_config, &format!("skill_{skill_id}")),
+            ))
+        };
+        if let Some(slot) = self.skill_slot(skill_id) {
+            return Arc::clone(slot.get_or_init(create));
         }
-        // Construct/register outside the map write lock. Concurrent creators
-        // atomically retain the first board; unused weak registrations expire.
-        let candidate = Arc::new(Leaderboard::with_worker_and_buckets(
-            Arc::clone(&self.players),
-            ScoreWidth::Skill,
-            &self.worker,
-            Self::bucket_layout(&self.bucket_config, &format!("skill_{skill_id}")),
-        ));
-        use dashmap::mapref::entry::Entry;
-        match self.skill_leaderboards.entry(skill_id) {
-            Entry::Occupied(entry) => Arc::clone(entry.get()),
-            Entry::Vacant(entry) => Arc::clone(entry.insert(candidate).value()),
+        if let Some(board) = self.sparse_skill_leaderboards.read().get(&skill_id) {
+            return Arc::clone(board);
         }
+        // Register outside the map lock. Only the first concurrent creator wins.
+        let candidate = create();
+        let mut boards = self.sparse_skill_leaderboards.write();
+        Arc::clone(boards.entry(skill_id).or_insert(candidate))
     }
 }
 
@@ -1312,7 +1333,7 @@ pub(crate) struct LeaderboardSkill {
     pub(crate) rank: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    tool: Option<LeaderboardTool>,
+    pub(crate) tool: Option<LeaderboardTool>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, TS)]
@@ -1636,6 +1657,7 @@ pub(crate) fn start_live_updates(state: AppState) {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub(crate) struct GetTop100Response {
+    #[ts(as = "HashMap<String, entity::player_state::Model>")]
     pub player_map: HashMap<i64, entity::player_state::Model>,
     pub leaderboard: IndexMap<String, Vec<RankType>>,
 }

@@ -67,7 +67,7 @@ pub(crate) struct WorldMapConfig {
 
 impl Default for WorldMapConfig {
     fn default() -> Self {
-        Self { directory: "world-map".into(), webp_quality: 78, resource_sync_enabled: true }
+        Self { directory: "world-map".into(), webp_quality: 90, resource_sync_enabled: true }
     }
 }
 

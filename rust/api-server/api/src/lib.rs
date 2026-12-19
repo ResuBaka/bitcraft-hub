@@ -56,13 +56,13 @@ use axum::response::IntoResponse;
 use axum::routing::any;
 use axum::{Router, http::StatusCode, middleware, routing::get};
 use clap::{Parser, Subcommand};
-use entity::{experience_state, player_username_state};
+use entity::player_username_state;
 use futures::{SinkExt, StreamExt, TryStreamExt};
 use kanal::AsyncSender;
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
 use metrics_process::Collector;
 use migration::{Migrator, MigratorTrait};
-use sea_orm::{ColumnTrait, ConnectOptions, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder};
+use sea_orm::{ConnectOptions, EntityTrait, PaginatorTrait};
 use sea_orm_cli::MigrateSubcommands;
 use serde::Deserialize;
 use service::sea_orm::{Database, DatabaseConnection};
@@ -76,13 +76,11 @@ use spacetimedb_sdk::unstable::CLIENT_METRICS;
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fmt::{Display, Write};
-use std::ops::AddAssign;
 use std::process::exit;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
-use tower_cookies::CookieManagerLayer;
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::{Any, CorsLayer};
 use tracing::error;
@@ -264,6 +262,14 @@ pub(crate) async fn create_db_connection(config: &Config) -> anyhow::Result<Data
         .max_connections(config.database.max_connections)
         .min_connections(config.database.min_connections)
         .set_schema_search_path("public")
+        // Bulk snapshot arrays can grow several pooled connections to MiB
+        // each. Return normal-sized buffers to the pool, including on errors.
+        .map_sqlx_postgres_pool_opts(|pool| {
+            pool.after_release(|conn, _| {
+                sea_orm::sqlx::Connection::shrink_buffers(conn);
+                Box::pin(std::future::ready(Ok(true)))
+            })
+        })
         .connect_timeout(Duration::from_secs(config.database.connect_timeout))
         .idle_timeout(Duration::from_secs(config.database.idle_timeout))
         .sqlx_logging(env::var("SQLX_LOG").is_ok());
@@ -335,9 +341,12 @@ fn extract_table_name(sql: &str) -> Option<&str> {
             from = tokens.peek().copied();
             // INSERT ... SELECT FROM unnest(...) writes the INTO table. The
             // set-returning function isn't a useful table label for the writer.
-            if into.is_some() && from.is_some_and(|s| {
-                s.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("unnest("))
-            }) {
+            if into.is_some()
+                && from.is_some_and(|s| {
+                    s.get(..7)
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("unnest("))
+                })
+            {
                 from = None;
             }
             break;
@@ -1309,7 +1318,6 @@ fn create_app(config: &Config, state: AppState, prometheus: PrometheusHandle) ->
                 }
             }),
         )
-        .layer(CookieManagerLayer::new())
         .layer(
             CorsLayer::new()
                 .allow_origin(
@@ -1684,48 +1692,79 @@ impl AppState {
             );
         }
 
-        let ranked_skills = self
+        // Skills are loaded before subscriptions start. Resolve the category
+        // and board once per skill rather than taking two locks per score.
+        let skills: HashMap<_, _, foldhash::fast::RandomState> = self
             .skill_desc
             .read()
             .values()
-            .filter(|skill| skill.skill_category != 0)
-            .map(|skill| skill.id)
-            .collect::<Vec<_>>();
-        for skill_id in ranked_skills {
-            self.ranking_system.ensure_skill_leaderboard(skill_id);
-        }
+            .map(|skill| {
+                let board = (skill.skill_category != 0)
+                    .then(|| self.ranking_system.ensure_skill_leaderboard(skill.id));
+                (skill.id, (skill.skill_category, board))
+            })
+            .collect();
 
         if let Some(memory) = memory {
             memory.snapshot("experience_query_begin");
         }
-        let mut items = experience_state::Entity::find()
-            .filter(
-                experience_state::Column::EntityId
-                    .is_not_in(EXCLUDED_USERS_FROM_LEADERBOARD.clone()),
-            )
-            .order_by_asc(experience_state::Column::EntityId)
-            .order_by_asc(experience_state::Column::SkillId)
-            .stream(&self.conn)
-            .await?;
+        // Stream one player's scores at a time. Both arrays have the same
+        // unique order even when the planner doesn't use the primary index.
+        let mut items = sea_orm::sqlx::query_as::<_, (i64, Vec<i32>, Vec<i32>)>(
+            "SELECT entity_id, array_agg(skill_id ORDER BY skill_id),
+                    array_agg(experience ORDER BY skill_id)
+             FROM experience_state WHERE entity_id <> ALL($1::bigint[])
+             GROUP BY entity_id ORDER BY entity_id",
+        )
+        .bind(EXCLUDED_USERS_FROM_LEADERBOARD.as_slice())
+        .fetch(self.conn.get_postgres_connection_pool());
 
         if let Some(memory) = memory {
             memory.snapshot("experience_stream_opened");
         }
-
-        let update_totals = |player_id, total_xp, total_level, profession_xp, adventure_xp| {
-            self.ranking_system
+        let mut experience_rows = 0usize;
+        while let Some((player_id, ids, scores)) = items.try_next().await? {
+            experience_rows += ids.len();
+            let mut player = None;
+            let mut total_xp = 0i64;
+            let mut total_level = 0i64;
+            let mut profession_xp = 0i64;
+            let mut adventure_xp = 0i64;
+            for (skill_id, score) in ids.into_iter().zip(scores) {
+                let Some((category, board)) = skills.get(&i64::from(skill_id)) else {
+                    tracing::error!(skill_id, "This should never happen");
+                    continue;
+                };
+                let Some(board) = board else { continue };
+                let experience = i64::from(score);
+                total_xp += experience;
+                total_level += i64::from(experience_to_level(experience));
+                match category {
+                    1 => profession_xp += experience,
+                    2 => adventure_xp += experience,
+                    _ => {}
+                }
+                let player = player.get_or_insert_with(|| {
+                    self.ranking_system
+                        .global_leaderboard
+                        .resolve_player(player_id)
+                });
+                board.update_resolved(player, experience);
+            }
+            let Some(player) = player else { continue };
+            let ranking = &self.ranking_system;
+            ranking
                 .global_leaderboard
-                .update(player_id, total_xp);
-            self.ranking_system
+                .update_resolved(&player, total_xp);
+            ranking
                 .level_leaderboard
-                .update(player_id, total_level);
-            self.ranking_system
+                .update_resolved(&player, total_level);
+            ranking
                 .profession_leaderboard
-                .update(player_id, profession_xp);
-            self.ranking_system
+                .update_resolved(&player, profession_xp);
+            ranking
                 .adventure_leaderboard
-                .update(player_id, adventure_xp);
-
+                .update_resolved(&player, adventure_xp);
             let xp_per_hour = self
                 .player_state
                 .get(&player_id)
@@ -1733,73 +1772,7 @@ impl AppState {
                 .map_or(0, |player| {
                     total_xp / (i64::from(player.time_signed_in) / 3600)
                 });
-            self.ranking_system
-                .xp_per_hour
-                .update(player_id, xp_per_hour);
-        };
-
-        let mut current_player_id = None;
-        let mut total_xp = 0i64;
-        let mut total_level = 0i64;
-        let mut profession_xp = 0i64;
-        let mut adventure_xp = 0i64;
-
-        let mut experience_rows = 0usize;
-        while let Some(item) = items.try_next().await? {
-            experience_rows += 1;
-            let Some(skill_category) = self
-                .skill_desc
-                .read()
-                .get(&i64::from(item.skill_id))
-                .map(|skill| skill.skill_category)
-            else {
-                tracing::error!(skill_id = item.skill_id, "This should never happen");
-                continue;
-            };
-            if skill_category == 0 {
-                continue;
-            }
-
-            if current_player_id.is_some_and(|player_id| player_id != item.entity_id) {
-                update_totals(
-                    current_player_id.unwrap(),
-                    total_xp,
-                    total_level,
-                    profession_xp,
-                    adventure_xp,
-                );
-                total_xp = 0;
-                total_level = 0;
-                profession_xp = 0;
-                adventure_xp = 0;
-            }
-            current_player_id = Some(item.entity_id);
-
-            let experience = i64::from(item.experience);
-            total_xp.add_assign(experience);
-            total_level.add_assign(i64::from(experience_to_level(experience)));
-            match skill_category {
-                1 => profession_xp.add_assign(experience),
-                2 => adventure_xp.add_assign(experience),
-                _ => {}
-            }
-
-            if let Some(leaderboard) = self
-                .ranking_system
-                .skill_leaderboard(i64::from(item.skill_id))
-            {
-                leaderboard.update(item.entity_id, experience);
-            }
-        }
-
-        if let Some(player_id) = current_player_id {
-            update_totals(
-                player_id,
-                total_xp,
-                total_level,
-                profession_xp,
-                adventure_xp,
-            );
+            ranking.xp_per_hour.update_resolved(&player, xp_per_hour);
         }
         drop(items);
         if let Some(memory) = memory {
