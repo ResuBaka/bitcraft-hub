@@ -6,6 +6,7 @@ use super::building_desc_type::BuildingDesc;
 use super::building_function_type::BuildingFunction;
 use super::building_interaction_level_type::BuildingInteractionLevel;
 use super::footprint_tile_type::FootprintTile;
+use super::infrastructure_fuel_type::InfrastructureFuel;
 use spacetimedb_sdk::__codegen::{self as __sdk, __lib, __sats, __ws};
 
 /// Table handle for the table `building_desc`.
@@ -84,7 +85,25 @@ impl<'ctx> BuildingDescTableHandle<'ctx> {
         BuildingDescInitialCallbackId(self.imp.on_initial(callback))
     }
 
-    /// Cancel a callback previously registered by [`Self::on_initial`].
+    /// Register a borrowed initial-row view without cloning the full snapshot.
+    pub fn on_initial_rows(
+        &self,
+        callback: impl FnMut(&super::EventContext, __sdk::InitialRows<'_, BuildingDesc>)
+            + Send
+            + 'static,
+    ) -> BuildingDescInitialCallbackId {
+        BuildingDescInitialCallbackId(self.imp.on_initial_rows(callback))
+    }
+
+    /// Receive owned initial rows; cacheless single-listener dispatch moves payloads.
+    pub fn on_initial_owned(
+        &self,
+        callback: impl FnMut(&super::EventContext, Vec<BuildingDesc>) + Send + 'static,
+    ) -> BuildingDescInitialCallbackId {
+        BuildingDescInitialCallbackId(self.imp.on_initial_owned(callback))
+    }
+
+    /// Cancel a callback registered by any initial-row registration method.
     pub fn remove_on_initial(&self, callback: BuildingDescInitialCallbackId) {
         self.imp.remove_on_initial(callback.0)
     }

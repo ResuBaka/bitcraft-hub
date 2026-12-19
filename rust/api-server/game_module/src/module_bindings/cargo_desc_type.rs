@@ -34,6 +34,7 @@ pub struct CargoDesc {
     pub not_pickupable: bool,
     pub cannot_store_in_buildings: bool,
     pub cannot_store_in_deployables: bool,
+    pub cannot_list_on_marketplace: bool,
 }
 
 impl __sdk::InModule for CargoDesc {
@@ -69,6 +70,7 @@ pub struct CargoDescCols {
     pub not_pickupable: __sdk::__query_builder::Col<CargoDesc, bool>,
     pub cannot_store_in_buildings: __sdk::__query_builder::Col<CargoDesc, bool>,
     pub cannot_store_in_deployables: __sdk::__query_builder::Col<CargoDesc, bool>,
+    pub cannot_list_on_marketplace: __sdk::__query_builder::Col<CargoDesc, bool>,
 }
 
 impl __sdk::__query_builder::HasCols for CargoDesc {
@@ -123,6 +125,10 @@ impl __sdk::__query_builder::HasCols for CargoDesc {
             cannot_store_in_deployables: __sdk::__query_builder::Col::new(
                 table_name,
                 "cannot_store_in_deployables",
+            ),
+            cannot_list_on_marketplace: __sdk::__query_builder::Col::new(
+                table_name,
+                "cannot_list_on_marketplace",
             ),
         }
     }

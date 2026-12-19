@@ -62,6 +62,7 @@ pub enum ClaimTechType {
     DestinationWaystones = 27,
     StarterTech = 28,
     RegionalBank = 29,
+    IrrigationTech = 30,
 }
 
 impl From<game_module::module_bindings::ClaimTechType> for ClaimTechType {
@@ -96,6 +97,7 @@ impl From<game_module::module_bindings::ClaimTechType> for ClaimTechType {
             game_module::module_bindings::ClaimTechType::DestinationWaystones => ClaimTechType::DestinationWaystones,
             game_module::module_bindings::ClaimTechType::StarterTech => ClaimTechType::StarterTech,
             game_module::module_bindings::ClaimTechType::RegionalBank => ClaimTechType::RegionalBank,
+            game_module::module_bindings::ClaimTechType::IrrigationTech => ClaimTechType::IrrigationTech,
         }
     }
 }

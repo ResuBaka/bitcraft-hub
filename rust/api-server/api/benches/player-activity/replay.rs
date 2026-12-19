@@ -44,7 +44,7 @@ fn load() -> Trace {
                         rows.append_initial_rows(t.rows).unwrap();
                         trace
                             .initial
-                            .extend(rows.inserts.into_iter().map(|r| r.row));
+                            .extend(rows.inserts().iter().map(|r| r.row.clone()));
                     }
                 }
             }
@@ -62,22 +62,19 @@ fn load() -> Trace {
                 // SDK dispatch: unmatched inserts, unmatched deletes, then updates.
                 // Pair each insert with the first remaining delete of the same PK.
                 let mut updates = Vec::new();
-                for r in rows.inserts {
-                    let row = r.row;
-                    if let Some(i) = rows
-                        .deletes
-                        .iter()
-                        .position(|d| d.row.auto_id == row.auto_id)
-                    {
-                        updates.push((rows.deletes.remove(i).row, row));
+                let mut deletes: Vec<_> = rows.deletes().iter().map(|d| &d.row).collect();
+                for r in rows.inserts() {
+                    let row = r.row.clone();
+                    if let Some(i) = deletes.iter().position(|d| d.auto_id == row.auto_id) {
+                        updates.push((deletes.remove(i), row));
                     } else {
                         trace.inserts += 1;
                         trace.ops.push(Op::Put(row));
                     }
                 }
-                for d in rows.deletes {
+                for d in deletes {
                     trace.deletes += 1;
-                    trace.ops.push(Op::Remove(d.row.entity_id, d.row.auto_id));
+                    trace.ops.push(Op::Remove(d.entity_id, d.auto_id));
                 }
                 for (old, row) in updates {
                     trace.updates += 1;

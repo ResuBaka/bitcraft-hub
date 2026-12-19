@@ -4,6 +4,7 @@
 #![allow(unused, clippy::all)]
 use super::empire_permission_type::EmpirePermission;
 use super::experience_stack_f_32_type::ExperienceStackF32;
+use super::extraction_buff_requirement_type::ExtractionBuffRequirement;
 use super::extraction_recipe_desc_type::ExtractionRecipeDesc;
 use super::extraction_spawned_placeable_type::ExtractionSpawnedPlaceable;
 use super::input_item_stack_type::InputItemStack;
@@ -91,7 +92,25 @@ impl<'ctx> ExtractionRecipeDescTableHandle<'ctx> {
         ExtractionRecipeDescInitialCallbackId(self.imp.on_initial(callback))
     }
 
-    /// Cancel a callback previously registered by [`Self::on_initial`].
+    /// Register a borrowed initial-row view without cloning the full snapshot.
+    pub fn on_initial_rows(
+        &self,
+        callback: impl FnMut(&super::EventContext, __sdk::InitialRows<'_, ExtractionRecipeDesc>)
+            + Send
+            + 'static,
+    ) -> ExtractionRecipeDescInitialCallbackId {
+        ExtractionRecipeDescInitialCallbackId(self.imp.on_initial_rows(callback))
+    }
+
+    /// Receive owned initial rows; cacheless single-listener dispatch moves payloads.
+    pub fn on_initial_owned(
+        &self,
+        callback: impl FnMut(&super::EventContext, Vec<ExtractionRecipeDesc>) + Send + 'static,
+    ) -> ExtractionRecipeDescInitialCallbackId {
+        ExtractionRecipeDescInitialCallbackId(self.imp.on_initial_owned(callback))
+    }
+
+    /// Cancel a callback registered by any initial-row registration method.
     pub fn remove_on_initial(&self, callback: ExtractionRecipeDescInitialCallbackId) {
         self.imp.remove_on_initial(callback.0)
     }

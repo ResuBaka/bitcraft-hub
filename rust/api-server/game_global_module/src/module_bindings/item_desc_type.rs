@@ -23,6 +23,7 @@ pub struct ItemDesc {
     pub rarity: Rarity,
     pub compendium_entry: bool,
     pub item_list_id: i32,
+    pub cannot_list_on_marketplace: bool,
 }
 
 impl __sdk::InModule for ItemDesc {
@@ -47,6 +48,7 @@ pub struct ItemDescCols {
     pub rarity: __sdk::__query_builder::Col<ItemDesc, Rarity>,
     pub compendium_entry: __sdk::__query_builder::Col<ItemDesc, bool>,
     pub item_list_id: __sdk::__query_builder::Col<ItemDesc, i32>,
+    pub cannot_list_on_marketplace: __sdk::__query_builder::Col<ItemDesc, bool>,
 }
 
 impl __sdk::__query_builder::HasCols for ItemDesc {
@@ -73,6 +75,10 @@ impl __sdk::__query_builder::HasCols for ItemDesc {
             rarity: __sdk::__query_builder::Col::new(table_name, "rarity"),
             compendium_entry: __sdk::__query_builder::Col::new(table_name, "compendium_entry"),
             item_list_id: __sdk::__query_builder::Col::new(table_name, "item_list_id"),
+            cannot_list_on_marketplace: __sdk::__query_builder::Col::new(
+                table_name,
+                "cannot_list_on_marketplace",
+            ),
         }
     }
 }

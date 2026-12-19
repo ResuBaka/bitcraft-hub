@@ -7,6 +7,7 @@ use spacetimedb_sdk::__codegen::{self as __sdk, __lib, __sats, __ws};
 use super::building_function_type::BuildingFunction;
 use super::building_interaction_level_type::BuildingInteractionLevel;
 use super::footprint_tile_type::FootprintTile;
+use super::infrastructure_fuel_type::InfrastructureFuel;
 
 #[derive(__lib::ser::Serialize, __lib::de::Deserialize, Clone, PartialEq, Debug)]
 #[sats(crate = __lib)]
@@ -34,6 +35,12 @@ pub struct BuildingDesc {
     pub is_ruins: bool,
     pub not_deconstructible: bool,
     pub destroy_on_unclaim: bool,
+    pub infrastructure_radius: i32,
+    pub infrastructure_placeable_interaction_ids: Option<Vec<i32>>,
+    pub infrastructure_max_fuel: f32,
+    pub infrastructure_fuel_drain_per_hour: f32,
+    pub infrastructure_fuels: Option<Vec<InfrastructureFuel>>,
+    pub infrastructure_fuel_label: String,
 }
 
 impl __sdk::InModule for BuildingDesc {
@@ -67,6 +74,14 @@ pub struct BuildingDescCols {
     pub is_ruins: __sdk::__query_builder::Col<BuildingDesc, bool>,
     pub not_deconstructible: __sdk::__query_builder::Col<BuildingDesc, bool>,
     pub destroy_on_unclaim: __sdk::__query_builder::Col<BuildingDesc, bool>,
+    pub infrastructure_radius: __sdk::__query_builder::Col<BuildingDesc, i32>,
+    pub infrastructure_placeable_interaction_ids:
+        __sdk::__query_builder::Col<BuildingDesc, Option<Vec<i32>>>,
+    pub infrastructure_max_fuel: __sdk::__query_builder::Col<BuildingDesc, f32>,
+    pub infrastructure_fuel_drain_per_hour: __sdk::__query_builder::Col<BuildingDesc, f32>,
+    pub infrastructure_fuels:
+        __sdk::__query_builder::Col<BuildingDesc, Option<Vec<InfrastructureFuel>>>,
+    pub infrastructure_fuel_label: __sdk::__query_builder::Col<BuildingDesc, String>,
 }
 
 impl __sdk::__query_builder::HasCols for BuildingDesc {
@@ -105,6 +120,30 @@ impl __sdk::__query_builder::HasCols for BuildingDesc {
                 "not_deconstructible",
             ),
             destroy_on_unclaim: __sdk::__query_builder::Col::new(table_name, "destroy_on_unclaim"),
+            infrastructure_radius: __sdk::__query_builder::Col::new(
+                table_name,
+                "infrastructure_radius",
+            ),
+            infrastructure_placeable_interaction_ids: __sdk::__query_builder::Col::new(
+                table_name,
+                "infrastructure_placeable_interaction_ids",
+            ),
+            infrastructure_max_fuel: __sdk::__query_builder::Col::new(
+                table_name,
+                "infrastructure_max_fuel",
+            ),
+            infrastructure_fuel_drain_per_hour: __sdk::__query_builder::Col::new(
+                table_name,
+                "infrastructure_fuel_drain_per_hour",
+            ),
+            infrastructure_fuels: __sdk::__query_builder::Col::new(
+                table_name,
+                "infrastructure_fuels",
+            ),
+            infrastructure_fuel_label: __sdk::__query_builder::Col::new(
+                table_name,
+                "infrastructure_fuel_label",
+            ),
         }
     }
 }

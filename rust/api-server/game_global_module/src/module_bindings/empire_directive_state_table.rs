@@ -83,7 +83,25 @@ impl<'ctx> EmpireDirectiveStateTableHandle<'ctx> {
         EmpireDirectiveStateInitialCallbackId(self.imp.on_initial(callback))
     }
 
-    /// Cancel a callback previously registered by [`Self::on_initial`].
+    /// Register a borrowed initial-row view without cloning the full snapshot.
+    pub fn on_initial_rows(
+        &self,
+        callback: impl FnMut(&super::EventContext, __sdk::InitialRows<'_, EmpireDirectiveState>)
+            + Send
+            + 'static,
+    ) -> EmpireDirectiveStateInitialCallbackId {
+        EmpireDirectiveStateInitialCallbackId(self.imp.on_initial_rows(callback))
+    }
+
+    /// Receive owned initial rows; cacheless single-listener dispatch moves payloads.
+    pub fn on_initial_owned(
+        &self,
+        callback: impl FnMut(&super::EventContext, Vec<EmpireDirectiveState>) + Send + 'static,
+    ) -> EmpireDirectiveStateInitialCallbackId {
+        EmpireDirectiveStateInitialCallbackId(self.imp.on_initial_owned(callback))
+    }
+
+    /// Cancel a callback registered by any initial-row registration method.
     pub fn remove_on_initial(&self, callback: EmpireDirectiveStateInitialCallbackId) {
         self.imp.remove_on_initial(callback.0)
     }

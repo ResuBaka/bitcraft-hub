@@ -14,18 +14,18 @@ enum Op<R> {
 }
 
 // SDK callback order: unpaired inserts, unpaired deletes, then same-PK pairs.
-fn ops<R>(rows: TableUpdate<R>, key: impl Fn(&R) -> u64) -> Vec<Op<R>> {
-    let mut deletes = rows.deletes;
+fn ops<R: Clone>(rows: TableUpdate<R>, key: impl Fn(&R) -> u64) -> Vec<Op<R>> {
+    let mut deletes: Vec<_> = rows.deletes().iter().map(|d| d.row.clone()).collect();
     let mut out = Vec::new();
     let mut updates = Vec::new();
-    for r in rows.inserts {
-        if let Some(i) = deletes.iter().position(|d| key(&d.row) == key(&r.row)) {
-            updates.push(Op::Update(deletes.remove(i).row, r.row));
+    for r in rows.inserts() {
+        if let Some(i) = deletes.iter().position(|d| key(d) == key(&r.row)) {
+            updates.push(Op::Update(deletes.remove(i), r.row.clone()));
         } else {
-            out.push(Op::Insert(r.row));
+            out.push(Op::Insert(r.row.clone()));
         }
     }
-    out.extend(deletes.into_iter().map(|r| Op::Delete(r.row)));
+    out.extend(deletes.into_iter().map(Op::Delete));
     out.extend(updates);
     out
 }
@@ -68,7 +68,7 @@ fn verified_trace() -> Trace {
                             assert!(trace.ops.is_empty() && trace.initial.is_empty());
                             let mut rows = TableUpdate::<Row>::default();
                             rows.append_initial_rows(t.rows).unwrap();
-                            trace.initial = rows.inserts.into_iter().map(|r| r.row).collect();
+                            trace.initial = rows.inserts().iter().map(|r| r.row.clone()).collect();
                             for ctx in [&old, &new] {
                                 ctx.reset_projects(&trace.initial);
                             }
@@ -78,7 +78,7 @@ fn verified_trace() -> Trace {
                             rows.append_initial_rows(t.rows).unwrap();
                             for ctx in [&old, &new] {
                                 ctx.buildings.clear();
-                                for r in &rows.inserts {
+                                for r in rows.inserts() {
                                     ctx.building(&r.row);
                                 }
                             }
@@ -114,7 +114,7 @@ fn verified_trace() -> Trace {
                         }
                     }
                 }
-                for e in events.inserts {
+                for e in events.inserts() {
                     assert!(hit(&e.row, 14, time, &old) == hit(&e.row, 14, time, &new));
                     hits += 1;
                 }

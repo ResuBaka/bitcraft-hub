@@ -61,6 +61,8 @@ pub enum BuildingCategory {
     OneWayWaystone,
 
     RegionalBank,
+
+    Infrastructure,
 }
 
 impl __sdk::InModule for BuildingCategory {

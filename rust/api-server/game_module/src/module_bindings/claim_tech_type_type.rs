@@ -61,6 +61,8 @@ pub enum ClaimTechType {
     StarterTech,
 
     RegionalBank,
+
+    IrrigationTech,
 }
 
 impl __sdk::InModule for ClaimTechType {

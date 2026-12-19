@@ -36,18 +36,18 @@ fn load(wire: &[u8]) -> (usize, Vec<Change>) {
         // Same PK pairing as the cacheless SDK: first matching delete, FIFO
         // on duplicate keys, unmatched inserts, unmatched deletes, then updates.
         let mut pairs = Vec::new();
-        for insert in diff.inserts {
-            if let Some(i) = diff
-                .deletes
+        let mut deletes: Vec<_> = diff.deletes().iter().map(|d| d.row.clone()).collect();
+        for insert in diff.inserts() {
+            if let Some(i) = deletes
                 .iter()
-                .position(|d| d.row.entity_id == insert.row.entity_id)
+                .position(|d| d.entity_id == insert.row.entity_id)
             {
-                pairs.push(Change::Update(diff.deletes.remove(i).row, insert.row));
+                pairs.push(Change::Update(deletes.remove(i), insert.row.clone()));
             } else {
-                changes.push(Change::Insert(insert.row));
+                changes.push(Change::Insert(insert.row.clone()));
             }
         }
-        changes.extend(diff.deletes.into_iter().map(|d| Change::Remove(d.row)));
+        changes.extend(deletes.into_iter().map(Change::Remove));
         changes.extend(pairs);
     }
     assert!(changes.iter().any(|c| matches!(c, Change::Update(..))));

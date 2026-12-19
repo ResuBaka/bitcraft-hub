@@ -6,6 +6,7 @@ use super::building_desc_type::BuildingDesc;
 use super::building_function_type::BuildingFunction;
 use super::building_interaction_level_type::BuildingInteractionLevel;
 use super::footprint_tile_type::FootprintTile;
+use super::infrastructure_fuel_type::InfrastructureFuel;
 use spacetimedb_sdk::__codegen::{self as __sdk, __lib, __sats, __ws};
 
 /// Table handle for the table `building_desc`.

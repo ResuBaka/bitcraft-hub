@@ -8,6 +8,7 @@ use super::experience_stack_f_32_type::ExperienceStackF32;
 use super::input_item_stack_type::InputItemStack;
 use super::item_stack_type::ItemStack;
 use super::level_requirement_type::LevelRequirement;
+use super::placeable_self_buff_chance_type::PlaceableSelfBuffChance;
 use super::tool_requirement_type::ToolRequirement;
 use spacetimedb_sdk::__codegen::{self as __sdk, __lib, __sats, __ws};
 
@@ -89,7 +90,25 @@ impl<'ctx> CraftingRecipeDescTableHandle<'ctx> {
         CraftingRecipeDescInitialCallbackId(self.imp.on_initial(callback))
     }
 
-    /// Cancel a callback previously registered by [`Self::on_initial`].
+    /// Register a borrowed initial-row view without cloning the full snapshot.
+    pub fn on_initial_rows(
+        &self,
+        callback: impl FnMut(&super::EventContext, __sdk::InitialRows<'_, CraftingRecipeDesc>)
+            + Send
+            + 'static,
+    ) -> CraftingRecipeDescInitialCallbackId {
+        CraftingRecipeDescInitialCallbackId(self.imp.on_initial_rows(callback))
+    }
+
+    /// Receive owned initial rows; cacheless single-listener dispatch moves payloads.
+    pub fn on_initial_owned(
+        &self,
+        callback: impl FnMut(&super::EventContext, Vec<CraftingRecipeDesc>) + Send + 'static,
+    ) -> CraftingRecipeDescInitialCallbackId {
+        CraftingRecipeDescInitialCallbackId(self.imp.on_initial_owned(callback))
+    }
+
+    /// Cancel a callback registered by any initial-row registration method.
     pub fn remove_on_initial(&self, callback: CraftingRecipeDescInitialCallbackId) {
         self.imp.remove_on_initial(callback.0)
     }

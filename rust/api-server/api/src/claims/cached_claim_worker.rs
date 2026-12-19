@@ -243,6 +243,7 @@ mod tests {
             cannot_be_researched: false,
             blocking_claim_techs: None,
             not_shown_in_ui: false,
+            destroy_multiplier: 1.0,
         }
     }
 

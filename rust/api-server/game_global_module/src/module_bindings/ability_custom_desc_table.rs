@@ -4,6 +4,9 @@
 #![allow(unused, clippy::all)]
 use super::ability_custom_desc_type::AbilityCustomDesc;
 use super::buff_effect_type::BuffEffect;
+use super::extraction_spawned_placeable_type::ExtractionSpawnedPlaceable;
+use super::input_item_stack_type::InputItemStack;
+use super::probabilistic_item_stack_type::ProbabilisticItemStack;
 use spacetimedb_sdk::__codegen::{self as __sdk, __lib, __sats, __ws};
 
 /// Table handle for the table `ability_custom_desc`.
@@ -84,7 +87,25 @@ impl<'ctx> AbilityCustomDescTableHandle<'ctx> {
         AbilityCustomDescInitialCallbackId(self.imp.on_initial(callback))
     }
 
-    /// Cancel a callback previously registered by [`Self::on_initial`].
+    /// Register a borrowed initial-row view without cloning the full snapshot.
+    pub fn on_initial_rows(
+        &self,
+        callback: impl FnMut(&super::EventContext, __sdk::InitialRows<'_, AbilityCustomDesc>)
+            + Send
+            + 'static,
+    ) -> AbilityCustomDescInitialCallbackId {
+        AbilityCustomDescInitialCallbackId(self.imp.on_initial_rows(callback))
+    }
+
+    /// Receive owned initial rows; cacheless single-listener dispatch moves payloads.
+    pub fn on_initial_owned(
+        &self,
+        callback: impl FnMut(&super::EventContext, Vec<AbilityCustomDesc>) + Send + 'static,
+    ) -> AbilityCustomDescInitialCallbackId {
+        AbilityCustomDescInitialCallbackId(self.imp.on_initial_owned(callback))
+    }
+
+    /// Cancel a callback registered by any initial-row registration method.
     pub fn remove_on_initial(&self, callback: AbilityCustomDescInitialCallbackId) {
         self.imp.remove_on_initial(callback.0)
     }

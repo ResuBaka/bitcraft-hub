@@ -57,6 +57,12 @@ pub enum BuildingCategory {
     PlayerHousing,
 
     PremiumBuilding,
+
+    OneWayWaystone,
+
+    RegionalBank,
+
+    Infrastructure,
 }
 
 impl __sdk::InModule for BuildingCategory {

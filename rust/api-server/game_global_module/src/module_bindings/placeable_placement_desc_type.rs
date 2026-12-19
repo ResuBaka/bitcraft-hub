@@ -39,6 +39,11 @@ pub struct PlaceablePlacementDesc {
     pub buildings: Vec<i32>,
     pub recipe_performance_id: i32,
     pub self_buffs: Option<Vec<PlaceableSelfBuffChance>>,
+    pub acceptable_pavements: Option<Vec<i32>>,
+    pub acceptable_river_platforms: Option<Vec<i32>>,
+    pub mass_placeable: bool,
+    pub mass_place_level_requirements: Option<Vec<LevelRequirement>>,
+    pub mass_place_required_knowledges: Option<Vec<i32>>,
 }
 
 impl __sdk::InModule for PlaceablePlacementDesc {
@@ -79,6 +84,14 @@ pub struct PlaceablePlacementDescCols {
     pub recipe_performance_id: __sdk::__query_builder::Col<PlaceablePlacementDesc, i32>,
     pub self_buffs:
         __sdk::__query_builder::Col<PlaceablePlacementDesc, Option<Vec<PlaceableSelfBuffChance>>>,
+    pub acceptable_pavements: __sdk::__query_builder::Col<PlaceablePlacementDesc, Option<Vec<i32>>>,
+    pub acceptable_river_platforms:
+        __sdk::__query_builder::Col<PlaceablePlacementDesc, Option<Vec<i32>>>,
+    pub mass_placeable: __sdk::__query_builder::Col<PlaceablePlacementDesc, bool>,
+    pub mass_place_level_requirements:
+        __sdk::__query_builder::Col<PlaceablePlacementDesc, Option<Vec<LevelRequirement>>>,
+    pub mass_place_required_knowledges:
+        __sdk::__query_builder::Col<PlaceablePlacementDesc, Option<Vec<i32>>>,
 }
 
 impl __sdk::__query_builder::HasCols for PlaceablePlacementDesc {
@@ -147,6 +160,23 @@ impl __sdk::__query_builder::HasCols for PlaceablePlacementDesc {
                 "recipe_performance_id",
             ),
             self_buffs: __sdk::__query_builder::Col::new(table_name, "self_buffs"),
+            acceptable_pavements: __sdk::__query_builder::Col::new(
+                table_name,
+                "acceptable_pavements",
+            ),
+            acceptable_river_platforms: __sdk::__query_builder::Col::new(
+                table_name,
+                "acceptable_river_platforms",
+            ),
+            mass_placeable: __sdk::__query_builder::Col::new(table_name, "mass_placeable"),
+            mass_place_level_requirements: __sdk::__query_builder::Col::new(
+                table_name,
+                "mass_place_level_requirements",
+            ),
+            mass_place_required_knowledges: __sdk::__query_builder::Col::new(
+                table_name,
+                "mass_place_required_knowledges",
+            ),
         }
     }
 }
