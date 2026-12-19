@@ -45,6 +45,7 @@ pub mod progressive_action_state;
 pub mod public_progressive_action_state;
 pub mod passive_craft_state;
 pub mod craft_activity;
+pub mod market_trade_history;
 pub mod raw_event_data;
 pub mod resource_desc;
 pub mod resource_health_state;

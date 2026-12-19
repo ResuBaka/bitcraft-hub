@@ -1,4 +1,5 @@
 pub(crate) mod bitcraft;
+pub(crate) mod history;
 
 use crate::{AppRouter, AppState};
 use axum::Router;
@@ -15,6 +16,10 @@ pub(crate) type OrderMap = scc::HashMap<i64, AuctionListingState>;
 
 pub(crate) fn get_routes() -> AppRouter {
     Router::new()
+        .route(
+            "/market/sales",
+            axum_codec::routing::get(history::list).into(),
+        )
         .route(
             "/market",
             axum_codec::routing::get(get_market_order_stats).into(),
@@ -72,19 +77,37 @@ pub(crate) struct MarketOrdersResponse {
     sell_orders: HashMap<String, Vec<entity::auction_listing_state::AuctionListingState>>,
 }
 
-fn parse_selected_item_keys(items: Option<&str>) -> HashSet<String> {
+fn item_keys(items: Option<&str>) -> impl Iterator<Item = &str> {
     items
         .unwrap_or_default()
         .split(',')
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned)
-        .collect()
 }
 
-async fn scan_orders(
+fn parse_selected_item_keys(items: Option<&str>) -> HashSet<&str> {
+    item_keys(items).collect()
+}
+
+fn order_item_key(value: &str) -> Option<(i32, i32)> {
+    let (kind, id) = value.split_once(':')?;
+    let key = (kind.parse().ok()?, id.parse().ok()?);
+    // Keep exact string matching: e.g. "0:042" never matched "0:42".
+    (format!("{}:{}", key.0, key.1) == value).then_some(key)
+}
+
+pub(crate) async fn scan_orders(
     orders: &OrderMap,
     claim_id: Option<u64>,
+    visit: impl FnMut(&AuctionListingState),
+) {
+    scan_filtered_orders(orders, claim_id, None, visit).await;
+}
+
+async fn scan_filtered_orders(
+    orders: &OrderMap,
+    claim_id: Option<u64>,
+    selected: Option<&HashSet<(i32, i32)>>,
     mut visit: impl FnMut(&AuctionListingState),
 ) {
     // A concurrent SCC resize can revisit keys. Count/return each order at
@@ -92,7 +115,10 @@ async fn scan_orders(
     let mut seen = HashSet::new();
     orders
         .iter_async(|key, order| {
-            if claim_id.is_none_or(|id| order.claim_entity_id == id) && seen.insert(*key) {
+            if claim_id.is_none_or(|id| order.claim_entity_id == id)
+                && selected.is_none_or(|keys| keys.contains(&(order.item_type, order.item_id)))
+                && seen.insert(*key)
+            {
                 visit(order);
             }
             true
@@ -143,17 +169,27 @@ async fn collect_market_order_stats(
     sell_orders: &OrderMap,
     claim_id: Option<u64>,
 ) -> MarketOrderStatsResponse {
-    let mut order_counts = HashMap::<String, MarketOrderStats>::new();
+    let mut order_counts = HashMap::<_, MarketOrderStats>::new();
     for (orders, buy) in [(buy_orders, true), (sell_orders, false)] {
         scan_orders(orders, claim_id, |order| {
             order_counts
-                .entry(format!("{}:{}", order.item_type, order.item_id))
+                .entry((order.item_type, order.item_id))
                 .or_default()
                 .record(order, buy);
         })
         .await;
     }
-    MarketOrderStatsResponse { order_counts }
+    MarketOrderStatsResponse {
+        order_counts: response_keys(order_counts),
+    }
+}
+
+// Format once per distinct item after releasing the order map's read guards.
+fn response_keys<T>(groups: HashMap<(i32, i32), T>) -> HashMap<String, T> {
+    groups
+        .into_iter()
+        .map(|((kind, id), group)| (format!("{kind}:{id}"), group))
+        .collect()
 }
 
 async fn collect_market_orders(
@@ -162,27 +198,25 @@ async fn collect_market_orders(
     claim_id: Option<u64>,
     params: MarketOrdersParams,
 ) -> MarketOrdersResponse {
-    let selected_item_keys = (!params.return_all.unwrap_or(false))
-        .then(|| parse_selected_item_keys(params.items.as_deref()));
-    let mut buy_orders = HashMap::<String, Vec<_>>::new();
-    let mut sell_orders = HashMap::<String, Vec<_>>::new();
-    if !selected_item_keys.as_ref().is_some_and(HashSet::is_empty) {
+    let selected = (!params.return_all.unwrap_or(false)).then(|| {
+        item_keys(params.items.as_deref())
+            .filter_map(order_item_key)
+            .collect::<HashSet<_>>()
+    });
+    let mut buy_orders = HashMap::<_, Vec<_>>::new();
+    let mut sell_orders = HashMap::<_, Vec<_>>::new();
+    if !selected.as_ref().is_some_and(HashSet::is_empty) {
         for (orders, grouped) in [(buy, &mut buy_orders), (sell, &mut sell_orders)] {
-            scan_orders(orders, claim_id, |order| {
-                let key = format!("{}:{}", order.item_type, order.item_id);
-                if selected_item_keys
-                    .as_ref()
-                    .is_none_or(|keys| keys.contains(&key))
-                {
-                    grouped.entry(key).or_default().push(order.clone());
-                }
+            scan_filtered_orders(orders, claim_id, selected.as_ref(), |order| {
+                let key = (order.item_type, order.item_id);
+                grouped.entry(key).or_default().push(order.clone());
             })
             .await;
         }
     }
     MarketOrdersResponse {
-        buy_orders,
-        sell_orders,
+        buy_orders: response_keys(buy_orders),
+        sell_orders: response_keys(sell_orders),
     }
 }
 
@@ -288,7 +322,7 @@ mod tests {
             &sell,
             Some(10),
             MarketOrdersParams {
-                items: Some(" 0:42, ".into()),
+                items: Some(" 0:42, 0:42, 1:042, +1:42, bad, ".into()),
                 return_all: None,
             },
         )
@@ -301,7 +335,7 @@ mod tests {
             &sell,
             Some(10),
             MarketOrdersParams {
-                items: None,
+                items: Some("0:42".into()),
                 return_all: Some(true),
             },
         )

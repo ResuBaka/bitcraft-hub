@@ -401,6 +401,7 @@ async fn connect_to_db_logic(
     db_ready: &mut tokio::sync::watch::Receiver<bool>,
     claim_event_tx: &tokio::sync::mpsc::Sender<entity::claim_event::ActiveModel>,
     craft_activity_tx: &UnboundedSender<entity::craft_activity::ActiveModel>,
+    market_sales_tx: &UnboundedSender<entity::market_trade_history::ActiveModel>,
     resource_health_tx: &UnboundedSender<SpacetimeUpdateMessages<ResourceHealthState>>,
     placeables: &placeables::Workers,
     passive_craft_state_tx: &UnboundedSender<SpacetimeUpdateMessages<PassiveCraftState>>,
@@ -507,6 +508,7 @@ async fn connect_to_db_logic(
         region_number,
         claim_event_tx.clone(),
     );
+    crate::auction_listing_state::history::listen(&ctx, region_number, market_sales_tx.clone());
     let activity = global_app_state.clone();
     // The regional and global SDKs have different placeable descriptor layouts.
     // Read these descriptions once from the designated regional descriptor source.
@@ -788,6 +790,7 @@ async fn connect_to_db_logic(
         "traveler_task_state",
         // "trade_order_state",
         "buy_order_state",
+        "market_trade_event",
         "sell_order_state",
         "dimension_description_state",
         "dimension_network_state",
@@ -1083,6 +1086,7 @@ pub(crate) fn start_websocket_bitcraft_logic(
         let (progressive_action_state_tx, progressive_action_state_rx) = worker_channel::shutdown_channel(&global_app_state.shutdown);
         let (public_progressive_action_state_tx, public_progressive_action_state_rx) = worker_channel::shutdown_channel(&global_app_state.shutdown);
         let craft_activity_tx = crate::crafting::events::start_worker(global_app_state.clone(), db_flush_delay);
+        let market_sales_tx = crate::auction_listing_state::history::start_worker(global_app_state.clone(), db_flush_delay);
         let (passive_craft_state_tx, passive_craft_state_rx) = worker_channel::shutdown_channel(&global_app_state.shutdown);
 
         let shared = shared_tables::Workers {
@@ -1147,6 +1151,7 @@ pub(crate) fn start_websocket_bitcraft_logic(
                 let tmp_progressive_action_state_tx = progressive_action_state_tx.clone();
                 let tmp_public_progressive_action_state_tx = public_progressive_action_state_tx.clone();
                 let tmp_craft_activity_tx = craft_activity_tx.clone();
+                let market_sales_tx = market_sales_tx.clone();
                 let tmp_resource_health_tx = resource_health_tx.clone();
                 let placeables = placeables.clone();
                 let tmp_passive_craft_state_tx = passive_craft_state_tx.clone();
@@ -1214,6 +1219,7 @@ pub(crate) fn start_websocket_bitcraft_logic(
                             &mut db_ready,
                             &claim_event_tx,
                             &tmp_craft_activity_tx,
+                            &market_sales_tx,
                             &tmp_resource_health_tx,
                             &placeables,
                             &tmp_passive_craft_state_tx,
