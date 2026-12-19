@@ -1,4 +1,4 @@
-FROM lukemathwalker/cargo-chef:latest-rust-1 AS chef
+FROM lukemathwalker/cargo-chef:latest-rust-1.100.1 AS chef
 WORKDIR /usr/src/api-server
 
 FROM chef AS planner
@@ -10,17 +10,20 @@ FROM chef AS builder
 ENV CARGO_PROFILE_RELEASE_OPT_LEVEL=3 \
     CARGO_PROFILE_RELEASE_LTO=thin
 
+RUN apt update && apt install cmake binutils -y
+
 COPY --from=planner /usr/src/api-server/recipe.json recipe.json
 # The patched WebSocket transport lives outside the workspace recipe.
 COPY vendor/tokio-websockets vendor/tokio-websockets
-# Build dependencies - this is the caching Docker layer!
-RUN apt update && apt install cmake binutils -y
-RUN cargo chef cook --release --recipe-path recipe.json
+# Share the pinned SDK checkout and registry downloads across both builds.
+RUN --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/usr/local/cargo/registry \
+    cargo chef cook --locked --release --recipe-path recipe.json
 # Build the application with the dependencies already compiled in target/.
 COPY . .
-RUN --mount=type=cache,target=/usr/local/cargo/git/db \
-    --mount=type=cache,target=/usr/local/cargo/registry/ \
-    cargo build --release --bin bitcraft-hub-api && \
+RUN --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/usr/local/cargo/registry \
+    cargo build --locked --release --bin bitcraft-hub-api && \
     objcopy --compress-debug-sections=zlib target/release/bitcraft-hub-api && \
     mv target/release/bitcraft-hub-api .
 
