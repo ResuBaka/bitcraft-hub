@@ -1,20 +1,26 @@
 use crate::AppState;
-use crate::websocket::snapshot_write::{self, Writer};
 use crate::leaderboard::experience_to_level;
 use crate::websocket::batched_worker::BatchedWorker;
+use crate::websocket::snapshot_write;
 use crate::websocket::worker_channel::{UnboundedReceiver, UnboundedSender};
 use crate::websocket::{BroadcastTopics, OutboundWebSocketMessages, SpacetimeUpdateMessages};
 use entity::shared::Region;
 use game_module::module_bindings::{ExperienceStack, ExperienceState};
 use migration::sea_query;
-use sea_orm::{ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait, ExprTrait, QueryFilter, Statement, TransactionTrait};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, ExprTrait, QueryFilter, Statement,
+    TransactionTrait,
+};
 use std::collections::{HashMap, HashSet};
 use std::ops::AddAssign;
 use std::time::Duration;
 use tokio::sync::mpsc::{Sender, channel};
 
 enum ExperienceStateDbOperation {
-    Upsert(Vec<::entity::experience_state::Model>, Vec<ObservedClaimExperience>),
+    Upsert(
+        Vec<::entity::experience_state::Model>,
+        Vec<ObservedClaimExperience>,
+    ),
     Delete(Vec<(i64, i32)>),
     Barrier(tokio::sync::oneshot::Sender<()>),
 }
@@ -171,7 +177,13 @@ fn visit_changed_skills(
                 before.add(es, calc);
             } else {
                 let old_level = level(es);
-                before.add(es, SkillCalculation { level: old_level, ..calc });
+                before.add(
+                    es,
+                    SkillCalculation {
+                        level: old_level,
+                        ..calc
+                    },
+                );
                 visit(es, next, old_level, calc);
             }
         } else {
@@ -261,30 +273,176 @@ fn initial_experience_rows(
     })
 }
 
+fn notify_history(state: &AppState, history: &[ObservedClaimExperience]) {
+    if !state.tx.has_subscribers() {
+        return;
+    }
+    let players: HashSet<_> = history.iter().map(|event| event.player_id).collect();
+    let claims: HashSet<_> = history
+        .iter()
+        .filter_map(|event| match event.location {
+            crate::claims::claim_location::ClaimAtLocation::Claim(id) => Some(id as i64),
+            _ => None,
+        })
+        .collect();
+    for user_id in players {
+        let _ = state
+            .tx
+            .send(OutboundWebSocketMessages::ExperienceHistoryChanged { user_id });
+    }
+    for claim_id in claims {
+        let _ = state
+            .tx
+            .send(OutboundWebSocketMessages::ClaimExperienceHistoryChanged { claim_id });
+    }
+}
+
+mod live_copy;
+
+// Amortize durable commits across closely spaced large flushes. Keep each
+// state statement (including its history trigger) in order. Snapshot
+// barriers never enter the transaction.
+async fn write_ready_experience(
+    state: &AppState,
+    messages: Vec<entity::experience_state::Model>,
+    history: Vec<ObservedClaimExperience>,
+    rx: &mut tokio::sync::mpsc::Receiver<ExperienceStateDbOperation>,
+    pending: &mut Option<ExperienceStateDbOperation>,
+    retry: &mut std::collections::VecDeque<ExperienceStateDbOperation>,
+) -> Result<(), sea_orm::DbErr> {
+    if state.conn.is_mock_connection() || history.len() < 256 {
+        insert_multiple_experience_state(&state.conn, messages, &history).await?;
+        notify_history(state, &history);
+        return Ok(());
+    }
+    // Drop the socket if the worker is cancelled during a binary COPY.
+    let mut conn = scopeguard::guard(
+        state
+            .conn
+            .get_postgres_connection_pool()
+            .acquire()
+            .await
+            .map_err(live_copy::db_error)?,
+        |mut conn| conn.close_on_drop(),
+    );
+    use sea_orm::sqlx::Acquire;
+    let mut txn = conn.begin().await.map_err(live_copy::db_error)?;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(400);
+    let mut rows = messages.len() + history.len();
+    live_copy::state(&mut txn, &messages)
+        .await
+        .map_err(live_copy::db_error)?;
+    let mut count = history.len();
+    let mut group =
+        std::collections::VecDeque::from([ExperienceStateDbOperation::Upsert(messages, history)]);
+    for _ in 1..32 {
+        if rows >= 48_000 || tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        let next = match rx.try_recv() {
+            Ok(next) => next,
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                let until = deadline.min(tokio::time::Instant::now() + Duration::from_millis(6));
+                let Ok(Some(next)) = tokio::time::timeout_at(until, rx.recv()).await else {
+                    break;
+                };
+                next
+            }
+        };
+        if let ExperienceStateDbOperation::Delete(keys) = &next
+            && keys.len() <= 100
+        {
+            let (players, skills): (Vec<_>, Vec<_>) = keys.iter().copied().unzip();
+            let result = sea_orm::sqlx::query(
+                "DELETE FROM experience_state x USING unnest($1::bigint[], $2::integer[]) d(player, skill)
+                 WHERE x.entity_id = d.player AND x.skill_id = d.skill",
+            ).bind(players).bind(skills).execute(&mut *txn).await;
+            rows += keys.len();
+            group.push_back(next);
+            if let Err(e) = result {
+                txn.rollback().await.map_err(live_copy::db_error)?;
+                *retry = group;
+                return Err(live_copy::db_error(e));
+            }
+            continue;
+        }
+        let ExperienceStateDbOperation::Upsert(messages, history) = next else {
+            *pending = Some(next);
+            break;
+        };
+        let result = live_copy::state(&mut txn, &messages).await;
+        rows += messages.len() + history.len();
+        count += history.len();
+        group.push_back(ExperienceStateDbOperation::Upsert(messages, history));
+        if let Err(e) = result {
+            txn.rollback().await.map_err(live_copy::db_error)?;
+            *retry = group;
+            return Err(live_copy::db_error(e));
+        }
+    }
+    // Keep individual state transitions, but stream the observations through
+    // a single COPY. Their explicit timestamps and order come from the worker.
+    if let Err(e) = live_copy::history(&mut txn, &group, count).await {
+        // Only a confirmed rollback permits retrying append-only events.
+        txn.rollback().await.map_err(live_copy::db_error)?;
+        *retry = group;
+        return Err(live_copy::db_error(e));
+    }
+    txn.commit().await.map_err(live_copy::db_error)?;
+    drop(scopeguard::ScopeGuard::into_inner(conn));
+    for op in group {
+        if let ExperienceStateDbOperation::Upsert(_, history) = op {
+            notify_history(state, &history);
+        }
+    }
+    Ok(())
+}
+
 fn start_experience_state_db_worker(
     global_app_state: AppState,
 ) -> Sender<ExperienceStateDbOperation> {
-    let (tx, mut rx) = channel(5);
+    let (tx, mut rx) = channel(16);
 
     global_app_state.shutdown.clone().spawn_worker(async move {
-        while let Some(operation) = rx.recv().await {
+        let mut pending = None;
+        let mut retry = std::collections::VecDeque::new();
+        loop {
+            let isolated = !retry.is_empty();
+            let operation = match retry.pop_front().or_else(|| pending.take()) {
+                Some(op) => op,
+                None => match rx.recv().await {
+                    Some(op) => op,
+                    None => break,
+                },
+            };
             match operation {
-                ExperienceStateDbOperation::Upsert(messages, history) => {
-                    let players: HashSet<i64> = history.iter().map(|event| event.player_id).collect();
-                    let claims: HashSet<i64> = history.iter().filter_map(|event| match event.location {
-                        crate::claims::claim_location::ClaimAtLocation::Claim(id) => Some(id as i64),
-                        _ => None,
-                    }).collect();
-                    match insert_multiple_experience_state(&global_app_state.conn, messages, history).await {
-                        Ok(()) => {
-                            for user_id in players {
-                                let _ = global_app_state.tx.send(OutboundWebSocketMessages::ExperienceHistoryChanged { user_id });
-                            }
-                            for claim_id in claims {
-                                let _ = global_app_state.tx.send(OutboundWebSocketMessages::ClaimExperienceHistoryChanged { claim_id });
-                            }
+                ExperienceStateDbOperation::Upsert(messages, history) if isolated => {
+                    match insert_multiple_experience_state(
+                        &global_app_state.conn,
+                        messages,
+                        &history,
+                    )
+                    .await
+                    {
+                        Ok(()) => notify_history(&global_app_state, &history),
+                        Err(error) => {
+                            tracing::error!(%error, "Could not persist isolated XP flush")
                         }
-                        Err(error) => tracing::error!(%error, "Error while saving experience_state and history"),
+                    }
+                }
+                ExperienceStateDbOperation::Upsert(messages, history) => {
+                    if let Err(error) = write_ready_experience(
+                        &global_app_state,
+                        messages,
+                        history,
+                        &mut rx,
+                        &mut pending,
+                        &mut retry,
+                    )
+                    .await
+                    {
+                        tracing::error!(%error, "Error while saving experience_state and history");
                     }
                 }
                 ExperienceStateDbOperation::Delete(ids) => {
@@ -344,7 +502,11 @@ impl ExperienceStateWorker {
         }
     }
 
-    async fn queue_upserts(&self, messages: Vec<::entity::experience_state::Model>, history: Vec<ObservedClaimExperience>) {
+    async fn queue_upserts(
+        &self,
+        messages: Vec<::entity::experience_state::Model>,
+        history: Vec<ObservedClaimExperience>,
+    ) {
         if messages.is_empty() && history.is_empty() {
             return;
         }
@@ -434,40 +596,18 @@ impl ExperienceStateWorker {
             return;
         }
         let state = &self.global_app_state;
-        if let Err(error) = crate::websocket::initial_sync::reconcile::<
-            ::entity::experience_state::Entity,
-            _,
-            _,
-            _,
-            _,
-            _,
-        >(
-            &state.conn,
-            ::entity::experience_state::Column::Region,
-            database_name,
-            Writer::Fixed(snapshot_write::experience),
-            self.batch_size,
-            initial_experience_rows(state, data, database_name),
-            |model| (model.entity_id, model.skill_id),
-            |keys| {
-                crate::websocket::initial_sync::composite_filter(
-                    ::entity::experience_state::Column::EntityId,
-                    ::entity::experience_state::Column::SkillId,
-                    keys,
-                )
-            },
-            |model, _changed| {
-                // Database equality does not imply that the in-memory board
-                // contains this player (for example after a cold start).
-                if let Some(board) = state
-                    .ranking_system
-                    .skill_leaderboard(model.skill_id as i64)
-                {
-                    board.update(model.entity_id, model.experience as i64);
-                }
-            },
-        )
-        .await
+        // Every score contributes to the in-memory boards, even on a warm DB.
+        let rows = initial_experience_rows(state, data, database_name).inspect(|model| {
+            if let Some(board) = state
+                .ranking_system
+                .skill_leaderboard(i64::from(model.skill_id))
+            {
+                board.update(model.entity_id, i64::from(model.experience));
+            }
+        });
+        if let Err(error) = snapshot_write::staged::EXPERIENCE
+            .reconcile(&state.conn, database_name, self.batch_size, rows)
+            .await
         {
             tracing::error!(%error, region = database_name, "Could not reconcile initial experience");
         }
@@ -619,33 +759,40 @@ impl ExperienceStateWorker {
                 let new_level = calculation.level;
                 let desc = calculation.desc;
                 let category = desc.map(|s| s.skill_category);
-                let skill_name = if (tx.has_subscribers() || debug_ranks)
-                    && (old_level != new_level || new_skill.quantity > es.quantity) {
-                    desc.map(|skill| skill.name.clone())
-                } else {
-                    None
-                };
+                let skill_name = desc
+                    .filter(|_| tx.has_skill_subscribers())
+                    .map(|skill| skill.name.as_str());
                 if old_level != new_level
-                    && let Some(skill_name) = &skill_name
+                    && let Some(skill_name) = skill_name
                 {
-                    let _ = self
-                        .global_app_state
-                        .tx
-                        .send(OutboundWebSocketMessages::Level {
+                    let _ = tx.send_if_interested(BroadcastTopics::level(id, skill_name), || {
+                        OutboundWebSocketMessages::Level {
                             level: new_level as u64,
-                            skill_name: skill_name.clone(),
+                            skill_name: skill_name.to_owned(),
                             user_id: id,
-                        });
+                        }
+                    });
                 }
 
                 if new_skill.quantity > es.quantity {
                     let &(observed_at, observed_claim) = observation.get_or_init(|| {
                         let at = chrono::Utc::now();
-                        let claim = self.global_app_state.mobile_entity_state.get(&new.entity_id)
-                            .filter(|location| location.region == database_name)
-                            .map(|location| self.global_app_state.claim_locations.lookup(
-                                location.region, location.dimension, location.location_x, location.location_z,
-                            ))
+                        let claim = self
+                            .global_app_state
+                            .mobile_entity_state
+                            .get(&new.entity_id)
+                            .filter(|location| {
+                                location.region == database_name
+                                    && self.global_app_state.regions.is_live(database_name)
+                            })
+                            .map(|location| {
+                                self.global_app_state.claim_locations.lookup(
+                                    location.region,
+                                    location.dimension,
+                                    location.location_x,
+                                    location.location_z,
+                                )
+                            })
                             .unwrap_or(crate::claims::claim_location::ClaimAtLocation::Unknown);
                         (at, claim)
                     });
@@ -677,15 +824,16 @@ impl ExperienceStateWorker {
                             tracing::debug!(user_id = id, skill_id = es.skill_id, ?previous, current = ?*post, "Skill EXP rank");
                         }
                         if let Some(skill_name) = skill_name {
-                            let _ = tx.send_if_interested(BroadcastTopics::experience(id, &skill_name), || {
-                                OutboundWebSocketMessages::Experience {
+                            let _ = tx.send_if_interested(
+                                BroadcastTopics::experience(id, skill_name),
+                                || OutboundWebSocketMessages::Experience {
                                     level: new_level as u64,
                                     experience: new_skill.quantity as u64,
                                     rank: post.unwrap_or(0) as u64,
-                                    skill_name,
+                                    skill_name: skill_name.to_owned(),
                                     user_id: id,
-                                }
-                            });
+                                },
+                            );
                         }
                     }
                 }
@@ -760,17 +908,23 @@ impl ExperienceStateWorker {
                 .xp_per_hour
                 .update_resolved(resolve_player(), xp_per_hour);
 
-            let post_rank = std::cell::LazyCell::new(|| ranking.global_leaderboard.get_rank_resolved(resolve_player()));
+            let post_rank = std::cell::LazyCell::new(|| {
+                ranking
+                    .global_leaderboard
+                    .get_rank_resolved(resolve_player())
+            });
             if debug_ranks {
                 tracing::debug!(user_id = id, ?prev_rank, current = ?*post_rank, "Total EXP rank");
             }
 
-            let _ = tx.send_if_interested(BroadcastTopics::total_experience(id), || OutboundWebSocketMessages::TotalExperience {
+            let _ = tx.send_if_interested(BroadcastTopics::total_experience(id), || {
+                OutboundWebSocketMessages::TotalExperience {
                     experience: new_total_exp as u64,
                     user_id: id,
                     experience_per_hour: xp_per_hour as u64,
                     rank: post_rank.unwrap_or(0) as u64,
-                });
+                }
+            });
         }
 
         if let Some(new_adventure_exp) = totals.adventure {
@@ -779,13 +933,16 @@ impl ExperienceStateWorker {
                 .adventure_leaderboard
                 .update_resolved(resolve_player(), new_adventure_exp);
 
-            let _ = tx.send_if_interested(BroadcastTopics::total_adventure_experience(id),
-                || OutboundWebSocketMessages::TotalAdventureExperience {
+            let _ = tx.send_if_interested(BroadcastTopics::total_adventure_experience(id), || {
+                OutboundWebSocketMessages::TotalAdventureExperience {
                     experience: new_adventure_exp as u64,
                     user_id: id,
-                    rank: ranking.adventure_leaderboard.get_rank_resolved(resolve_player()).unwrap_or(0) as u64,
-                },
-            );
+                    rank: ranking
+                        .adventure_leaderboard
+                        .get_rank_resolved(resolve_player())
+                        .unwrap_or(0) as u64,
+                }
+            });
         }
 
         if let Some(new_profession_exp) = totals.profession {
@@ -794,13 +951,16 @@ impl ExperienceStateWorker {
                 .profession_leaderboard
                 .update_resolved(resolve_player(), new_profession_exp);
 
-            let _ = tx.send_if_interested(BroadcastTopics::total_profession_experience(id),
-                || OutboundWebSocketMessages::TotalProfessionExperience {
+            let _ = tx.send_if_interested(BroadcastTopics::total_profession_experience(id), || {
+                OutboundWebSocketMessages::TotalProfessionExperience {
                     experience: new_profession_exp as u64,
                     user_id: id,
-                    rank: ranking.profession_leaderboard.get_rank_resolved(resolve_player()).unwrap_or(0) as u64,
-                },
-            );
+                    rank: ranking
+                        .profession_leaderboard
+                        .get_rank_resolved(resolve_player())
+                        .unwrap_or(0) as u64,
+                }
+            });
         }
     }
 
@@ -885,39 +1045,51 @@ impl BatchedWorker for ExperienceStateWorker {
 }
 
 async fn insert_multiple_experience_state(
-    db: &DatabaseConnection,
+    db: &sea_orm::DatabaseConnection,
     messages: Vec<::entity::experience_state::Model>,
-    history: Vec<ObservedClaimExperience>,
+    history: &[ObservedClaimExperience],
 ) -> Result<(), sea_orm::DbErr> {
     let txn = db.begin().await?;
+    write_experience(&txn, &messages, history).await?;
+    txn.commit().await
+}
+
+async fn write_experience(
+    txn: &sea_orm::DatabaseTransaction,
+    messages: &[entity::experience_state::Model],
+    history: &[ObservedClaimExperience],
+) -> Result<(), sea_orm::DbErr> {
     if !messages.is_empty() {
-        txn.execute_raw(snapshot_write::experience(&messages)).await?;
+        txn.execute_raw(snapshot_write::experience(messages))
+            .await?;
     }
     if !history.is_empty() {
-        txn.execute_raw(history_statement(&history)).await?;
+        txn.execute_raw(history_statement(history)).await?;
     }
-    txn.commit().await
+    Ok(())
 }
 
 fn history_statement(history: &[ObservedClaimExperience]) -> Statement {
     use crate::claims::claim_location::ClaimAtLocation;
     // The SQLx binder uses non-nullable bigint[] elements. The location tag,
     // not an ID sentinel, determines NULL, so every possible claim ID survives.
-    let (statuses, claims): (Vec<_>, Vec<_>) = history.iter().map(|event| {
-        let (status, id) = match event.location {
-            ClaimAtLocation::Claim(id) => ("claim", id as i64),
-            ClaimAtLocation::Unclaimed => ("unclaimed", 0),
-            ClaimAtLocation::Unknown => ("unknown", 0),
-        };
-        (status.to_owned(), id)
-    }).unzip();
+    let (statuses, claims): (Vec<_>, Vec<_>) = history
+        .iter()
+        .map(|event| match event.location {
+            ClaimAtLocation::Claim(id) => (2i16, id as i64),
+            ClaimAtLocation::Unclaimed => (1, 0),
+            ClaimAtLocation::Unknown => (0, 0),
+        })
+        .unzip();
     Statement::from_sql_and_values(
         DbBackend::Postgres,
         "INSERT INTO player_experience_history
             (recorded_at, player_id, skill_id, previous_experience, experience, region, location_status, claim_id)
-         SELECT ts, player, skill, previous, xp, rgn, status, CASE WHEN status = 'claim' THEN claim END
+         SELECT ts, player, skill, previous, xp, rgn,
+                CASE status WHEN 2 THEN 'claim' WHEN 1 THEN 'unclaimed' ELSE 'unknown' END,
+                CASE WHEN status = 2 THEN claim END
          FROM unnest($1::timestamptz[], $2::bigint[], $3::int[], $4::int[], $5::int[],
-                     $6::smallint[], $7::text[], $8::bigint[]) AS batch(ts, player, skill, previous, xp, rgn, status, claim)",
+                     $6::smallint[], $7::smallint[], $8::bigint[]) AS batch(ts, player, skill, previous, xp, rgn, status, claim)",
         [
             history.iter().map(|e| e.recorded_at).collect::<Vec<_>>().into(),
             history.iter().map(|e| e.player_id).collect::<Vec<_>>().into(),
@@ -977,24 +1149,90 @@ mod initial_tests {
         let state = AppState::new(Default::default(), tx, Default::default());
         state.claim_locations.reset(7);
         state.claim_locations.finish_initial(7);
-        state.claim_locations.claims_initial(7, &[ClaimTileState { entity_id: 42, claim_id: 99 }]);
-        state.claim_locations.locations_initial(7, &[LocationState { entity_id: 42, chunk_index: 5, x: 1, z: 2, dimension: 1 }]);
-        state.mobile_entity_state.insert(1, entity::mobile_entity_state::Model {
-            entity_id: 1, chunk_index: 5, timestamp: 0, location_x: 1000, location_z: 2000,
-            destination_x: 1000, destination_z: 2000, dimension: 1, is_walking: false, region: 7,
-        });
+        state.claim_locations.claims_initial(
+            7,
+            &[ClaimTileState {
+                entity_id: 42,
+                claim_id: 99,
+            }],
+        );
+        state.claim_locations.locations_initial(
+            7,
+            &[LocationState {
+                entity_id: 42,
+                chunk_index: 5,
+                x: 1,
+                z: 2,
+                dimension: 1,
+            }],
+        );
+        state.mobile_entity_state.insert(
+            1,
+            entity::mobile_entity_state::Model {
+                entity_id: 1,
+                chunk_index: 5,
+                timestamp: 0,
+                location_x: 1000,
+                location_z: 2000,
+                destination_x: 1000,
+                destination_z: 2000,
+                dimension: 1,
+                is_walking: false,
+                region: 7,
+            },
+        );
         let mut worker = ExperienceStateWorker::new(state.clone(), 100, Duration::from_secs(10));
-        worker.handle_update(experience(1, &[(10, 120)]), 7, experience(1, &[(10, 100)])).await;
+        worker
+            .handle_update(experience(1, &[(10, 120)]), 7, experience(1, &[(10, 100)]))
+            .await;
         state.mobile_entity_state.get_mut(&1).unwrap().location_x = 9000;
-        worker.handle_update(experience(1, &[(10, 150)]), 7, experience(1, &[(10, 120)])).await;
+        worker
+            .handle_update(experience(1, &[(10, 150)]), 7, experience(1, &[(10, 120)]))
+            .await;
         state.mobile_entity_state.get_mut(&1).unwrap().region = 8;
-        worker.handle_update(experience(1, &[(10, 160)]), 7, experience(1, &[(10, 150)])).await;
+        worker
+            .handle_update(experience(1, &[(10, 160)]), 7, experience(1, &[(10, 150)]))
+            .await;
         let history = &worker.pending.claim_history;
         assert_eq!(history.len(), 3);
-        assert_eq!((history[0].experience - history[0].previous_experience, history[0].location), (20, ClaimAtLocation::Claim(99)));
-        assert_eq!((history[1].experience - history[1].previous_experience, history[1].location), (30, ClaimAtLocation::Unclaimed));
-        assert_eq!((history[2].experience - history[2].previous_experience, history[2].location), (10, ClaimAtLocation::Unknown));
+        assert_eq!(
+            (
+                history[0].experience - history[0].previous_experience,
+                history[0].location
+            ),
+            (20, ClaimAtLocation::Claim(99))
+        );
+        assert_eq!(
+            (
+                history[1].experience - history[1].previous_experience,
+                history[1].location
+            ),
+            (30, ClaimAtLocation::Unclaimed)
+        );
+        assert_eq!(
+            (
+                history[2].experience - history[2].previous_experience,
+                history[2].location
+            ),
+            (10, ClaimAtLocation::Unknown)
+        );
         assert_eq!(worker.pending.upserts[&(1, 10)].experience, 160);
+
+        // A retained tile remains readable but is no longer evidence for XP attribution.
+        state.regions.disconnected(7, &state.tx);
+        state.mobile_entity_state.get_mut(&1).unwrap().region = 7;
+        state.mobile_entity_state.get_mut(&1).unwrap().location_x = 1000;
+        worker
+            .handle_update(experience(1, &[(10, 170)]), 7, experience(1, &[(10, 160)]))
+            .await;
+        assert_eq!(
+            worker.pending.claim_history[3].location,
+            ClaimAtLocation::Unknown
+        );
+        assert_eq!(
+            state.claim_locations.lookup(7, 1, 1000, 2000),
+            ClaimAtLocation::Claim(99)
+        );
     }
 
     #[tokio::test]
@@ -1023,13 +1261,20 @@ mod initial_tests {
         skill.update(rows[0].entity_id, i64::from(rows[0].experience));
 
         let mut worker = ExperienceStateWorker::new(state.clone(), 100, Duration::from_secs(10));
-        worker.handle_insert(experience(id as u64, &[(10, 1300)]), 7).await;
-        worker.handle_update(
-            experience(id as u64, &[(10, 1400)]),
-            7,
-            experience(id as u64, &[(10, 1300)]),
-        ).await;
-        assert_eq!(worker.pending.upserts.get(&(id, 10)).unwrap().experience, 1400);
+        worker
+            .handle_insert(experience(id as u64, &[(10, 1300)]), 7)
+            .await;
+        worker
+            .handle_update(
+                experience(id as u64, &[(10, 1400)]),
+                7,
+                experience(id as u64, &[(10, 1300)]),
+            )
+            .await;
+        assert_eq!(
+            worker.pending.upserts.get(&(id, 10)).unwrap().experience,
+            1400
+        );
         for board in [
             &state.ranking_system.global_leaderboard,
             &state.ranking_system.level_leaderboard,
@@ -1175,10 +1420,9 @@ mod initial_tests {
     }
 
     #[tokio::test]
-    async fn snapshot_drains_indexed_pending_writes_before_reading_keys() {
+    async fn snapshot_drains_indexed_pending_writes_before_staging() {
         let db = sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres)
-            .append_exec_results(vec![sea_orm::MockExecResult::default(); 2])
-            .append_query_results([Vec::<::entity::experience_state::Model>::new()])
+            .append_exec_results(vec![sea_orm::MockExecResult::default(); 6])
             .into_connection();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let state = AppState::new(db.clone(), tx, Default::default());
@@ -1191,7 +1435,7 @@ mod initial_tests {
         let log = db.into_transaction_log();
         assert_eq!(log.len(), 2);
         assert!(format!("{:?}", log[0]).contains("INSERT INTO"));
-        assert!(format!("{:?}", log[1]).contains("SELECT"));
+        assert!(format!("{:?}", log[1]).contains("CREATE TEMP TABLE"));
     }
 
     #[tokio::test]
@@ -1207,16 +1451,14 @@ mod initial_tests {
             }
         });
         let db = sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres)
-            .append_query_results([rows
-                .iter()
-                .map(|row| {
-                    std::collections::BTreeMap::<String, sea_orm::Value>::from([
-                        ("0".into(), ID.into()),
-                        ("1".into(), row.skill_id.into()),
-                    ])
-                })
-                .collect::<Vec<_>>()])
-            .append_query_results([rows.to_vec()])
+            .append_exec_results([
+                sea_orm::MockExecResult::default(),
+                sea_orm::MockExecResult {
+                    rows_affected: 2,
+                    ..Default::default()
+                },
+            ])
+            .append_exec_results(vec![sea_orm::MockExecResult::default(); 4])
             .append_query_results([vec![::entity::player_username_state::Model {
                 entity_id: ID,
                 username: "Bris".into(),
@@ -1334,12 +1576,9 @@ mod initial_tests {
             matches!(&top.leaderboard["Time Played"][0], super::super::RankType::Time(value) if value.player_id == ID && value.time_played == 100 && value.rank == 1)
         );
         let queries = db.into_transaction_log();
-        assert_eq!(queries.len(), 4);
-        assert!(
-            queries
-                .iter()
-                .all(|query| !format!("{query:?}").contains("INSERT INTO"))
-        );
+        assert_eq!(queries.len(), 3);
+        assert!(format!("{:?}", queries[0]).contains("IS DISTINCT FROM"));
+        assert!(format!("{:?}", queries[0]).contains("COMMIT"));
     }
 
     #[tokio::test]
@@ -1535,7 +1774,10 @@ mod initial_tests {
             (&[(10, 500), (11, 600)], &[(10, 500), (11, 600)]),
             (&[(10, 1200), (11, 600)], &[(10, 100), (11, 600)]),
             (&[(10, 600), (11, 800)], &[(10, 700), (11, 700)]),
-            (&[(11, 600), (10, 800), (12, 500)], &[(11, 600), (10, 850), (12, 500)]),
+            (
+                &[(11, 600), (10, 800), (12, 500)],
+                &[(11, 600), (10, 850), (12, 500)],
+            ),
             (&[(10, 500), (12, 500)], &[(10, 500), (12, 600)]),
             (&[(10, 500), (99, 500)], &[(10, 500), (99, 600)]),
         ];
@@ -1595,13 +1837,19 @@ mod initial_tests {
                 .await;
             for ((board, before), after) in boards.iter().zip(totals(old)).zip(totals(new)) {
                 let expected = if before != after { after } else { STALE };
-                assert_eq!(board.get_value(&1), Some(expected), "old={old:?}, new={new:?}");
+                assert_eq!(
+                    board.get_value(&1),
+                    Some(expected),
+                    "old={old:?}, new={new:?}"
+                );
             }
             let mut expected = Vec::new();
             let mut expected_writes = HashMap::new();
             for &(skill, old_xp) in old {
                 if let Some(&(_, xp)) = new.iter().find(|(id, _)| *id == skill) {
-                    if skill != 99 && experience_to_level(i64::from(xp)) != experience_to_level(i64::from(old_xp))
+                    if skill != 99
+                        && experience_to_level(i64::from(xp))
+                            != experience_to_level(i64::from(old_xp))
                     {
                         expected.push(format!("level:skill-{skill}"));
                     }
@@ -1904,26 +2152,54 @@ mod initial_tests {
 
     #[tokio::test]
     async fn claim_history_and_xp_are_written_in_one_transaction() {
-        let model = ::entity::experience_state::Model { entity_id: 1, skill_id: 10, experience: 120, region: 7 };
+        let model = ::entity::experience_state::Model {
+            entity_id: 1,
+            skill_id: 10,
+            experience: 120,
+            region: 7,
+        };
         let db = sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres)
             .append_exec_results(vec![sea_orm::MockExecResult::default(); 2])
             .into_connection();
         let (tx, mut notifications) = tokio::sync::mpsc::unbounded_channel();
         let state = AppState::new(db.clone(), tx, Default::default());
-        let _subscriber = state.subscribe_test_client(&[
-            ("experience_history", Some(1)), ("claim_experience_history", Some(99)),
-        ]).await;
+        let _subscriber = state
+            .subscribe_test_client(&[
+                ("experience_history", Some(1)),
+                ("claim_experience_history", Some(99)),
+            ])
+            .await;
         let worker = start_experience_state_db_worker(state);
         let event = ObservedClaimExperience {
-            recorded_at: chrono::Utc::now(), player_id: 1, skill_id: 10, previous_experience: 100, experience: 120,
-            region: 7, location: crate::claims::claim_location::ClaimAtLocation::Claim(99),
+            recorded_at: chrono::Utc::now(),
+            player_id: 1,
+            skill_id: 10,
+            previous_experience: 100,
+            experience: 120,
+            region: 7,
+            location: crate::claims::claim_location::ClaimAtLocation::Claim(99),
         };
-        worker.send(ExperienceStateDbOperation::Upsert(vec![model], vec![event.clone(), event])).await.unwrap();
+        worker
+            .send(ExperienceStateDbOperation::Upsert(
+                vec![model],
+                vec![event.clone(), event],
+            ))
+            .await
+            .unwrap();
         let (done, drained) = tokio::sync::oneshot::channel();
-        worker.send(ExperienceStateDbOperation::Barrier(done)).await.unwrap();
+        worker
+            .send(ExperienceStateDbOperation::Barrier(done))
+            .await
+            .unwrap();
         drained.await.unwrap();
-        assert!(matches!(notifications.try_recv().unwrap(), OutboundWebSocketMessages::ExperienceHistoryChanged { user_id: 1 }));
-        assert!(matches!(notifications.try_recv().unwrap(), OutboundWebSocketMessages::ClaimExperienceHistoryChanged { claim_id: 99 }));
+        assert!(matches!(
+            notifications.try_recv().unwrap(),
+            OutboundWebSocketMessages::ExperienceHistoryChanged { user_id: 1 }
+        ));
+        assert!(matches!(
+            notifications.try_recv().unwrap(),
+            OutboundWebSocketMessages::ClaimExperienceHistoryChanged { claim_id: 99 }
+        ));
         assert!(notifications.try_recv().is_err());
         let log = db.into_transaction_log();
         assert_eq!(log.len(), 1);
@@ -1941,18 +2217,39 @@ mod initial_tests {
             .into_connection();
         let (tx, mut notifications) = tokio::sync::mpsc::unbounded_channel();
         let state = AppState::new(db, tx, Default::default());
-        let _subscriber = state.subscribe_test_client(&[
-            ("experience_history", Some(1)), ("claim_experience_history", Some(99)),
-        ]).await;
+        let _subscriber = state
+            .subscribe_test_client(&[
+                ("experience_history", Some(1)),
+                ("claim_experience_history", Some(99)),
+            ])
+            .await;
         let worker = start_experience_state_db_worker(state);
-        let model = ::entity::experience_state::Model { entity_id: 1, skill_id: 10, experience: 120, region: 7 };
-        worker.send(ExperienceStateDbOperation::Upsert(vec![model], vec![ObservedClaimExperience {
-            recorded_at: chrono::Utc::now(), player_id: 1, skill_id: 10,
-            previous_experience: 100, experience: 120, region: 7,
-            location: crate::claims::claim_location::ClaimAtLocation::Claim(99),
-        }])).await.unwrap();
+        let model = ::entity::experience_state::Model {
+            entity_id: 1,
+            skill_id: 10,
+            experience: 120,
+            region: 7,
+        };
+        worker
+            .send(ExperienceStateDbOperation::Upsert(
+                vec![model],
+                vec![ObservedClaimExperience {
+                    recorded_at: chrono::Utc::now(),
+                    player_id: 1,
+                    skill_id: 10,
+                    previous_experience: 100,
+                    experience: 120,
+                    region: 7,
+                    location: crate::claims::claim_location::ClaimAtLocation::Claim(99),
+                }],
+            ))
+            .await
+            .unwrap();
         let (done, drained) = tokio::sync::oneshot::channel();
-        worker.send(ExperienceStateDbOperation::Barrier(done)).await.unwrap();
+        worker
+            .send(ExperienceStateDbOperation::Barrier(done))
+            .await
+            .unwrap();
         drained.await.unwrap();
         assert!(notifications.try_recv().is_err());
     }

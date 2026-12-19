@@ -1,7 +1,7 @@
 use super::*;
 use crate::claims::claim_location::ClaimAtLocation;
 use entity::experience_state::{Column, Entity, Model};
-use sea_orm::{ConnectOptions, Database, DbErr, IntoActiveModel};
+use sea_orm::{ConnectOptions, Database, DatabaseConnection, DbErr, IntoActiveModel};
 use std::{collections::BTreeMap, io::BufRead, time::Instant};
 
 type Event = (
@@ -41,7 +41,7 @@ fn observe(
     }
 }
 
-async fn schema() -> (DatabaseConnection, String) {
+pub(super) async fn schema() -> (DatabaseConnection, String) {
     let name = format!("xp_write_{}", rand::random::<u64>());
     let mut opts = ConnectOptions::new(std::env::var("XP_WRITE_TEST_URL").unwrap());
     opts.max_connections(1)
@@ -100,7 +100,7 @@ async fn schema() -> (DatabaseConnection, String) {
     (db, name)
 }
 
-async fn cleanup(db: &DatabaseConnection, name: &str) {
+pub(super) async fn cleanup(db: &DatabaseConnection, name: &str) {
     db.execute_unprepared(&format!("DROP SCHEMA {name} CASCADE"))
         .await
         .unwrap();
@@ -195,6 +195,115 @@ async fn trigger_count(db: &DatabaseConnection) -> i64 {
 
 #[tokio::test]
 #[ignore = "requires a disposable TimescaleDB database"]
+async fn batch_trigger_and_grouped_writes_preserve_history() {
+    let (db, name) = schema().await;
+    db.execute_unprepared(include_str!("../../../migration/src/xp_batch_trigger.sql"))
+        .await
+        .unwrap();
+    db.execute_unprepared("ALTER TABLE player_experience_history ADD CHECK (experience >= 0)")
+        .await
+        .unwrap();
+    let (tx, mut replies) = tokio::sync::mpsc::unbounded_channel();
+    let state = AppState::new(db.clone(), tx, Default::default());
+    let _subscriber = state
+        .subscribe_test_client(&[("experience_history", Some(1))])
+        .await;
+    let worker = start_experience_state_db_worker(state.clone());
+    let mut expected = Vec::new();
+    for (xp, observed) in [(1, 1), (2, 2), (3, -1), (4, 4)] {
+        let row = Model {
+            entity_id: 1,
+            skill_id: 2,
+            experience: xp,
+            region: 4,
+        };
+        let event = ObservedClaimExperience {
+            recorded_at: chrono::Utc::now(),
+            player_id: 1,
+            skill_id: 2,
+            previous_experience: xp - 1,
+            experience: observed,
+            region: 4,
+            location: ClaimAtLocation::Claim(0),
+        };
+        let mut events = vec![event; 256];
+        for (index, event) in events.iter_mut().enumerate() {
+            let (status, claim) = match index % 4 {
+                0 => ("claim", Some(0)),
+                1 => ("claim", Some(-1)),
+                2 => ("unknown", None),
+                _ => ("unclaimed", None),
+            };
+            event.location = match claim {
+                Some(id) => ClaimAtLocation::Claim(id as u64),
+                None if status == "unknown" => ClaimAtLocation::Unknown,
+                None => ClaimAtLocation::Unclaimed,
+            };
+            if observed >= 0 {
+                let at =
+                    chrono::DateTime::from_timestamp_micros(event.recorded_at.timestamp_micros())
+                        .unwrap();
+                expected.push((at, 1, 2, xp - 1, observed, 4, status.to_owned(), claim));
+            }
+        }
+        worker
+            .send(ExperienceStateDbOperation::Upsert(vec![row], events))
+            .await
+            .unwrap();
+        if xp == 2 {
+            // A rejected COPY after a delete must leave the preceding
+            // history intact, and the next valid insert must recreate it.
+            worker
+                .send(ExperienceStateDbOperation::Delete(vec![(1, 2)]))
+                .await
+                .unwrap();
+        }
+    }
+    let (done, drained) = tokio::sync::oneshot::channel();
+    worker
+        .send(ExperienceStateDbOperation::Barrier(done))
+        .await
+        .unwrap();
+    drained.await.unwrap();
+    assert_eq!(
+        Entity::find().one(&db).await.unwrap().unwrap().experience,
+        4
+    );
+    expected.sort_unstable();
+    assert_eq!(history(&db).await, expected);
+    assert_eq!(trigger_count(&db).await, 3);
+    for _ in 0..3 {
+        assert!(matches!(
+            replies.try_recv().unwrap(),
+            OutboundWebSocketMessages::ExperienceHistoryChanged { user_id: 1 }
+        ));
+    }
+    assert!(replies.try_recv().is_err());
+    drop(worker);
+    state.shutdown.drain().await;
+    db.execute_unprepared(
+        "UPDATE experience_state SET region = 7;
+        UPDATE experience_state SET skill_id = 3;
+        UPDATE experience_state SET entity_id = 9, experience = 5;
+        UPDATE experience_state SET experience = 6;
+        INSERT INTO experience_state VALUES (9,3,6,7),(10,3,7,7),(11,3,8,7)
+        ON CONFLICT (entity_id, skill_id) DO UPDATE SET experience = EXCLUDED.experience",
+    )
+    .await
+    .unwrap();
+    assert_eq!(trigger_count(&db).await, 7);
+    db.execute_unprepared(include_str!("../../../migration/src/xp_row_trigger.sql"))
+        .await
+        .unwrap();
+    db.execute_unprepared("UPDATE experience_state SET experience = experience + 1")
+        .await
+        .unwrap();
+    assert_eq!(trigger_count(&db).await, 10);
+    cleanup(&db, &name).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable TimescaleDB database"]
 async fn live_xp_write_rolls_back_state_trigger_and_events() {
     let (db, name) = schema().await;
     db.execute_unprepared("ALTER TABLE player_experience_history ADD CHECK (experience >= 0)")
@@ -220,7 +329,7 @@ async fn live_xp_write_rolls_back_state_trigger_and_events() {
         event(1, 2, ClaimAtLocation::Unknown),
         event(1, 3, ClaimAtLocation::Unclaimed),
     ];
-    insert_multiple_experience_state(&db, vec![old.clone()], events)
+    insert_multiple_experience_state(&db, vec![old.clone()], &events)
         .await
         .unwrap();
     let before = history(&db).await;
@@ -238,7 +347,7 @@ async fn live_xp_write_rolls_back_state_trigger_and_events() {
     let result = insert_multiple_experience_state(
         &db,
         vec![changed, inserted],
-        vec![
+        &[
             event(1, 4, ClaimAtLocation::Unclaimed),
             event(5, -1, ClaimAtLocation::Unknown),
         ],
@@ -324,7 +433,7 @@ async fn compare_live_xp_writes() {
                 let t = thread_ns();
                 let start = Instant::now();
                 if fixed {
-                    insert_multiple_experience_state(&db, rows, events)
+                    insert_multiple_experience_state(&db, rows, &events)
                         .await
                         .unwrap();
                 } else {

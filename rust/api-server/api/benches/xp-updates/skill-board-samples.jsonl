@@ -1,0 +1,18 @@
+{"arm": "control", "scores": "947a974b0863ea79", "notifications": 113012, "payloads": "6d5c24a6925b78e7"}
+{"arm": "index", "scores": "947a974b0863ea79", "notifications": 113012, "payloads": "6d5c24a6925b78e7"}
+{"pair": 0, "arm": "control", "cpu": 8, "ns_per_update": [481.57, 480.43, 480.48, 480.94, 480.25, 480.21, 483.04], "median": 480.48, "history": 37649, "digest": "b7e623ea527650bd"}
+{"pair": 0, "arm": "index", "cpu": 8, "ns_per_update": [444.42, 447.2, 446.97, 443.92, 441.13, 441.1, 441.58], "median": 443.92, "history": 37649, "digest": "b7e623ea527650bd"}
+{"pair": 1, "arm": "index", "cpu": 8, "ns_per_update": [450.25, 447.78, 447.75, 447.96, 446.87, 446.62, 447.06], "median": 447.75, "history": 37649, "digest": "b7e623ea527650bd"}
+{"pair": 1, "arm": "control", "cpu": 8, "ns_per_update": [480.47, 480.13, 481.17, 483.25, 478.24, 476.57, 476.06], "median": 480.13, "history": 37649, "digest": "b7e623ea527650bd"}
+{"pair": 2, "arm": "control", "cpu": 8, "ns_per_update": [481.8, 480.74, 479.84, 481.43, 480.33, 479.14, 477.73], "median": 480.33, "history": 37649, "digest": "b7e623ea527650bd"}
+{"pair": 2, "arm": "index", "cpu": 8, "ns_per_update": [445.29, 444.96, 444.87, 445.2, 444.73, 444.7, 444.34], "median": 444.87, "history": 37649, "digest": "b7e623ea527650bd"}
+{"pair": 3, "arm": "index", "cpu": 8, "ns_per_update": [447.87, 447.46, 446.27, 446.14, 445.39, 445.71, 443.59], "median": 446.14, "history": 37649, "digest": "b7e623ea527650bd"}
+{"pair": 3, "arm": "control", "cpu": 8, "ns_per_update": [481.2, 482.03, 481.99, 482.08, 481.72, 493.24, 479.38], "median": 481.99, "history": 37649, "digest": "b7e623ea527650bd"}
+{"pair": 4, "arm": "control", "cpu": 8, "ns_per_update": [482.75, 497.54, 481.75, 477.8, 491.75, 477.47, 476.97], "median": 481.75, "history": 37649, "digest": "b7e623ea527650bd"}
+{"pair": 4, "arm": "index", "cpu": 8, "ns_per_update": [445.68, 445.56, 444.81, 443.78, 442.79, 443.95, 442.02], "median": 443.95, "history": 37649, "digest": "b7e623ea527650bd"}
+{"pair": 5, "arm": "index", "cpu": 8, "ns_per_update": [447.49, 446.72, 445.45, 446.77, 442.18, 448.45, 448.88], "median": 446.77, "history": 37649, "digest": "b7e623ea527650bd"}
+{"pair": 5, "arm": "control", "cpu": 8, "ns_per_update": [495.09, 482.42, 481.53, 482.63, 478.37, 477.77, 481.61], "median": 481.61, "history": 37649, "digest": "b7e623ea527650bd"}
+{"pair": 6, "arm": "control", "cpu": 8, "ns_per_update": [481.19, 482.15, 480.43, 480.08, 476.7, 474.29, 474.27], "median": 480.08, "history": 37649, "digest": "b7e623ea527650bd"}
+{"pair": 6, "arm": "index", "cpu": 8, "ns_per_update": [446.48, 445.22, 453.22, 449.3, 446.22, 446.76, 447.37], "median": 446.76, "history": 37649, "digest": "b7e623ea527650bd"}
+{"pair": 7, "arm": "index", "cpu": 8, "ns_per_update": [445.91, 445.53, 444.45, 445.54, 439.65, 444.96, 439.71], "median": 444.96, "history": 37649, "digest": "b7e623ea527650bd"}
+{"pair": 7, "arm": "control", "cpu": 8, "ns_per_update": [483.24, 482.07, 481.59, 480.47, 496.13, 479.38, 478.32], "median": 481.59, "history": 37649, "digest": "b7e623ea527650bd"}

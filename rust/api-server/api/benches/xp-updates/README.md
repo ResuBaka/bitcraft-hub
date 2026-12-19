@@ -170,3 +170,28 @@ notification parity:
 XP_WIRE="$XP_WIRE" taskset -c 8 "$NEW_BIN" replay_level_lookups --ignored --nocapture
 python3 api/benches/xp-category-index/measure.py "$XP_WIRE" "$CONTROL_BIN" "$NEW_BIN"
 ```
+
+## Skill board lookup
+
+The registry only adds boards. IDs 0–63 use `OnceLock` slots so concurrent
+first updates share one board and subsequent lookups skip hashing and map
+locks. A `parking_lot::RwLock<HashMap<…>>` handles other signed IDs. The
+separate two-second WebSocket publisher keeps shared snapshots under a short
+read/write lock. Reconnects retain the history they saw while building frames;
+encoding runs outside the lock.
+
+On the same region-14 replay, median XP worker CPU fell from **481.04 to
+445.55 ns/update** vs. DashMap. All eight alternating-order pairs improved
+(median within-pair reduction **7.4%**, range 6.7–7.8%). All 37,649 history
+entries, immediate score digests and 113,012 ordered notification payloads
+matched. This measures the XP handler, not WebSocket publication or server
+latency. [Paired samples](skill-board-samples.jsonl) label the DashMap
+baseline `control` and the slot version `index`.
+
+To reproduce, use the same `measure.py` command above with before/after API
+lib test binaries built using the **test profile**, not release:
+
+```sh
+cargo test --locked --offline -p api --lib --no-run \
+  --features tokio-worker-queues,spacetimedb-tokio-websockets-rustls
+```

@@ -1,13 +1,13 @@
 //! Bounded database comparisons for complete regional and global snapshots.
 use super::snapshot_write::Writer;
 use entity::shared::Region;
+use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use futures::{Stream, TryStreamExt, stream};
 use migration::OnConflict;
 use sea_orm::{
     ColumnTrait, Condition, DatabaseConnection, DbErr, EntityTrait, IntoActiveModel, Iterable,
     PrimaryKeyToColumn, QueryFilter, QuerySelect, TryGetableMany,
 };
-use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
 /// PostgreSQL array membership keeps the parameter count and SQL shape fixed.
@@ -308,6 +308,7 @@ where
 }
 
 /// Match exact composite keys, not the cross product of the two ID lists.
+#[cfg(test)]
 pub(crate) fn composite_filter<C: ColumnTrait>(
     entity_column: C,
     component_column: C,

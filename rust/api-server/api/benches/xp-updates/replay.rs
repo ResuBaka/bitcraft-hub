@@ -173,6 +173,10 @@ fn replay_input(state: &AppState) -> Operations {
     ops
 }
 
+#[cfg(target_os = "linux")]
+#[path = "../backend/replay.rs"]
+mod backend;
+
 #[tokio::test]
 #[ignore = "isolated level lookups on the private region-14 capture"]
 async fn replay_level_lookups() {
