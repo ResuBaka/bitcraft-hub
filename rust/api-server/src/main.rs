@@ -8,8 +8,8 @@ use mimalloc_safe::MiMalloc;
 static GLOBAL: MiMalloc = MiMalloc;
 
 #[tokio::main]
-async fn main() {
-    api::main().await.expect("Failed to start server");
+async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    Ok(api::main().await?)
 }
 
 // use std::collections::HashMap;

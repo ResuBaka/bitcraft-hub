@@ -86,6 +86,8 @@ pub(crate) struct ShutdownConfig {
     pub(crate) after_seconds: Option<u64>,
     /// Additional time allowed to drain accepted work.
     pub(crate) grace_seconds: u64,
+    /// Print RSS snapshots to stderr while the server shuts down.
+    pub(crate) memory_snapshots: bool,
 }
 
 impl Default for ShutdownConfig {
@@ -93,6 +95,7 @@ impl Default for ShutdownConfig {
         Self {
             after_seconds: None,
             grace_seconds: 60,
+            memory_snapshots: false,
         }
     }
 }

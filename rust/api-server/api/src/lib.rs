@@ -111,10 +111,22 @@ async fn serve_with_shutdown(
     tracing::info!("Starting up server");
     let prometheus = setup_metrics_recorder();
 
-    tokio::select! { biased;
-        _ = shutdown.stop.cancelled() => return Ok(()),
-        result = Migrator::up(&database_connection, None) => result?,
+    tracing::info!("Checking database migrations");
+    let started = Instant::now();
+    {
+        let migrations = Migrator::up(&database_connection, None);
+        tokio::pin!(migrations);
+        loop {
+            tokio::select! { biased;
+                _ = shutdown.stop.cancelled() => return Ok(()),
+                result = &mut migrations => break result?,
+                _ = tokio::time::sleep(Duration::from_secs(30)) => {
+                    tracing::info!(elapsed_s = started.elapsed().as_secs(), "Still waiting for database migrations");
+                }
+            }
+        }
     }
+    tracing::info!(elapsed_ms = started.elapsed().as_millis(), "Database migrations complete; initializing app state");
 
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<OutboundWebSocketMessages>();
 
@@ -204,8 +216,13 @@ async fn serve_with_shutdown(
         grace_seconds = config.shutdown.grace_seconds,
         "Stopping connections and draining accepted work"
     );
-    let memory = startup_memory::StartupMemory::new();
-    memory.snapshot("shutdown_requested");
+    let memory = config
+        .shutdown
+        .memory_snapshots
+        .then(startup_memory::StartupMemory::new);
+    if let Some(memory) = &memory {
+        memory.snapshot("shutdown_requested");
+    }
     let drain = async {
         let http = async {
             if server_result.is_none() {
@@ -217,7 +234,9 @@ async fn serve_with_shutdown(
         if let Some(task) = &mut broadcaster {
             let _ = task.await;
         }
-        memory.snapshot("shutdown_drained_state_retained");
+        if let Some(memory) = &memory {
+            memory.snapshot("shutdown_drained_state_retained");
+        }
         // Pool closure is part of the same grace budget, not an unbounded wait
         // after it (for example if a detached request still holds a connection).
         database_connection.clone().close().await
@@ -248,7 +267,9 @@ async fn serve_with_shutdown(
     drained.unwrap()?;
     drop(state);
     drop(database_connection);
-    memory.snapshot("shutdown_state_dropped");
+    if let Some(memory) = &memory {
+        memory.snapshot("shutdown_state_dropped");
+    }
     if let Some(result) = server_result {
         result??;
     }
@@ -2250,11 +2271,7 @@ pub async fn main() -> anyhow::Result<()> {
         Commands::Serve { .. } => {
             let database_connection = create_db_connection(&config).await?;
 
-            let result = start(database_connection, config).await;
-
-            if let Some(err) = result.err() {
-                error!("Error: {err}");
-            }
+            start(database_connection, config).await?;
         }
         Commands::PrintConfig {
             format,
@@ -2301,11 +2318,12 @@ fn setup_tracing(cfg: &Config) -> tracing_appender::non_blocking::WorkerGuard {
         const CRATE_NAME: &str = env!("CARGO_CRATE_NAME");
         println!("RUST_LOG={log_level} CRATE_NAME={CRATE_NAME}");
 
-        format!("{CRATE_NAME}={log_level},axum={log_level},spacetimedb_sdk={log_level},tungstenite=warn",)
+        format!("{CRATE_NAME}={log_level},axum={log_level},spacetimedb_sdk={log_level},sea_orm_migration::migrator={log_level},tungstenite=warn",)
         // format!("{CRATE_NAME}={log_level},axum={log_level}",)
     });
 
     let (writer, guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
+        .buffered_lines_limit(8_192)
         .lossy(false)
         .finish(std::io::stdout());
 
