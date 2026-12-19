@@ -1,0 +1,10 @@
+layout {
+    tab name="Docker builds" split_direction="vertical" {
+        pane name="API" command="just" close_on_exit=false {
+            args "build-api"
+        }
+        pane name="Frontend" command="just" close_on_exit=false {
+            args "build-frontend"
+        }
+    }
+}
