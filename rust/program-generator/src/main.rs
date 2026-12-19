@@ -1,11 +1,9 @@
 mod config;
 
-use axum::http::HeaderMap;
-use axum::http::header::SEC_WEBSOCKET_PROTOCOL;
 use config::*;
-use futures::{SinkExt, TryStreamExt};
-use log::{debug, error, warn};
+use futures_util::{SinkExt, TryStreamExt};
 use reqwest::ClientBuilder;
+use reqwest::header::{HeaderMap, SEC_WEBSOCKET_PROTOCOL};
 use reqwest_websocket::{Message, RequestBuilderExt, WebSocket};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -13,6 +11,7 @@ use time::OffsetDateTime;
 use tokio::time::Duration;
 use tokio::time::Instant;
 
+use tracing::{debug, error, warn};
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt;
 
