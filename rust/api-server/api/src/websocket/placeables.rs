@@ -9,12 +9,77 @@ use game_module::module_bindings::{
     PlaceableInteractionDesc, PlaceableState,
 };
 use sea_orm::{
-    ColumnTrait, Condition, EntityTrait, IntoActiveModel, Iterable, PrimaryKeyToColumn,
-    QueryFilter, TryGetableMany, Value, sea_query::OnConflict,
+    ColumnTrait, Condition, DatabaseConnection, EntityTrait, IntoActiveModel, Iterable,
+    PrimaryKeyToColumn, QueryFilter, TryGetableMany, Value, sea_query::OnConflict,
 };
-use std::hash::Hash;
+use std::{collections::HashMap, hash::Hash};
 
-/// These low-volume tables have complete, unchunked initial snapshots. Keep
+// The tables mirror current state; there are no per-change notifications.
+// PostgreSQL cannot update a key twice in one INSERT ... ON CONFLICT.
+async fn flush_live<E, K>(
+    db: &DatabaseConnection,
+    pk: E::Column,
+    conflict: &OnConflict,
+    pending: &mut HashMap<K, Option<E::Model>>,
+) where
+    E: EntityTrait,
+    E::ActiveModel: Send,
+    E::Model: IntoActiveModel<E::ActiveModel>,
+    K: Copy + Into<Value> + Send + Sync,
+{
+    let mut writes = Vec::new();
+    let mut deletes = Vec::new();
+    for (id, row) in pending.drain() {
+        match row {
+            Some(row) => writes.push(row),
+            None => deletes.push(id),
+        }
+    }
+    let table = E::default();
+    if !writes.is_empty() {
+        let result = E::insert_many(
+            writes
+                .iter()
+                .cloned()
+                .map(IntoActiveModel::into_active_model),
+        )
+        .on_conflict(conflict.clone())
+        .exec_without_returning(db)
+        .await;
+        if let Err(error) = result {
+            tracing::error!(%error, table = table.table_name(), "Could not mirror placeable writes");
+            // A bad row should not discard the rest of the batch.
+            if writes.len() > 1 {
+                for row in writes {
+                    if let Err(error) = E::insert(row.into_active_model())
+                        .on_conflict(conflict.clone())
+                        .exec_without_returning(db)
+                        .await
+                    {
+                        tracing::error!(%error, table = table.table_name(), "Could not mirror placeable row");
+                    }
+                }
+            }
+        }
+    }
+    if !deletes.is_empty()
+        && let Err(error) = E::delete_many()
+            .filter(pk.is_in(deletes.iter().copied()))
+            .exec(db)
+            .await
+    {
+        tracing::error!(%error, table = table.table_name(), "Could not mirror placeable deletes");
+        if deletes.len() > 1 {
+            for id in deletes {
+                if let Err(error) = E::delete_many().filter(pk.eq(id)).exec(db).await {
+                    tracing::error!(%error, table = table.table_name(), "Could not delete placeable row");
+                }
+            }
+        }
+    }
+}
+
+/// These tables have complete, unchunked initial snapshots. Keep
 /// one ordered writer per table across reconnects and discard stale rows only
 /// in the scope covered by that snapshot (global descriptions or one region).
 fn mirror<R, E, K>(
@@ -41,29 +106,37 @@ where
             .update_columns(E::Column::iter().filter(|col| E::PrimaryKey::from_column(*col).is_none()))
             .to_owned();
         let filter = |ids: &[K]| Condition::all().add(pk.is_in(ids.iter().copied()));
-        while let Some(msg) = rx.recv().await {
-            metrics.record(1);
-            let result = match msg {
-                Msg::Initial { data, database_name: region, .. } => {
-                    let rows = data.into_iter().map(|r| project(region, r));
-                    if let Some(spec) = &staged {
-                        spec.reconcile(&db, region, 1000, rows).await
-                    } else if let Some(scope) = scope {
-                        initial_sync::reconcile::<E, _, _, _, _, _>(&db, scope, region, &conflict, 1000, rows, key, filter, |_,_| {}).await
-                    } else {
-                        initial_sync::reconcile_global::<E, _, _, _, _, _>(&db, &conflict, 1000, rows, key, filter, |_,_| {}).await
+        let mut ready = Vec::new();
+        let mut pending = HashMap::new();
+        // Drain only already-queued changes. Never delay a lone message to fill a batch.
+        while rx.recv_many(&mut ready, 256).await != 0 {
+            metrics.record(ready.len());
+            for msg in ready.drain(..) {
+                match msg {
+                    Msg::Initial { data, database_name: region, .. } => {
+                        flush_live::<E, _>(&db, pk, &conflict, &mut pending).await;
+                        let rows = data.into_iter().map(|r| project(region, r));
+                        let result = if let Some(spec) = &staged {
+                            spec.reconcile(&db, region, 1000, rows).await
+                        } else if let Some(scope) = scope {
+                            initial_sync::reconcile::<E, _, _, _, _, _>(&db, scope, region, &conflict, 1000, rows, key, filter, |_,_| {}).await
+                        } else {
+                            initial_sync::reconcile_global::<E, _, _, _, _, _>(&db, &conflict, 1000, rows, key, filter, |_,_| {}).await
+                        };
+                        if let Err(error) = result {
+                            tracing::error!(%error, table = table.table_name(), "Could not mirror placeable data");
+                        }
+                    }
+                    Msg::Insert { new, database_name, .. } | Msg::Update { new, database_name, .. } => {
+                        let row = project(database_name, new);
+                        pending.insert(key(&row), Some(row));
+                    }
+                    Msg::Remove { delete, database_name, .. } => {
+                        pending.insert(key(&project(database_name, delete)), None);
                     }
                 }
-                Msg::Insert { new, database_name, .. } | Msg::Update { new, database_name, .. } => {
-                    E::insert(project(database_name, new).into_active_model()).on_conflict(conflict.clone()).exec(&db).await.map(|_| ())
-                }
-                Msg::Remove { delete, database_name, .. } => {
-                    E::delete_many().filter(pk.eq(key(&project(database_name, delete)))).exec(&db).await.map(|_| ())
-                }
-            };
-            if let Err(error) = result {
-                tracing::error!(%error, table = table.table_name(), "Could not mirror placeable data");
             }
+            flush_live::<E, _>(&db, pk, &conflict, &mut pending).await;
         }
     });
     tx
@@ -188,6 +261,134 @@ impl Workers {
 
 #[cfg(test)]
 #[tokio::test]
+async fn ready_changes_keep_last_state_per_key_and_flush_on_shutdown() {
+    use sea_orm::{DbBackend, MockDatabase, MockExecResult};
+
+    let db = MockDatabase::new(DbBackend::Postgres)
+        .append_exec_results((0..4).map(|_| MockExecResult {
+            last_insert_id: 0,
+            rows_affected: 2,
+        }))
+        .into_connection();
+    let state = AppState::new(
+        db.clone(),
+        tokio::sync::mpsc::unbounded_channel().0,
+        Default::default(),
+    );
+    let tx = Workers::new(&state).state;
+    let row = |entity_id, placeable_id| PlaceableState {
+        entity_id,
+        owner_entity_id: 42,
+        placeable_id,
+        direction_index: 0,
+    };
+    for id in 100..612 {
+        tx.send(Msg::Insert {
+            new: row(id, 1),
+            database_name: 7,
+            event: None,
+        })
+        .unwrap();
+    }
+    for id in 1..=4 {
+        tx.send(Msg::Insert {
+            new: row(id, 1),
+            database_name: 7,
+            event: None,
+        })
+        .unwrap();
+        tx.send(Msg::Remove {
+            delete: row(id, 1),
+            database_name: 7,
+            event: None,
+        })
+        .unwrap();
+    }
+    for id in 1..=2 {
+        tx.send(Msg::Insert {
+            new: row(id, 2),
+            database_name: 7,
+            event: None,
+        })
+        .unwrap();
+        tx.send(Msg::Update {
+            old: row(id, 2),
+            new: row(id, 3),
+            database_name: 8,
+            event: None,
+        })
+        .unwrap();
+    }
+    state.shutdown.drain().await;
+    let log = db.into_transaction_log();
+    assert_eq!(log.len(), 4);
+    for batch in &log[..2] {
+        assert_eq!(
+            batch.statements()[0].values.as_ref().unwrap().0.len(),
+            256 * 4
+        );
+    }
+    let writes = &log[2].statements()[0];
+    assert!(writes.sql.contains("ON CONFLICT") && !writes.sql.contains("RETURNING"));
+    let mut ids = Vec::new();
+    for values in writes.values.as_ref().unwrap().0.chunks(4) {
+        ids.push(values[0].clone());
+        assert_eq!(
+            values[1..],
+            [Value::from(8_i16), 42_i64.into(), 3_i32.into()]
+        );
+    }
+    assert_eq!(ids.len(), 2);
+    assert!(ids.contains(&1_i64.into()) && ids.contains(&2_i64.into()));
+    let deletes = &log[3].statements()[0];
+    assert!(deletes.sql.starts_with("DELETE"));
+    let ids = &deletes.values.as_ref().unwrap().0;
+    assert_eq!(ids.len(), 2);
+    assert!(ids.contains(&3_i64.into()) && ids.contains(&4_i64.into()));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn failed_bulk_writes_and_deletes_retry_each_key() {
+    use placeable_growth_timer as timer;
+    use sea_orm::{DbBackend, DbErr, MockDatabase, MockExecResult};
+
+    let success = || MockExecResult {
+        last_insert_id: 0,
+        rows_affected: 1,
+    };
+    let db = MockDatabase::new(DbBackend::Postgres)
+        .append_exec_errors([DbErr::Custom("bulk insert".into())])
+        .append_exec_results([success(), success()])
+        .append_exec_errors([DbErr::Custom("bulk delete".into())])
+        .append_exec_results([success(), success()])
+        .into_connection();
+    let mut pending = HashMap::new();
+    for entity_id in 1..=4 {
+        pending.insert(
+            entity_id,
+            (entity_id < 3).then_some(timer::Model {
+                entity_id,
+                region: 7,
+                ends_at_ms: None,
+            }),
+        );
+    }
+    let pk = timer::Column::EntityId;
+    let conflict = OnConflict::column(pk)
+        .update_column(timer::Column::Region)
+        .to_owned();
+    flush_live::<timer::Entity, _>(&db, pk, &conflict, &mut pending).await;
+    assert!(pending.is_empty());
+    let log = db.into_transaction_log();
+    assert_eq!(log.len(), 6);
+    for (i, n) in [6, 3, 3, 2, 1, 1].into_iter().enumerate() {
+        assert_eq!(log[i].statements()[0].values.as_ref().unwrap().0.len(), n);
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
 #[ignore = "requires PLACEABLE_TEST_URL; all tables are session-local"]
 async fn owned_placeables_follow_stage_changes_and_reconcile() -> anyhow::Result<()> {
     use axum::{
@@ -231,6 +432,16 @@ async fn owned_placeables_follow_stage_changes_and_reconcile() -> anyhow::Result
         placeable_id: 1,
         direction_index: 0,
     };
+    // Both sides of the snapshot can be in one receive. The earlier insert
+    // must be removed by reconciliation and the later delete must win.
+    workers
+        .state
+        .send(Msg::Insert {
+            database_name: 7,
+            new: node(18),
+            event: None,
+        })
+        .unwrap();
     workers
         .state
         .send(Msg::Initial {
