@@ -137,7 +137,7 @@ const columns = computed<TableColumn<MarketSalesDay>[]>(() => [
         />
       </UFieldGroup>
     </div>
-    <UTable
+    <LazyUTable
       v-if="showTable"
       :data="daily"
       :columns="columns"
@@ -149,7 +149,7 @@ const columns = computed<TableColumn<MarketSalesDay>[]>(() => [
       <template v-for="key in keys" :key="key" #[`${key}-cell`]="{ row }">
         {{ format(row.original[key]) }}
       </template>
-    </UTable>
+    </LazyUTable>
     <UChart
       v-else
       type="bar"

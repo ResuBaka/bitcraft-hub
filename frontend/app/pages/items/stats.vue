@@ -24,7 +24,7 @@ if (route.query.tier) {
   tier.value = parseInt(route.query.tier);
 }
 
-const { data, pending } = await useLazyFetchMsPack<AllInventoryStatsResponse>(
+const { data, status } = await useLazyFetchMsPack<AllInventoryStatsResponse>(
   () => {
     return `/inventory/all_inventory_stats`;
   },
@@ -66,12 +66,9 @@ const rarityOptions = computed(() => {
   const rarityOrder = ["Default", "Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythic"];
   const rarities = new Set<string>();
 
-  for (const value of [
-    ...Object.values(data.value?.items ?? {}),
-    ...Object.values(data.value?.cargo ?? {}),
-  ]) {
-    if (value[1]?.rarity) {
-      rarities.add(value[1].rarity);
+  for (const rows of [data.value?.items, data.value?.cargo]) {
+    for (const [, item] of rows ?? []) {
+      if (item?.rarity) rarities.add(item.rarity);
     }
   }
 
@@ -81,107 +78,30 @@ const rarityOptions = computed(() => {
   ];
 });
 
-const items = computed(() => {
-  if (!data || !data?.value) {
-    return [];
+type StockRow = AllInventoryStatsResponse["items"][number] | AllInventoryStatsResponse["cargo"][number];
+
+function filterStock(rows: StockRow[] = []) {
+  const term = searchText.value;
+  const filtered: (StockRow & { 1: ItemExpended })[] = [];
+  const preview = !term && !tag.value && tier.value == null && !rarity.value;
+  for (const row of rows) {
+    const item = row[1];
+    if (!item || (tag.value && item.tag !== tag.value) ||
+      (tier.value != null && item.tier !== tier.value) ||
+      (rarity.value && item.rarity !== rarity.value)) continue;
+    if (term && !item.name.toLocaleLowerCase().includes(term) &&
+      !item.rarity.toLocaleLowerCase().includes(term)) continue;
+    filtered.push(row as StockRow & { 1: ItemExpended });
+    if (preview && filtered.length === 19) break;
   }
-  const filtered = Object.values(data.value.items).filter((value) => {
-    if (!value[1]) return false;
-    if (tag.value && value[1]?.tag !== tag.value) {
-      return false;
-    }
-
-    if (tier.value && value[1]?.tier !== tier.value) {
-      return false;
-    }
-
-    if (rarity.value && value[1]?.rarity !== rarity.value) {
-      return false;
-    }
-
-    if (!searchText.value) {
-      return true;
-    }
-
-    if (value[1] == null) {
-      return false;
-    }
-
-    if (value[1].name.toLocaleLowerCase().includes(searchText.value)) {
-      return true;
-    }
-
-    if (value[1].rarity.toLocaleLowerCase().includes(searchText.value)) {
-      return true;
-    }
-
-    return false;
-  });
-
-  if (!searchText.value && !tag.value && !tier.value && !rarity.value) {
-    return filtered.slice(0, 19);
-  }
-
   return filtered;
-});
+}
 
-const cargo = computed(() => {
-  if (!data || !data?.value) {
-    return [];
-  }
-  const filtered = Object.values(data.value.cargo).filter((value) => {
-    if (!value[1]) return false;
-    if (tag.value && value[1]?.tag !== tag.value) {
-      return false;
-    }
-
-    if (tier.value && value[1]?.tier !== tier.value) {
-      return false;
-    }
-
-    if (rarity.value && value[1]?.rarity !== rarity.value) {
-      return false;
-    }
-
-    if (!searchText.value) {
-      return true;
-    }
-
-    if (value[1] == null) {
-      return false;
-    }
-
-    if (value[1].name.toLocaleLowerCase().includes(searchText.value)) {
-      return true;
-    }
-
-    if (value[1].rarity.toLocaleLowerCase().includes(searchText.value)) {
-      return true;
-    }
-
-    return false;
-  });
-
-  if (!searchText.value && !tag.value && !tier.value && !rarity.value) {
-    return filtered.slice(0, 19);
-  }
-
-  return filtered;
-});
-
+const items = computed(() => filterStock(data.value?.items));
+const cargo = computed(() => filterStock(data.value?.cargo));
 const numberFormat = new Intl.NumberFormat();
 
-const regionsByQuantity = (regions: { [key: number]: bigint }) =>
-  Object.entries(regions).sort((a, b) =>
-    a[1] > b[1] ? -1 : a[1] < b[1] ? 1 : Number(a[0]) - Number(b[0]),
-  );
-
 const imageErrors = ref(new Set<number>());
-const expandedRegions = ref(new Set<string>());
-function toggleRegions(key: string, event: Event) {
-  if ((event.currentTarget as HTMLDetailsElement).open) expandedRegions.value.add(key);
-  else expandedRegions.value.delete(key);
-}
 
 const iconForItem = (item: ItemExpended | null) => {
   if (!item?.icon_asset_name) {
@@ -207,13 +127,6 @@ watch([currentItems, currentCargo], () => {
   const ids = new Set([...currentItems.value, ...currentCargo.value].map(({ item }) => item[1]?.id));
   for (const id of imageErrors.value) {
     if (!ids.has(id)) imageErrors.value.delete(id);
-  }
-  const keys = new Set([
-    ...currentItems.value.map(({ item }) => `item:${item[1]?.id}`),
-    ...currentCargo.value.map(({ item }) => `cargo:${item[1]?.id}`),
-  ]);
-  for (const key of expandedRegions.value) {
-    if (!keys.has(key)) expandedRegions.value.delete(key);
   }
 });
 
@@ -242,7 +155,8 @@ useSeoMeta({
                 Stats overview
               </h1>
               <p class="text-sm text-gray-600 dark:text-gray-300">
-                Snapshot of items and cargo quantities in circulation.
+                Stock includes stored goods, Town Market sell listings, and Hex Coins held for buy orders.
+                Requested quantities come from open orders and are separate from stock.
               </p>
             </div>
             <div
@@ -250,12 +164,12 @@ useSeoMeta({
             >
               <span>Items</span>
               <span class="font-semibold text-gray-900 dark:text-gray-100">
-                {{ numberFormat.format(Object.keys(data?.items || {}).length) }}
+                {{ numberFormat.format(data?.items.length ?? 0) }}
               </span>
               <span class="text-gray-400">/</span>
               <span>Cargo</span>
               <span class="font-semibold text-gray-900 dark:text-gray-100">
-                {{ numberFormat.format(Object.keys(data?.cargo || {}).length) }}
+                {{ numberFormat.format(data?.cargo.length ?? 0) }}
               </span>
             </div>
           </div>
@@ -268,7 +182,14 @@ useSeoMeta({
             placeholder="Search items or rarity"
             variant="outline"
           />
-          <USelect v-model="tag" :items="tagOptions" placeholder="All tags" variant="outline" />
+          <USelectMenu
+            v-model="tag"
+            :items="tagOptions"
+            value-key="value"
+            placeholder="All tags"
+            aria-label="Filter by tag"
+            virtualize
+          />
           <USelect v-model="tier" :items="tierOptions" placeholder="All tiers" variant="outline" />
           <USelect
             v-model="rarity"
@@ -279,7 +200,7 @@ useSeoMeta({
         </div>
       </div>
 
-      <UProgress v-if="pending" color="neutral" />
+      <UProgress v-if="!data && (status === 'idle' || status === 'pending')" color="neutral" />
 
       <template v-if="data">
         <div class="flex flex-col gap-6">
@@ -334,19 +255,7 @@ useSeoMeta({
                 >
                   {{ item[1].rarity }}
                 </div>
-                 <details class="mt-2 text-xs text-gray-600 dark:text-gray-300" @toggle="toggleRegions(`item:${item[1].id}`, $event)">
-                   <summary class="cursor-pointer">By region</summary>
-                   <template v-if="expandedRegions.has(`item:${item[1].id}`)">
-                   <div
-                    v-for="[region, quantity] in regionsByQuantity(item[2])"
-                    :key="region"
-                    class="flex justify-between gap-3"
-                  >
-                    <span>Region <bitcraft-region :region="Number(region)" /></span>
-                    <span>{{ numberFormat.format(quantity) }}</span>
-                   </div>
-                   </template>
-                </details>
+                <BitcraftInventoryStorageBreakdown :regions="item[2]" :stands="item[3]" :trades="item[4]" />
               </div>
             </UCard>
           </div>
@@ -405,19 +314,7 @@ useSeoMeta({
                 >
                   {{ item[1].rarity }}
                 </div>
-                 <details class="mt-2 text-xs text-gray-600 dark:text-gray-300" @toggle="toggleRegions(`cargo:${item[1].id}`, $event)">
-                   <summary class="cursor-pointer">By region</summary>
-                   <template v-if="expandedRegions.has(`cargo:${item[1].id}`)">
-                   <div
-                    v-for="[region, quantity] in regionsByQuantity(item[2])"
-                    :key="region"
-                    class="flex justify-between gap-3"
-                  >
-                    <span>Region <bitcraft-region :region="Number(region)" /></span>
-                    <span>{{ numberFormat.format(quantity) }}</span>
-                   </div>
-                   </template>
-                </details>
+                <BitcraftInventoryStorageBreakdown :regions="item[2]" :stands="item[3]" :trades="item[4]" />
               </div>
             </UCard>
           </div>

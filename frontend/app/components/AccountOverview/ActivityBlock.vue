@@ -8,7 +8,7 @@ import { formatNumber } from "~/utils/formatNumber";
 
 const props = defineProps<{ playerId: string }>();
 const websocket = useWebsocketStore();
-const { raw, current, snapshot, pending, error, refreshActivity } = inject(overviewActivityKey)!;
+const { raw, current, snapshot, pending, error, refreshActivity, stale } = inject(overviewActivityKey)!;
 const { data: stats } = inject(overviewStatsKey)!;
 const {
   data: crafts,
@@ -62,7 +62,7 @@ const idleTimer = new IdleAlertTimer();
 const notify = useOverviewNotify();
 let lastRecipe: string | null = null;
 watchEffect(() => {
-  const activity = websocket.isConnected ? raw.value : null;
+  const activity = websocket.isConnected && !stale.value ? raw.value : null;
   if (activity?.label !== "Idle") {
     lastRecipe =
       activity?.recipeKind && activity.recipeId != null

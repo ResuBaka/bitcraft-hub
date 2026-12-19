@@ -89,7 +89,7 @@ const eventStyles = {
   },
   BuildingRemoved: {
     label: "Building removed",
-    icon: "i-lucide-house-minus",
+    icon: "i-lucide-trash-2",
     color: "warning",
     group: "buildings",
   },

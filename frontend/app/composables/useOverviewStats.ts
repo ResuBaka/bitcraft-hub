@@ -9,13 +9,14 @@ import { statsMessageAction } from "~/utils/statsMessage";
 export const overviewStatsKey: InjectionKey<ReturnType<typeof useOverviewStats>> =
   Symbol("overview-player-stats");
 
-export function useOverviewStats(playerId: () => string) {
+export function useOverviewStats(playerId: () => string, unavailable?: Ref<boolean>) {
   const revisions = new SnapshotRevision();
   let responseRevision = revisions.capture();
   const requestRevisions = new WeakMap<object, number>();
   const data = shallowRef<StatsSnapshot | null>(null);
   const receivedAt = ref(Date.now());
   function apply(snapshot: StatsSnapshot) {
+    if (unavailable?.value && data.value) return;
     receivedAt.value = Date.now();
     data.value = snapshot;
   }
@@ -67,7 +68,7 @@ export function useOverviewStats(playerId: () => string) {
     () => ["player_stats", `player_stats.${playerId()}`],
     (message) => {
       const action = statsMessageAction(playerId(), message);
-      if (action.type === "ignore") return;
+      if (action.type === "ignore" || (unavailable?.value && data.value)) return;
       revisions.invalidate();
       if (action.type === "snapshot") apply(action.snapshot);
       else changes.value++;
@@ -84,6 +85,15 @@ export function useOverviewStats(playerId: () => string) {
       changes.value++;
     },
   );
+  if (unavailable) {
+    watch(unavailable, (paused, wasPaused) => {
+      if (!paused && wasPaused) {
+        lastSignedIn = undefined;
+        revisions.invalidate();
+        changes.value++;
+      }
+    });
+  }
   watchDebounced(changes, () => void refreshStats(), { debounce: 400, maxWait: 2000 });
   const websocket = useWebsocketStore();
   let awaitingAck = true;

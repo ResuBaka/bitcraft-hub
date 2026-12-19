@@ -80,7 +80,12 @@ const rows = computed(() =>
                   :height="20"
                   aria-hidden="true"
                 />
-                <span class="max-w-32 truncate">{{ order.item?.name || `#${order.item_id}` }}</span>
+                <span class="min-w-0">
+                  <span class="block max-w-32 truncate">{{
+                    order.item?.name || `#${order.item_id}`
+                  }}</span>
+                  <span class="block text-xs text-muted">{{ order.item?.rarity }}</span>
+                </span>
               </div>
             </td>
             <td>
@@ -88,7 +93,8 @@ const rows = computed(() =>
                 v-if="selectedKeys.length > 1"
                 :title="order.item?.label"
                 class="block text-xs font-medium text-toned @lg:hidden"
-                >{{ order.item?.name || `#${order.item_id}` }}</span
+                >{{ order.item?.name || `#${order.item_id}`
+                }}<template v-if="order.item"> · {{ order.item.rarity }}</template></span
               >
               <NuxtLink
                 :to="{ name: 'claims-id', params: { id: String(order.claim_entity_id) } }"

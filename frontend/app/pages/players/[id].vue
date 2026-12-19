@@ -161,7 +161,7 @@ if (tmpPage) {
   page.value = parseInt(tmpPage);
 }
 
-const { data: playerData, pending: playerPending } = useFetchMsPack<FindPlayerByIdResponse>(() => {
+const { data: playerData, pending: playerPending, refresh: refreshPlayer } = useFetchMsPack<FindPlayerByIdResponse>(() => {
   return `/api/bitcraft/players/${route.params.id}`;
 });
 
@@ -169,6 +169,10 @@ const {
   equipment: { data: equipment, status: equipmentStatus, refresh: refreshEquipment },
   toolPowers: skillToolPowers,
 } = usePlayerEquipment(() => String(route.params.id), equipmentActive, skillsActive);
+useRegionRecovery(() => {
+  void refreshPlayer();
+  if (equipmentActive()) void refreshEquipment();
+}, () => playerData.value?.player_location?.region);
 const professionEquipment = computed(() => groupProfessionEquipment(equipment.value?.slots ?? []));
 
 // Refresh claim resolution after subscriptions warm up and when claims change
@@ -219,11 +223,12 @@ if (import.meta.client) {
 const rankSnapshotsByLabel = computed(() => new Map(
   (rankSnapshots.value ?? []).map((snapshot) => [snapshot.label, snapshot]),
 ));
+const snapshotFormat = new Intl.DateTimeFormat(undefined, {
+  dateStyle: "medium", timeStyle: "short", timeZone: "UTC",
+});
 const rankSnapshotTime = (capturedAt: string) => {
   const date = new Date(capturedAt);
-  return Number.isNaN(date.getTime()) ? "unknown time" : new Intl.DateTimeFormat(undefined, {
-    dateStyle: "medium", timeStyle: "short", timeZone: "UTC",
-  }).format(date) + " UTC";
+  return Number.isNaN(date.getTime()) ? "unknown time" : snapshotFormat.format(date) + " UTC";
 };
 const extraRankSnapshots = computed(() => (rankSnapshots.value ?? []).filter((snapshot) =>
   ["xp_per_hour", "time_played", "time_signed_in"].includes(snapshot.board),
@@ -330,8 +335,9 @@ const allInventories = computed(() => {
 
 const houseByInventory = computed(() => {
   const result = new Map<string, HouseResponse>();
+  const byId = new Map(houses.value?.map((house) => [String(house.entity_id), house]));
   for (const storage of houseInventories.value ?? []) {
-    const house = houses.value?.find((entry) => String(entry.entity_id) === String(storage.house_entity_id));
+    const house = byId.get(String(storage.house_entity_id));
     if (house) {
       for (const inventory of storage.inventories) result.set(String(inventory.entity_id), house);
     }
@@ -437,8 +443,9 @@ const expeirence = computed(() => {
     }
 
     newExperience[skill] = {
-      experience: xp_info.experience,
-      level: xp_info.level,
+      // Live Protobuf counters are bigint; the XP animation and level math use numbers.
+      experience: Number(xp_info.experience ?? 0),
+      level: Number(xp_info.level ?? 0),
       rank: xp_info.rank,
       classes: {
         list: shouldAddClass ? `background-tier-${levelToTier(xp_info.level)}` : "",
@@ -756,7 +763,7 @@ const formatQuantity = (value: number | bigint | null | undefined) => {
           </div>
         </UCard>
 
-        <BitcraftPlayerStats
+        <LazyBitcraftPlayerStats
           v-if="selectedSection === 'stats'"
           :key="String(route.params.id)"
           :player-id="String(route.params.id)"
@@ -764,7 +771,7 @@ const formatQuantity = (value: number | bigint | null | undefined) => {
           @resync-toolbelt="refreshInventory({ dedupe: 'defer' })"
         />
 
-        <BitcraftPlayerEquipment
+        <LazyBitcraftPlayerEquipment
           v-if="selectedSection === 'equipment'"
           :key="String(route.params.id)"
           :equipment="equipment"
@@ -806,7 +813,7 @@ const formatQuantity = (value: number | bigint | null | undefined) => {
         <UEmpty v-else icon="i-lucide-package" title="No deployables" />
         </div>
 
-        <BitcraftPlayerPlaceables
+        <LazyBitcraftPlayerPlaceables
           v-if="selectedSection === 'placeables' || selectedSection === 'farming'"
           :key="selectedSection"
           :farming="selectedSection === 'farming'"
@@ -817,7 +824,7 @@ const formatQuantity = (value: number | bigint | null | undefined) => {
           <template #header><h2 class="text-lg font-semibold">Crafting projects</h2></template>
           <ClaimTabCrafting :player-id="String(route.params.id)" />
         </UCard>
-        <BitcraftPlayerExperienceHistory v-if="selectedSection === 'xp_history'" :player-id="String(route.params.id)" />
+        <LazyBitcraftPlayerExperienceHistory v-if="selectedSection === 'xp_history'" :player-id="String(route.params.id)" />
 
         <div v-if="selectedSection === 'skills'">
         <UCard v-if="expeirence" :ui="{ body: 'p-4' }">
@@ -827,7 +834,7 @@ const formatQuantity = (value: number | bigint | null | undefined) => {
                 Equipped charms and instruments are unavailable.
               </p>
             <div class="grid gap-2 lg:grid-cols-3 xl:grid-cols-4">
-              <bitcraft-player-skill
+              <LazyBitcraftPlayerSkill
                 v-for="[skill, xp_info] of Object.entries(expeirence)"
                 :key="skill"
                 :xp_info="xp_info"

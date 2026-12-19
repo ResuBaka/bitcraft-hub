@@ -1,4 +1,5 @@
 <template>
+  <div />
   <!--  <v-container fluid>-->
   <!--    <v-card v-if="claim !== undefined">-->
   <!--      <v-toolbar color="transparent">-->

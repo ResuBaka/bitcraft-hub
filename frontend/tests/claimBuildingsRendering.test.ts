@@ -11,6 +11,7 @@ async function renderCard(iconDomain: string | undefined, icon: string | undefin
   const app = createSSRApp(defineComponent({
     setup: () => ({
       iconDomain,
+      visibleCount: 1,
       getBuildingIcon: () => icon,
       buildings: [{ entity_id: 42n, building_description_id: 7, building_name: "Smelter" }],
     }),

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { BuildingStateWithName } from "~/types/BuildingStateWithName";
 
-defineProps<{
+const props = defineProps<{
   search: string | null;
   buildings: BuildingStateWithName[];
   buildingsPending: boolean;
@@ -16,6 +16,10 @@ const emit = defineEmits<{
   "update:search": [value: string | null];
   "update:page": [value: number];
 }>();
+// Search the whole API page, but mount cards only as the user requests them.
+const batchSize = 60;
+const visibleCount = ref(batchSize);
+watch([() => props.search, () => props.page], () => { visibleCount.value = batchSize; });
 </script>
 
 <template>
@@ -32,7 +36,7 @@ const emit = defineEmits<{
     <UProgress v-if="buildingsPending" color="neutral" />
     <div class="grid gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
       <NuxtLink
-        v-for="building in buildings"
+        v-for="building in buildings.slice(0, visibleCount)"
         :key="building.entity_id"
         :to="{ name: 'buildings-id', params: { id: building.entity_id.toString() } }"
         no-prefetch
@@ -49,7 +53,16 @@ const emit = defineEmits<{
         <span>{{ building.building_name }}</span>
       </NuxtLink>
     </div>
-    <div class="flex justify-center">
+    <UButton
+      v-if="visibleCount < buildings.length"
+      class="self-center"
+      variant="soft"
+      color="neutral"
+      @click="visibleCount += batchSize"
+    >
+      Show more buildings ({{ buildings.length - visibleCount }} remaining)
+    </UButton>
+    <div v-if="total > perPage" class="flex justify-center">
       <UPagination
         :page="page"
         :total="total"

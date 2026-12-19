@@ -26,6 +26,18 @@ export const overviewAlertHistoryKey: InjectionKey<{
   entries: Ref<AlertEntry[]>;
   clear: () => void;
 }> = Symbol("overview-alert-history");
+const pausedKey: InjectionKey<Set<string>> = Symbol("paused-overview-players");
+
+export function useOverviewAlertGuard(id: string, stale: Ref<boolean>) {
+  const paused = inject(pausedKey, null);
+  if (!paused) return;
+  watch(stale, (value) => {
+    if (value) paused.add(id);
+    else paused.delete(id);
+  }, { immediate: true, flush: "sync" });
+  onBeforeUnmount(() => paused.delete(id));
+}
+
 const notifyKey: InjectionKey<Notify> = Symbol("account-overview-alert");
 export const testOverviewSoundKey: InjectionKey<(player?: string, type?: AlertType) => void> =
   Symbol("test-overview-sound");
@@ -34,6 +46,8 @@ export const overviewAlertPreferencesKey: InjectionKey<Ref<AlertPreferences>> = 
 );
 
 export function provideAccountOverviewAlerts(players: Ref<TrackedPlayer[]>) {
+  const paused = reactive(new Set<string>());
+  provide(pausedKey, paused);
   const preferences = useLocalStorage<AlertPreferences>(
     "bitcraft-hub@overview-alerts",
     {
@@ -52,7 +66,7 @@ export function provideAccountOverviewAlerts(players: Ref<TrackedPlayer[]>) {
   const soundNotice = "overview-alert-sound-notice";
   const playback = createAlertSoundPlayback({
     volume: () => preferences.value.volume,
-    allowed: (id, type) => alertsAllowed(preferences.value, id, type),
+    allowed: (id, type) => !paused.has(id) && alertsAllowed(preferences.value, id, type),
     sound: library.sound,
     notice(message, retry) {
       toast.add({
@@ -68,6 +82,9 @@ export function provideAccountOverviewAlerts(players: Ref<TrackedPlayer[]>) {
     },
   });
   provide(testOverviewSoundKey, playback.test);
+  useEventListener(["click", "keydown"], (event) => {
+    if (event.isTrusted && preferences.value.enabled) playback.unlock();
+  });
   let journal = emptyJournal();
   const entries = shallowRef<AlertEntry[]>([]);
   const unseenCount = ref(0);
@@ -86,7 +103,7 @@ export function provideAccountOverviewAlerts(players: Ref<TrackedPlayer[]>) {
   let passiveTimer: ReturnType<typeof setTimeout> | undefined;
   function passiveAllowed(id: string) {
     return players.value.some((p) => p.id === id)
-      ? alertsAllowed(preferences.value, id, "passive-ready")
+      ? !paused.has(id) && alertsAllowed(preferences.value, id, "passive-ready")
       : null;
   }
   function schedulePassiveFlush() {
@@ -138,6 +155,7 @@ export function provideAccountOverviewAlerts(players: Ref<TrackedPlayer[]>) {
   }
   let cleanup: ReturnType<typeof setInterval>;
   onMounted(() => {
+    if (preferences.value.enabled) playback.unlock();
     updateJournal();
     window.addEventListener("storage", reloadHistory);
     cleanup = setInterval(() => updateJournal(), 60 * 60 * 1000);
@@ -151,13 +169,13 @@ export function provideAccountOverviewAlerts(players: Ref<TrackedPlayer[]>) {
   });
   provide(notifyKey, (id, observation) => {
     const player = players.value.find((p) => p.id === id);
-    if (!player) return;
+    if (!player || paused.has(id)) return;
     updateJournal((j) =>
       recordObservation(
         j,
         player,
         observation,
-        alertsAllowed(preferences.value, id, observation.type),
+        !paused.has(id) && alertsAllowed(preferences.value, id, observation.type),
         Date.now(),
       ),
     );
@@ -184,6 +202,10 @@ export function provideAccountOverviewAlerts(players: Ref<TrackedPlayer[]>) {
     },
     { deep: true },
   );
+  watch(paused, () => {
+    playback.update();
+    if (journal.passiveGroups?.length) updateJournal();
+  });
   watch(players, schedulePassiveFlush);
   onBeforeUnmount(() => {
     disposed = true;

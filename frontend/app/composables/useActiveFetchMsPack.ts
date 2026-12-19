@@ -1,16 +1,16 @@
-type ActiveFetchOptions = Pick<
-  NonNullable<Parameters<typeof useFetchMsPack<unknown>>[1]>,
-  "deep" | "query"
+type ActiveFetchOptions<T, DataT> = Pick<
+  NonNullable<Parameters<typeof useFetchMsPack<T, DataT>>[1]>,
+  "deep" | "query" | "transform"
 >;
 
 /** Load a panel's data only in the browser while that panel is in use. */
-export function useActiveFetchMsPack<T>(
+export function useActiveFetchMsPack<T, DataT = T>(
   key: string,
   active: () => boolean,
   request: () => string,
-  options: ActiveFetchOptions = {},
+  options: ActiveFetchOptions<T, DataT> = {},
 ) {
-  const result = useFetchMsPack<T>(request, {
+  const result = useFetchMsPack<T, DataT>(request, {
     ...options,
     key,
     immediate: false,

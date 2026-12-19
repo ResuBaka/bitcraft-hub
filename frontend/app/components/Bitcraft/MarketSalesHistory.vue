@@ -1,7 +1,5 @@
 <script setup lang="ts">
-import type { TableColumn } from "@nuxt/ui";
 import type { ItemOption } from "~/types/ItemOption";
-import type { MarketSale } from "~/types/MarketSale";
 import type { MarketSalesHistory } from "~/types/MarketSalesHistory";
 
 const props = defineProps<{ selectedKeys: string[]; options: Map<string, ItemOption> }>();
@@ -35,27 +33,7 @@ const { data, status, refresh } = useActiveFetchMsPack<MarketSalesHistory>(
 const total = computed(
   () => data.value?.daily.reduce((sum, day) => sum + Number(day.trades), 0) ?? 0,
 );
-const itemKey = (sale: MarketSale) => `${sale.item_type}:${sale.item_id}`;
-const wide = { class: { th: "hidden @3xl:table-cell", td: "hidden @3xl:table-cell" } };
-const numeric = {
-  class: {
-    th: "hidden text-right @3xl:table-cell",
-    td: "hidden text-right tabular-nums @3xl:table-cell",
-  },
-};
-const saleColumns: TableColumn<MarketSale>[] = [
-  { accessorKey: "item_id", header: "Item" },
-  { accessorKey: "listing_type", header: "Filled", meta: wide },
-  { accessorKey: "region", header: "Region", meta: wide },
-  { accessorKey: "quantity", header: "Units", meta: numeric },
-  { accessorKey: "unit_price", header: "Coins / unit", meta: numeric },
-  {
-    accessorKey: "coins",
-    header: "Total coins",
-    meta: { class: { th: "text-right", td: "text-right tabular-nums" } },
-  },
-  { accessorKey: "timestamp", header: "Time (UTC)", meta: numeric },
-];
+const format = new Intl.NumberFormat().format;
 const formatTime = new Intl.DateTimeFormat(undefined, {
   timeZone: "UTC",
   month: "short",
@@ -65,6 +43,10 @@ const formatTime = new Intl.DateTimeFormat(undefined, {
   second: "2-digit",
   hourCycle: "h23",
 });
+const sales = computed(() => (data.value?.sales ?? []).map((sale) => {
+  const key = `${sale.item_type}:${sale.item_id}`;
+  return { sale, key, time: formatTime.format(new Date(sale.timestamp)), option: props.options.get(key) };
+}));
 </script>
 
 <template>
@@ -75,9 +57,9 @@ const formatTime = new Intl.DateTimeFormat(undefined, {
         <p class="text-sm text-muted">
           {{
             selectedKeys.length === 1
-              ? options.get(selectedKeys[0])?.name || "Selected item"
+              ? options.get(selectedKeys[0]!)?.label || "Selected item"
               : selectedKeys.length
-                ? `${selectedKeys.length} selected items`
+                ? `${selectedKeys.length} selections`
                 : "All items and cargo"
           }}
           · All regions
@@ -156,63 +138,69 @@ const formatTime = new Intl.DateTimeFormat(undefined, {
         </span>
       </div>
     </template>
-    <UTable
-      :data="data.sales"
-      :columns="saleColumns"
-      :loading="status === 'pending'"
-      :ui="{
-        th: 'bg-elevated/50 px-3 py-2.5 text-xs whitespace-nowrap text-toned first:pl-5 last:pr-5',
-        td: 'py-2.5 px-3 text-toned first:pl-5 last:pr-5',
-        tr: 'hover:bg-elevated/60',
-      }"
-    >
-      <template #item_id-cell="{ row }">
-        <button
-          v-if="options.has(itemKey(row.original))"
-          type="button"
-          class="flex cursor-pointer whitespace-normal items-center gap-2 text-left font-medium text-highlighted hover:underline"
-          :title="`View orders for ${options.get(itemKey(row.original))!.label}`"
-          @click="$emit('select', itemKey(row.original))"
-        >
-          <BitcraftInventoryImg
-            :key="itemKey(row.original)"
-            :item="options.get(itemKey(row.original))!"
-            :width="26"
-            :height="26"
-            class="size-7 shrink-0"
-            aria-hidden="true"
-          />
-          {{ options.get(itemKey(row.original))!.name }}
-        </button>
-        <span v-else
-          >{{ row.original.item_type === 1 ? "Cargo" : "Item" }} #{{ row.original.item_id }}</span
-        >
-        <div class="mt-1 text-xs text-muted whitespace-normal @3xl:hidden">
-          {{ row.original.listing_type }} · R{{ row.original.region }} ·
-          {{ formatTime.format(new Date(row.original.timestamp)) }} UTC
-        </div>
-      </template>
-      <template #listing_type-cell="{ row }">
-        <UBadge variant="soft" :color="row.original.listing_type === 'Sell' ? 'warning' : 'info'">{{
-          row.original.listing_type
-        }}</UBadge>
-      </template>
-      <template #region-cell="{ row }">R{{ row.original.region }}</template>
-      <template #quantity-cell="{ row }">{{ row.original.quantity.toLocaleString() }}</template>
-      <template #unit_price-cell="{ row }">{{ row.original.unit_price.toLocaleString() }}</template>
-      <template #coins-cell="{ row }">
-        <span class="font-medium text-highlighted">{{ row.original.coins.toLocaleString() }}</span>
-        <div class="mt-1 text-xs text-muted @3xl:hidden">
-          {{ row.original.quantity.toLocaleString() }} ×
-          {{ row.original.unit_price.toLocaleString() }}
-        </div>
-      </template>
-      <template #timestamp-cell="{ row }">
-        <span class="text-xs text-muted">{{
-          formatTime.format(new Date(row.original.timestamp))
-        }}</span>
-      </template>
-    </UTable>
+    <div class="relative overflow-x-auto">
+      <UProgress
+        v-if="status === 'pending'"
+        class="absolute inset-x-0 top-0"
+        aria-label="Loading sales history"
+      />
+      <table class="w-full text-left text-sm whitespace-nowrap text-toned" :aria-busy="status === 'pending'">
+        <thead class="border-b border-accented bg-elevated/50 text-xs">
+          <tr class="[&>th]:px-3 [&>th]:py-2.5 [&>th]:font-semibold">
+            <th scope="col" class="first:pl-5">Item</th>
+            <th scope="col" class="hidden @3xl:table-cell">Filled</th>
+            <th scope="col" class="hidden @3xl:table-cell">Region</th>
+            <th scope="col" class="hidden text-right @3xl:table-cell">Units</th>
+            <th scope="col" class="hidden text-right @3xl:table-cell">Coins / unit</th>
+            <th scope="col" class="text-right">Total coins</th>
+            <th scope="col" class="hidden text-right last:pr-5 @3xl:table-cell">Time (UTC)</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-default tabular-nums">
+          <tr v-if="!sales.length"><td colspan="7" class="py-6 text-center">No data</td></tr>
+          <tr
+            v-for="({ sale, key, time, option }, index) in sales"
+            :key="index"
+            class="hover:bg-elevated/60 [&>td]:px-3 [&>td]:py-2.5"
+          >
+            <td class="first:pl-5">
+              <button
+                v-if="option"
+                type="button"
+                class="flex cursor-pointer items-center gap-2 text-left font-medium whitespace-normal text-highlighted hover:underline"
+                :title="`View orders for ${option.label}`"
+                @click="$emit('select', key)"
+              >
+                <BitcraftInventoryImg :key="key" :item="option" :width="26" :height="26" class="size-7 shrink-0" aria-hidden="true" />
+                <span>
+                  {{ option.name }}
+                  <span class="block text-xs text-muted">{{ option.rarity }}</span>
+                </span>
+              </button>
+              <span v-else>{{ sale.item_type === 1 ? "Cargo" : "Item" }} #{{ sale.item_id }}</span>
+              <div class="mt-1 text-xs whitespace-normal text-muted @3xl:hidden">
+                {{ sale.listing_type }} · R{{ sale.region }} · {{ time }} UTC
+              </div>
+            </td>
+            <td class="hidden @3xl:table-cell">
+              <UBadge variant="soft" :color="sale.listing_type === 'Sell' ? 'warning' : 'info'">
+                {{ sale.listing_type }}
+              </UBadge>
+            </td>
+            <td class="hidden @3xl:table-cell">R{{ sale.region }}</td>
+            <td class="hidden text-right @3xl:table-cell">{{ format(sale.quantity) }}</td>
+            <td class="hidden text-right @3xl:table-cell">{{ format(sale.unit_price) }}</td>
+            <td class="text-right">
+              <span class="font-medium text-highlighted">{{ format(sale.coins) }}</span>
+              <div class="mt-1 text-xs text-muted @3xl:hidden">
+                {{ format(sale.quantity) }} × {{ format(sale.unit_price) }}
+              </div>
+            </td>
+            <td class="hidden text-right text-xs text-muted last:pr-5 @3xl:table-cell">{{ time }}</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
     <template v-if="total > data.per_page" #footer>
       <UPagination
         v-model:page="page"

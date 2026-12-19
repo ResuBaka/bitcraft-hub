@@ -2,13 +2,23 @@
 import type { PlayersResponse } from "~/types/PlayersResponse";
 import { useDelayedPending } from "~/utils";
 
+function playerCards({ players, total }: PlayersResponse) {
+  return {
+    total,
+    players: players.map(({ entity_id, username, signed_in, time_played, time_signed_in }) =>
+      ({ entity_id, username, signed_in, time_played, time_signed_in }),
+    ),
+  };
+}
+
 const perPage = 6 * 5;
 const { page, search, searchTerm, filter } = useCatalogControls();
 const showOnlyOnlinePlayers = filter("online", (value) => value === "true", (value) => value ? "true" : undefined);
-const { data: players, pending } = await useLazyFetchMsPack<PlayersResponse>(
+const { data: players, pending } = await useLazyFetchMsPack<PlayersResponse, ReturnType<typeof playerCards>>(
   "/api/bitcraft/players",
   {
     key: "catalog:players",
+    transform: playerCards,
     query: computed(() => ({
       page: page.value,
       per_page: perPage,
@@ -54,19 +64,6 @@ const secondsToDaysMinutesSecondsFormat = (seconds: number) => {
   }
 
   return result;
-};
-
-const timeStampToDateSince = (timestamp: number) => {
-  const date = new Date(timestamp * 1000);
-  const options: Intl.DateTimeFormatOptions = {
-    year: "numeric",
-    month: "numeric",
-    day: "numeric",
-    hour: "numeric",
-    minute: "numeric",
-    second: "numeric",
-  };
-  return date.toLocaleDateString(undefined, options);
 };
 
 useSeoMeta({
@@ -135,11 +132,10 @@ useSeoMeta({
 
       <template v-if="currentPlayers.length">
         <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5">
-          <UCard
+          <article
             v-for="player in currentPlayers"
             :key="player.entity_id.toString()"
-            :ui="{ body: 'p-4' }"
-            class="border border-gray-200 dark:border-gray-800"
+            class="overflow-hidden rounded-lg border border-gray-200 bg-elevated/50 p-4 dark:border-gray-800"
           >
             <div class="flex items-center justify-between gap-2">
               <NuxtLink
@@ -167,7 +163,7 @@ useSeoMeta({
                 </span>
               </div>
             </div>
-          </UCard>
+          </article>
         </div>
       </template>
       <UEmpty

@@ -5,7 +5,7 @@ import type { ApiResponse } from "~/types/ApiResponse";
 const imageErrored = ref(false);
 
 const { building } = defineProps<{
-  building: ApiResponse;
+  building: Pick<ApiResponse, "id" | "name" | "description" | "count" | "icon_asset_name" | "functions">;
 }>();
 
 const iconUrl = computed(() => {

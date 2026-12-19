@@ -12,6 +12,7 @@ const fetchedAt = useState<number | null>(`empire-reading:${id}`, () => null);
 const { data, error, status, refresh } = await useFetchMsPack<EmpireDetail>(`/api/bitcraft/empires/${id}`, {
   onResponse({ response }) { if (response.ok) fetchedAt.value = Date.now(); },
 });
+onScopeDispose(() => { if (import.meta.client) clearNuxtState(`empire-reading:${id}`); });
 const missing = computed(() => error.value?.statusCode === 404);
 if (import.meta.server && error.value) setResponseStatus(missing.value ? 404 : 502);
 
@@ -20,11 +21,12 @@ const memberPage = ref(1);
 const memberSize = 15;
 const members = computed(() => {
   const query = memberSearch.value.trim().toLowerCase();
+  if (!query) return data.value?.members ?? [];
   return (data.value?.members ?? []).filter(m => `${m.username ?? m.id} ${m.title ?? ""}`.toLowerCase().includes(query));
 });
 watch(memberSearch, () => { memberPage.value = 1; });
 const roster = computed(() => members.value.slice((memberPage.value - 1) * memberSize, memberPage.value * memberSize));
-const fmt = (n: number) => n.toLocaleString("en-US");
+const fmt = new Intl.NumberFormat("en-US").format;
 function newsText(n: EmpireNews) {
   const args = n.replacements.map(formatEmpireNewsArgument);
   return n.template?.replace(/\{(\d+)\}/g, (token, i) => args[Number(i)] ?? token)
@@ -116,7 +118,7 @@ useSeoMeta({
               <div v-for="[label, value] in [
                 ['Shard treasury', data.resources.shard_treasury], ['Currency treasury', data.resources.currency_treasury],
                 ['Foundries', data.resources.foundries], ['Active sieges', data.resources.active_sieges],
-              ]" :key="label"><dt class="text-muted">{{ label }}</dt><dd class="font-semibold tabular-nums">{{ value.toLocaleString('en-US') }}</dd></div>
+              ]" :key="label"><dt class="text-muted">{{ label }}</dt><dd class="font-semibold tabular-nums">{{ fmt(value) }}</dd></div>
             </dl>
           </section>
           <section class="rounded-lg border border-default p-4">

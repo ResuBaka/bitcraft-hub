@@ -677,12 +677,12 @@ async function pageState(input: RecipesAllResponse) {
     useRoute: () => route,
     useSeoMeta: () => {},
     useActiveFetchMsPack: () => ({ data: ref() }),
-    useFetchMsPack: (url: () => string) => ({
-      data: ref(url() === "/recipes/get_all" ? input : []),
+    useFetchMsPack: (url: () => string, options?: { transform: typeof crafting.buildCraftingCatalog }) => ({
+      data: shallowRef(url() === "/recipes/get_all" ? options!.transform(input) : []),
     }),
-    buildCraftingGraph: (data: RecipesAllResponse) => {
+    buildCraftingCatalog: (data: RecipesAllResponse) => {
       calls.graph++;
-      return crafting.buildCraftingGraph(data);
+      return crafting.buildCraftingCatalog(data);
     },
     buildCraftingPlan: (...args: Parameters<typeof crafting.buildCraftingPlan>) => {
       calls.plan++;

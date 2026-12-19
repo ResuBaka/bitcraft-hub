@@ -13,17 +13,23 @@ const props = defineProps<{ playerId: string; title?: string }>();
 const websocket = useWebsocketStore();
 const { data, receivedAt, pending, error, refreshStats } =
   inject(overviewStatsKey, null) ?? useOverviewStats(() => props.playerId);
+// Client-only requests can enter "pending" before an async section hydrates.
+const mounted = ref(false);
+const loading = computed(() => mounted.value && pending.value);
 const now = ref(Date.now());
 let timer: ReturnType<typeof setInterval> | undefined;
 const notify = useOverviewNotify();
 const activity = inject(overviewActivityKey, null);
-const foodExpiry = new FoodExpiryTracker();
+let foodExpiry = new FoodExpiryTracker();
+watch(() => activity?.stale.value, (paused) => {
+  if (paused) foodExpiry = new FoodExpiryTracker();
+});
 const lastVitals = new Map<string, boolean>();
 watch(
   data,
   (next) => {
     now.value = Date.now();
-    if (!notify || !next) return;
+    if (!notify || !next || activity?.unavailable.value) return;
     for (const event of vitalAlerts(next, activity?.current.value.recipeKind)) {
       if (lastVitals.get(event.type) !== event.active) {
         lastVitals.set(event.type, event.active);
@@ -35,7 +41,9 @@ watch(
   { immediate: true },
 );
 onMounted(() => {
+  mounted.value = true;
   timer = setInterval(() => {
+    if (activity?.stale.value) return;
     now.value = Date.now();
     for (const event of foodExpiry.tick(now.value)) notify?.(props.playerId, event);
   }, 1000);
@@ -68,7 +76,7 @@ const foodSummary = computed(() => summarizeFoodBuffs(activeBuffs.value));
           color="neutral"
           variant="ghost"
           size="xs"
-          :loading="pending"
+          :loading="loading"
           aria-label="Refresh stats"
           @click="refreshStats"
         />
@@ -77,7 +85,7 @@ const foodSummary = computed(() => summarizeFoodBuffs(activeBuffs.value));
     </div>
     <div class="min-h-0 flex-1 overflow-auto">
       <p v-if="error" class="mt-1 text-sm text-error">Could not load stats. Refresh to retry.</p>
-      <p v-if="pending && !data" class="mt-1 text-sm text-muted">Loading…</p>
+      <p v-if="loading && !data" class="mt-1 text-sm text-muted">Loading…</p>
       <template v-else-if="data">
         <p v-if="!data.available" class="mt-1 text-sm text-muted">
           Stats are not synced for this region.

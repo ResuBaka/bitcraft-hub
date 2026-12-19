@@ -3,7 +3,7 @@ import type { SortingState } from "@tanstack/vue-table";
 
 const toast = useToast();
 
-import ClaimTabMembers from "~/components/Bitcraft/Claim/ClaimTabMembers.vue";
+const ClaimTabMembers = defineAsyncComponent(() => import("~/components/Bitcraft/Claim/ClaimTabMembers.vue"));
 import InventoryImg from "~/components/Bitcraft/InventoryImg.vue";
 import { iconAssetUrlNameRandom } from "~/composables/iconAssetName";
 import { registerWebsocketMessageHandler } from "~/composables/websocket";
@@ -14,15 +14,13 @@ import { getClaimMaxSupplies } from "~/utils/claimSupplies";
 import { primarySkills as memberSkills, secondarySkills as memberSecondarySkills, skillOrder } from "~/utils/skillOrder";
 import type { ExpendedRefrence } from "~/types/ExpendedRefrence";
 import type { InventoryChangelog } from "~/types/InventoryChangelog";
-import type { InventoryItemLocation } from "~/types/InventoryItemLocation";
 import type { InventoryLocationEntry } from "~/types/InventoryLocationEntry";
 import type { ItemCargo } from "~/types/ItemCargo";
 import type { ItemsAndCargollResponse } from "~/types/ItemsAndCargollResponse";
 import type { TravelerTaskDesc } from "~/types/TravelerTaskDesc";
 import { raritySort } from "~/utils";
 import type { BuildingDescriptionsResponse } from "~/types/BuildingDescriptionsResponse";
-import type { ClaimDescriptionStateMember } from "~/types/ClaimDescriptionStateMember";
-import type { ItemExpended } from "~/types/ItemExpended";
+import { claimPageData, type ClaimPageData, type ClaimPageMember, type ClaimPageTool } from "~/utils/claimPageData";
 import { claimTabSlug, getClaimTab, getLegacyClaimTab, type ClaimTab } from "~/utils/claimTabs";
 import { socialUrls } from "~/utils/socialMetadata";
 
@@ -100,7 +98,7 @@ const inventory_changes_end_day = ref<string>();
 
 const locationModalOpen = ref(false);
 const selectedInventoryItem = ref<ExpendedRefrence | null>(null);
-const selectedInventoryLocation = ref<InventoryItemLocation | null>(null);
+const selectedLocationEntries = shallowRef<InventoryLocationEntry[]>([]);
 
 const rarityBuildings = ref<string | null>(null);
 const tierBuildings = ref<number | null>(null);
@@ -119,7 +117,7 @@ const tierPlayersOfflineTools = ref<number | null>(null);
 
 const tmpPage = (route.query.page as string) ?? null;
 
-const tierToColor = useTierColor();
+const tierToColor: Record<number, string> = useTierColor();
 
 const sortToolInventory = (a: ExpendedRefrence, b: ExpendedRefrence) => {
   if (a.item.tier !== b.item.tier) {
@@ -138,34 +136,49 @@ if (tmpPage) {
   page.value = parseInt(tmpPage);
 }
 
-const { data: claimFetch } = useFetchMsPack<ClaimDescriptionStateWithInventoryAndPlayTime>(() => {
-  return `/api/bitcraft/claims/${route.params.id.toString()}`;
-});
-
-const { data: buildingDescs } = useClaimTabData<BuildingDescriptionsResponse>(
-  "buildings",
-  "building-descriptions",
-  () => `/api/bitcraft/desc/buildings?per_page=1000`,
+const { data: claimFetch, refresh: refreshClaim } = useFetchMsPack<ClaimDescriptionStateWithInventoryAndPlayTime, ClaimPageData>(
+  () => `/api/bitcraft/claims/${route.params.id}`,
+  { key: `claim:${route.params.id}:detail`, transform: claimPageData },
 );
-const buildingIcons = computed(() => new Map(
-  buildingDescs.value?.buildings?.map((desc) => [desc.id, desc.icon_asset_name]),
-));
-const getBuildingIcon = (buildingDescId: number) => buildingIcons.value.get(buildingDescId);
 
-const { data: trevelerTasksFetch, pending: travelerTasksPending } = useClaimTabData<{
+// Members can be in a different region from their claim.
+useRegionRecovery(() => { void refreshClaim(); });
+
+const { data: buildingIcons } = useActiveFetchMsPack<BuildingDescriptionsResponse, Map<number, string>>(
+  `claim:${route.params.id}:building-descriptions`,
+  () => tab.value === "buildings",
+  () => "/api/bitcraft/desc/buildings?per_page=1000",
+  {
+    transform: ({ buildings }) => new Map(buildings.map((desc) => [Number(desc.id), desc.icon_asset_name])),
+  },
+);
+const getBuildingIcon = (buildingDescId: number) => buildingIcons.value?.get(buildingDescId);
+
+const { data: travelerTasksFetch, pending: travelerTasksPending } = useClaimTabData<{
   [key: number]: TravelerTaskDesc;
-}>("traveler_tasks", "traveler-tasks", () => {
-  return `/traveler_tasks`;
-});
+}>("traveler_tasks", "traveler-tasks", () => "/traveler_tasks");
 
-const { data: itemsAndCargoAllFetch, pending: travelerItemsPending } =
-  useClaimTabData<ItemsAndCargollResponse>(
-    "traveler_tasks",
-    "traveler-items",
-    () => `/api/bitcraft/itemsAndCargo/all`,
+type TravelerItem = { name: string; tier: number; icon_asset_name: string };
+function travelerItems({ item_desc, cargo_desc }: ItemsAndCargollResponse) {
+  function compact(entries: Record<number, TravelerItem>) {
+    const result: Record<number, TravelerItem> = {};
+    for (const [id, { name, tier, icon_asset_name }] of Object.entries(entries)) {
+      result[Number(id)] = { name, tier, icon_asset_name };
+    }
+    return result;
+  }
+  return { Item: compact(item_desc), Cargo: compact(cargo_desc) };
+}
+
+const { data: travelerCatalog, pending: travelerItemsPending } =
+  useActiveFetchMsPack<ItemsAndCargollResponse, ReturnType<typeof travelerItems>>(
+    `claim:${route.params.id}:traveler-items`,
+    () => tab.value === "traveler_tasks",
+    () => "/api/bitcraft/itemsAndCargo/all",
+    { transform: travelerItems },
   );
 
-const travelerSortLookup = {
+const travelerSortLookup: Record<string, number> = {
   rumbagh: 1,
   svim: 2,
   heimlich: 3,
@@ -175,41 +188,30 @@ const travelerSortLookup = {
 };
 
 const travelerTaskRows = computed(() => {
-  if (!itemsAndCargoAllFetch.value) {
-    return [];
-  }
-
+  const catalog = travelerCatalog.value;
+  const tasks = travelerTasksFetch.value;
+  if (!catalog || !tasks) return [];
   const playersMap = claimFetch.value?.traveler_tasks?.players ?? {};
   return Object.entries(playersMap)
     .map(([taskId, players]) => {
-      const taskKey = Number(taskId);
-      const task = trevelerTasksFetch.value?.[taskKey];
-      const requiredItems = task?.required_items ?? [];
-      const itemNames = requiredItems
-        .map((requiredItem) => {
-          if (requiredItem.item_type === "Item") {
-            return itemsAndCargoAllFetch.value?.item_desc?.[requiredItem.item_id]?.name;
-          }
-          if (requiredItem.item_type === "Cargo") {
-            return itemsAndCargoAllFetch.value?.cargo_desc?.[requiredItem.item_id]?.name;
-          }
-          return undefined;
-        })
-        .filter((name): name is string => Boolean(name));
-      const npcName = task?.description?.split(" ")[0] ?? "";
-      return {
-        task_id: taskKey,
-        players,
-        items: requiredItems,
-        name: itemNames.join(", "),
-        npc_name: npcName,
-        player_count: players.length,
-      };
+      const task = tasks[Number(taskId)];
+      const items = (task?.required_items ?? []).map((stack) => {
+        const desc = catalog[stack.item_type][stack.item_id];
+        const icon = desc?.icon_asset_name ? iconAssetUrlNameRandom(desc.icon_asset_name) : null;
+        return {
+          key: `${stack.item_type}-${stack.item_id}`,
+          quantity: stack.quantity,
+          name: desc?.name,
+          color: desc ? tierToColor[desc.tier] : undefined,
+          icon: icon?.show ? icon.url : null,
+        };
+      });
+      return { taskId, players, items, npc_name: task?.description?.split(" ")[0] ?? "" };
     })
     .sort(
       (a, b) =>
-        travelerSortLookup[a.npc_name.toLocaleLowerCase()] -
-        travelerSortLookup[b.npc_name.toLocaleLowerCase()],
+        (travelerSortLookup[a.npc_name.toLowerCase()] ?? Infinity) -
+        (travelerSortLookup[b.npc_name.toLowerCase()] ?? Infinity),
     );
 });
 
@@ -246,7 +248,7 @@ const { data: buildingsFetch, pending: buildingsPending } = useClaimTabData<Buil
   },
 );
 
-type ClaimMembers = Record<string, ClaimDescriptionStateMember>;
+type ClaimMembers = Record<string, ClaimPageMember>;
 const members = computed(() => (claimFetch.value?.members ?? {}) as ClaimMembers);
 const memberPresenceRevision = ref(0);
 const memberCount = computed(() => Object.keys(members.value).length);
@@ -329,15 +331,9 @@ const claim = computed(() => {
   return claimFetch.value ?? undefined;
 });
 const buildings = computed(() => {
-  if (!buildingsFetch.value?.buildings.length) {
-    return [];
-  }
-
-  return buildingsFetch.value.buildings.filter((building) => {
-    return (
-      !search.value || building.building_name.toLowerCase().includes(search.value.toLowerCase())
-    );
-  });
+  const rows = buildingsFetch.value?.buildings ?? [];
+  const term = search.value?.toLowerCase();
+  return term ? rows.filter((building) => building.building_name.toLowerCase().includes(term)) : rows;
 });
 
 const inventoryBuildingsSearch = ref<string | null>("");
@@ -524,7 +520,7 @@ const claimDescription = computed(() => {
   const ownerName = claimOwner.value?.user_name;
   const owner = ownerName ? ` by ${ownerName}` : "";
   const memberCount = Object.keys(claim.value.members ?? {}).length;
-  const buildingCount = claim.value.building_states?.length ?? 0;
+  const buildingCount = claim.value.buildingCount ?? 0;
   const itemCount = claim.value.inventorys?.buildings?.length ?? 0;
   return `${claimTitle.value}${owner} with ${memberCount} members, ${buildingCount} buildings, and ${itemCount} items.`;
 });
@@ -594,7 +590,7 @@ let memberSearch = ref<string | null>(null);
 let showOnlyOnlineMembers = ref(false);
 const memberSorting = ref<SortingState>([]);
 
-const defaultMemberSort = (rows: ({ permissions: number } & ClaimDescriptionStateMember)[]) => {
+const defaultMemberSort = (rows: ({ permissions: number } & ClaimPageMember)[]) => {
   return rows.slice().sort((a, b) => {
     if (a.permissions !== b.permissions) {
       return b.permissions - a.permissions;
@@ -744,7 +740,7 @@ const tabItems = computed<{ value: ClaimTab; label: string }[]>(() => {
       value: "building_items",
       label: `Building items (${inventorysBuildings.value.length || 0})`,
     },
-    { value: "buildings", label: `Buildings (${claim.value?.building_states?.length ?? 0})` },
+    { value: "buildings", label: `Buildings (${claim.value?.buildingCount ?? 0})` },
     { value: "crafting", label: "Crafting" },
     { value: "leaderboards", label: "Leaderboards" },
     { value: "xp_history", label: "XP history" },
@@ -759,10 +755,6 @@ const tabItems = computed<{ value: ClaimTab; label: string }[]>(() => {
     { value: "traveler_tasks", label: "Traveler tasks" },
     { value: "events", label: "Events" },
   ];
-});
-
-const selectedLocationEntries = computed<InventoryLocationEntry[]>(() => {
-  return selectedInventoryLocation.value?.locations ?? [];
 });
 
 const uniqueSortedNumbers = (list: number[]) => {
@@ -850,17 +842,17 @@ const tierToBgStyle = (tier: number) => {
 };
 
 const getSkillTool = (
-  member: ClaimDescriptionStateMember,
+  member: ClaimPageMember,
   skill: (typeof memberSkills)[number],
 ) => {
   const index = skillToToolIndex[skill as keyof typeof skillToToolIndex];
   if (index === undefined || index === null) {
     return undefined;
   }
-  return member?.inventory?.pockets?.[index]?.contents?.item;
+  return member.tools?.[index] ?? undefined;
 };
 
-const getToolLabel = (item: ItemExpended) => {
+const getToolLabel = (item: ClaimPageTool | undefined) => {
   if (!item?.tier) {
     return null;
   }
@@ -919,10 +911,10 @@ const openItemLocationModal = (
     source === "tool"
       ? (claimFetch.value?.tool_inventory_locations?.[section] ?? [])
       : (claimFetch.value?.inventory_locations?.[section] ?? []);
-  selectedInventoryLocation.value =
+  selectedLocationEntries.value =
     locations.find(
       (entry) => entry.item_id === inventory.item_id && entry.item_type === inventory.item_type,
-    ) ?? null;
+    )?.locations ?? [];
   locationModalOpen.value = true;
 };
 
@@ -958,29 +950,6 @@ const unlocksTechNames = (upgrade: ClaimTechDesc) => {
   return upgrade.unlocks_techs.map((id) => {
     return upgradeNameById.value.get(id) ?? `#${id}`;
   });
-};
-
-const travelerColumns = [
-  { id: "items", header: "Items" },
-  { id: "name", header: "Name" },
-  { id: "npc_name", header: "NPC" },
-  { id: "player_count", header: "Players" },
-  { id: "users", header: "User names" },
-];
-
-const getTravelerItemIcon = (shownItem: { item_type: "Item" | "Cargo"; item_id: number }) => {
-  if (!itemsAndCargoAllFetch.value) {
-    return null;
-  }
-  const desc =
-    shownItem.item_type === "Item"
-      ? itemsAndCargoAllFetch.value?.item_desc?.[shownItem.item_id]
-      : itemsAndCargoAllFetch.value?.cargo_desc?.[shownItem.item_id];
-  if (!desc?.icon_asset_name) {
-    return null;
-  }
-  const icon = iconAssetUrlNameRandom(desc.icon_asset_name);
-  return icon.show ? icon.url : null;
 };
 
 const skillToToolIndex = {
@@ -1109,7 +1078,7 @@ watch(
                 Treasury: {{ numberFormat.format(claimLocal?.treasury ?? claim.treasury ?? 0) }}
               </UBadge>
               <UBadge color="neutral" variant="soft">
-                Buildings: {{ numberFormat.format(claimFetch?.building_states?.length || 0) }}
+                Buildings: {{ numberFormat.format(claimFetch?.buildingCount || 0) }}
               </UBadge>
               <UBadge color="neutral" variant="soft">
                 Time signed in:
@@ -1330,13 +1299,9 @@ watch(
                 <UProgress v-if="travelerTasksPending || travelerItemsPending" color="neutral" />
                 <ClaimTabTravelerTasks
                   v-else
-                  :traveler-columns="travelerColumns"
                   :traveler-task-rows="travelerTaskRows"
                   :claim-members="claimFetch.members"
-                  :items-and-cargo-all-fetch="itemsAndCargoAllFetch"
-                  :tier-to-color="tierToColor"
                   :number-format="numberFormat"
-                  :get-traveler-item-icon="getTravelerItemIcon"
                 />
               </template>
               <ClaimTabEvents

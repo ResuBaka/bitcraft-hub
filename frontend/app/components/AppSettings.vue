@@ -16,11 +16,9 @@ onMounted(() => {
 
 // Claim links still use a central selector; player names use BitcraftPlayerName.
 useHead(() => {
-  const selectors = [
-    ...configStore.highlighted_claims.flatMap(({ id }) =>
-      /^\d+$/.test(id) ? [`a[href="/claims/${id}"]`] : [],
-    ),
-  ];
+  const selectors = configStore.highlighted_claims.flatMap(({ id }) =>
+    /^\d+$/.test(id) ? [`a[href="/claims/${id}"]`] : [],
+  );
   return {
     style: selectors.length
       ? [{
@@ -71,7 +69,7 @@ useHead(() => {
             description="Receive updates over WebSocket without refreshing the page. Also applies on future visits."
           />
         </section>
-        <AppHighlightSettings />
+        <LazyAppHighlightSettings />
       </div>
     </template>
   </USlideover>

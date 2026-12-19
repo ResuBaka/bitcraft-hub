@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { watchDebounced } from "@vueuse/shared";
 import { registerWebsocketMessageHandler } from "~/composables/websocket";
+import { leaderboardIcons } from "~/utils/leaderboardSkills";
 import { compareSkillNames } from "~/utils/skillOrder";
 
 const props = defineProps<{ playerId?: string; claimId?: string }>();
@@ -31,34 +32,13 @@ const selectedSkills = ref<string[]>(["all"]);
 const { data: skills } = await useLazyFetchMsPack<Skill[]>(
   () => "/api/bitcraft/experience/history/skills",
 );
-// Match the skill icons used by the leaderboards.
-const skillIcons: Record<string, string> = {
-  Fishing: "i-mdi-fish",
-  Mining: "i-mdi-pickaxe",
-  Woodcutting: "i-mdi-forest",
-  Farming: "i-mdi-sprout",
-  Carpentry: "i-mdi-hand-saw",
-  Foraging: "i-mdi-leaf",
-  Forestry: "i-mdi-axe",
-  Masonry: "i-mdi-screwdriver",
-  Smithing: "i-mdi-anvil",
-  Scholar: "i-mdi-school",
-  Hunting: "i-mdi-bow-arrow",
-  Cooking: "i-mdi-stove",
-  Leatherworking: "i-mdi-bag-personal",
-  Tailoring: "i-mdi-tshirt-crew",
-  Sailing: "i-mdi-sail-boat",
-  Slayer: "i-mdi-sword",
-  Taming: "i-mdi-paw",
-  Construction: "i-mdi-hard-hat",
-};
 const skillOptions = computed(() => [
   { label: "All skills", value: "all", icon: "i-mdi-chart-line" },
   { label: "Total XP", value: "total", icon: "i-mdi-star-circle" },
   ...(skills.value ?? []).toSorted((a, b) => compareSkillNames(a.name, b.name)).map((skill) => ({
     label: skill.name,
     value: String(skill.id),
-    icon: skillIcons[skill.name] ?? "i-mdi-star-outline",
+    icon: leaderboardIcons[skill.name]?.icon ?? "i-mdi-star-outline",
   })),
 ]);
 const { data, pending, error, refresh } = await useLazyFetchMsPack<Point[]>(() => {
@@ -74,6 +54,10 @@ const legacyHour = computed(() => scale.value === "hour" && data.value?.some(
 ));
 const rollingHour = computed(() => scale.value === "hour" && !legacyHour.value);
 
+const refreshWhenVisible = () => {
+  if (document.visibilityState === "visible") void refresh({ dedupe: "defer" });
+};
+
 const historyVersion = ref(0);
 if (props.claimId) {
   registerWebsocketMessageHandler("ClaimExperienceHistoryChanged", () => [`claim_experience_history.${props.claimId}`],
@@ -82,9 +66,7 @@ if (props.claimId) {
   registerWebsocketMessageHandler("ExperienceHistoryChanged", () => [`experience_history.${props.playerId}`],
     (message) => { if (String(message.user_id) === props.playerId) historyVersion.value++; });
 }
-watchDebounced(historyVersion, () => {
-  if (document.visibilityState === "visible") refresh();
-}, { debounce: 500, maxWait: 2000 });
+watchDebounced(historyVersion, refreshWhenVisible, { debounce: 500, maxWait: 2000 });
 
 const updateSelectedSkills = (next: string[]) => {
   const added = next.filter((value) => !selectedSkills.value.includes(value));
@@ -97,9 +79,6 @@ const updateSelectedSkills = (next: string[]) => {
 };
 
 let refreshTimer: ReturnType<typeof setInterval> | undefined;
-const refreshWhenVisible = () => {
-  if (document.visibilityState === "visible") refresh();
-};
 onMounted(() => {
   refreshTimer = setInterval(refreshWhenVisible, 30_000);
   document.addEventListener("visibilitychange", refreshWhenVisible);
@@ -120,22 +99,28 @@ const bars = computed(() => {
   const origin = scale.value === "month" ? 4 * day : 0;
   const bucket = (time: number) => Math.floor((time - origin) / interval) * interval + origin;
   let latestSample: number | undefined;
-  const rates = new Map<string, number>();
+  // Keep the numeric timestamp as the key rather than building a string for
+  // every minute/skill combination. Fill empty periods directly in chart data.
+  const rates = new Map<number, Record<string, number>>();
   for (const point of data.value ?? []) {
     if ((point.sample_interval_seconds ?? point.bucket_seconds) !== interval / 1000) continue;
     const time = Date.parse(point.day);
     latestSample = Math.max(latestSample ?? time, time);
-    rates.set(`${time}:${point.skill_id}`, point.experience_rate);
-    rates.set(`${time}:total`, (rates.get(`${time}:total`) ?? 0) + point.experience_rate);
+    let sample = rates.get(time);
+    if (!sample) {
+      sample = { total: 0 };
+      rates.set(time, sample);
+    }
+    sample[`skill_${point.skill_id}`] = point.experience_rate;
+    sample.total = (sample.total ?? 0) + point.experience_rate;
   }
   const now = (rollingHour.value ? latestSample : undefined) ?? Date.now();
   const end = bucket(now);
-  const result: { time: number; [key: string]: number }[] = [];
+  const empty = Object.fromEntries(chartSkills.value.map((skill) => [`skill_${skill.id}`, 0]));
+  const suffix = rollingHour.value ? " UTC · 5-minute rolling average" : " UTC";
+  const result = [];
   for (let time = bucket(now - duration); time <= end; time += interval) {
-    const row: { time: number; [key: string]: number } = { time };
-    for (const skill of chartSkills.value) row[`skill_${skill.id}`] = rates.get(`${time}:${skill.id}`) ?? 0;
-    row.total = rates.get(`${time}:total`) ?? 0;
-    result.push(row);
+    result.push({ time, period: dateFormat.format(time) + suffix, total: 0, ...empty, ...rates.get(time) });
   }
   return result;
 });
@@ -154,10 +139,7 @@ const chartCategories = computed(() => [
     .filter((skill) => selectedSkills.value.includes("all") || selectedSkills.value.includes(String(skill.id)))
     .map((skill) => ({ key: `skill_${skill.id}`, label: skill.name })),
 ]);
-const chartData = computed(() => bars.value.map((bar) => ({
-  ...bar,
-  period: `${dateFormat.format(bar.time)} UTC${rollingHour.value ? " · 5-minute rolling average" : ""}`,
-})));
+
 </script>
 
 <template>
@@ -174,7 +156,10 @@ const chartData = computed(() => bars.value.map((bar) => ({
           { label: 'Unclaimed land', value: 'unclaimed' },
           { label: 'Location unknown', value: 'unknown' },
         ]" />
-        <USelect
+        <USelectMenu
+          virtualize
+          :search-input="false"
+          value-key="value"
           :model-value="selectedSkills"
           :items="skillOptions"
           :icon="selectedSkills.length === 1 ? skillOptions.find((option) => option.value === selectedSkills[0])?.icon : undefined"
@@ -188,7 +173,7 @@ const chartData = computed(() => bars.value.map((bar) => ({
           </span>
           <span v-else-if="selectedSkills.length">{{ selectedSkills.length }} selected</span>
           <span v-else>Select skills</span>
-        </USelect>
+        </USelectMenu>
         <UButton v-for="period in (['hour', 'day', 'week', 'month'] as const)" :key="period"
           size="sm" color="neutral" :variant="scale === period ? 'solid' : 'soft'"
           @click="scale = period">{{ period === 'month' ? '6 months' : period }}</UButton>
@@ -200,7 +185,7 @@ const chartData = computed(() => bars.value.map((bar) => ({
       <UChart
         v-if="chartCategories.length"
         class="mt-4"
-        :data="chartData"
+        :data="bars"
         index="period"
         :categories="chartCategories"
         :height="200"
@@ -226,8 +211,8 @@ const chartData = computed(() => bars.value.map((bar) => ({
       </UChart>
       <p v-else class="mt-4 text-sm text-gray-500">Select at least one skill to show its history.</p>
       <div class="mt-2 flex justify-between text-xs text-gray-500">
-        <span>{{ bars.length ? dateFormat.format(bars[0].time) : '' }} UTC</span>
-        <span>{{ bars.length ? dateFormat.format(bars[bars.length - 1].time) : '' }} UTC</span>
+        <span>{{ bars.length ? dateFormat.format(bars[0]!.time) : '' }} UTC</span>
+        <span>{{ bars.length ? dateFormat.format(bars[bars.length - 1]!.time) : '' }} UTC</span>
       </div>
       <p v-if="rollingHour" class="mt-2 text-xs text-gray-500">One point per minute, showing the average XP rate over the previous five completed minutes.</p>
       <p v-else class="mt-2 text-xs text-gray-500">Each point is an average XP rate. The latest period is still in progress, and empty periods have no recorded gains.</p>

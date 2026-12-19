@@ -5,13 +5,11 @@ import { registerWebsocketMessageHandler } from "~/composables/websocket";
 import type { AuctionListingState } from "~/types/AuctionListingState";
 import type { ItemOption } from "~/types/ItemOption";
 import type { MarketItemCargoDescResponse } from "~/types/MarketItemCargoDescResponse";
-import type { MarketOrderStats } from "~/types/MarketOrderStats";
 import type { MarketOrderStatsResponse } from "~/types/MarketOrderStatsResponse";
 import type { MarketOrdersResponse } from "~/types/MarketOrdersResponse";
-import { raritySort, rarityToTextClass, tierToTextClass, useDelayedPending } from "~/utils";
+import { rarityToTextClass, tierToTextClass, useDelayedPending } from "~/utils";
+import { marketCatalog, marketMatch, type MarketFamily } from "~/utils/marketCatalog";
 
-type PreparedItemOption = ItemOption & { searchLabel: string };
-type ItemGroup = { tag: string; items: PreparedItemOption[] };
 type OrderCounts = { buy: number; sell: number; total: number };
 type ClaimSummary = {
   entity_id?: bigint | number | string;
@@ -23,14 +21,15 @@ type MarketTreeGroupNode = NuxtTreeItem & {
   key: string;
   label: string;
   count: number;
-  children: MarketTreeNode[];
+  children: MarketTreeItemNode[];
 };
 type MarketTreeItemNode = NuxtTreeItem & {
   kind: "item";
   key: string;
   label: string;
-  option: PreparedItemOption;
-  stats?: MarketOrderStats;
+  option: ItemOption;
+  total: number;
+  rarityCount: number;
   onSelect?: (event: Event) => void;
 };
 type MarketTreeNode = MarketTreeGroupNode | MarketTreeItemNode;
@@ -80,7 +79,7 @@ const { data: itemOptions, error: itemsError } =
     () => {
       return `/market/item_cargo_desc`;
     },
-    { deep: false, server: false },
+    { key: "market:catalog", deep: false, server: false, pick: ["items_grouped"] },
   );
 
 const { data: marketStatsData, pending: marketStatsPending } =
@@ -113,9 +112,8 @@ const selectedOrdersPending = computed(
 const showPending = useDelayedPending(selectedOrdersPending, 150);
 
 const marketOrders = shallowRef<MarketOrdersResponse>(createEmptyMarketOrders());
-const itemGroups = shallowRef<ItemGroup[]>([]);
-const itemOptionByKey = shallowRef(new Map<string, PreparedItemOption>());
-const itemTagByKey = shallowRef(new Map<string, string>());
+const catalog = computed(() => marketCatalog(itemOptions.value?.items_grouped ?? {}));
+const itemOptionByKey = computed(() => catalog.value.options);
 const openGroupTags = ref<string[]>([]);
 
 watch(
@@ -126,122 +124,54 @@ watch(
   { immediate: true },
 );
 
-watch(
-  itemOptions,
-  (response) => {
-    if (!response) {
-      itemGroups.value = [];
-      itemOptionByKey.value = new Map();
-      itemTagByKey.value = new Map();
-      return;
-    }
-
-    const groups: ItemGroup[] = [];
-    const options = new Map<string, PreparedItemOption>();
-    const tagsByKey = new Map<string, string>();
-
-    for (const defaultTag in response.items_grouped) {
-      const rawItems = response.items_grouped[defaultTag];
-      if (!Array.isArray(rawItems) || rawItems.length === 0) {
-        continue;
-      }
-
-      const normalizedItems: PreparedItemOption[] = [];
-
-      for (const rawItem of rawItems) {
-        const normalizedItem = {
-          ...rawItem,
-          tag: rawItem.tag || defaultTag,
-          searchLabel: rawItem.label.toLowerCase(),
-        } satisfies PreparedItemOption;
-
-        normalizedItems.push(normalizedItem);
-        options.set(normalizedItem.key, normalizedItem);
-        tagsByKey.set(normalizedItem.key, `group:${normalizedItem.tag || defaultTag || "Other"}`);
-      }
-
-      normalizedItems.sort((a, b) => {
-        if (a.tier !== b.tier) {
-          return a.tier - b.tier;
-        }
-
-        if (a.rarity !== b.rarity) {
-          return raritySort(a.rarity, b.rarity);
-        }
-
-        return a.label.localeCompare(b.label);
-      });
-
-      groups.push({ tag: defaultTag || "Other", items: normalizedItems });
-    }
-
-    groups.sort((a, b) => a.tag.localeCompare(b.tag));
-
-    itemGroups.value = groups;
-    itemOptionByKey.value = options;
-    itemTagByKey.value = tagsByKey;
-  },
-  { immediate: true },
-);
-
-const getOrderCounts = (key: string) => {
-  return marketStatsData.value?.order_counts[key];
-};
+// Existing favorites may point to any rarity of a family.
+const favoriteKeys = computed(() => new Set(starredKeys.value));
+const treeKey = (key: string) => catalog.value.familyByKey.get(key)?.key ?? key;
+const starredTreeKeys = computed(() => new Set(starredKeys.value.map(treeKey)));
 
 const treeItems = computed(() => {
-  if (!itemGroups.value.length) {
-    return [] as MarketTreeGroupNode[];
-  }
-
   const starredGroups: MarketTreeGroupNode[] = [];
   const starredItems: MarketTreeItemNode[] = [];
   const grouped: MarketTreeGroupNode[] = [];
   const term = search.value.trim().toLowerCase();
+  const counts = marketStatsData.value?.order_counts;
+  const favorites = favoriteKeys.value;
   const hasBuyFilter = filterHasBuyOrders.value;
   const hasSellFilter = filterHasSellOrders.value;
 
-  for (const group of itemGroups.value) {
+  // Closed groups only show a count. Avoid building thousands of item nodes
+  // and handlers until the user expands a group or narrows the catalog.
+  const unfiltered = !term && !hasBuyFilter && !hasSellFilter && !favorites.size;
+  const open = new Set(openGroupTags.value);
+  for (const group of catalog.value.groups) {
     const filteredItems: MarketTreeItemNode[] = [];
     const matchesGroup = group.tag.toLowerCase().includes(term);
 
-    for (const option of group.items) {
-      const stats = getOrderCounts(option.key);
-      const matchesSearch = matchesGroup || option.searchLabel.includes(term);
-
-      if (!matchesSearch) {
-        continue;
-      }
-
-      if (hasBuyFilter || hasSellFilter) {
-        const hasBuy = Number(stats?.buy ?? 0) > 0;
-        const hasSell = Number(stats?.sell ?? 0) > 0;
-
-        if (hasBuyFilter && hasSellFilter) {
-          if (!hasBuy && !hasSell) {
-            continue;
-          }
-        } else if (hasBuyFilter) {
-          if (!hasBuy) {
-            continue;
-          }
-        } else if (!hasSell) {
-          continue;
-        }
-      }
+    const collapsed = unfiltered && !open.has(`group:${group.tag}`);
+    for (const family of collapsed ? [] : group.families) {
+      const match = marketMatch(
+        family,
+        matchesGroup ? "" : term,
+        hasBuyFilter,
+        hasSellFilter,
+        counts,
+        favorites,
+      );
+      if (!match) continue;
 
       const itemNode: MarketTreeItemNode = {
         kind: "item",
-        key: option.key,
-        label: option.name,
-        option,
-        stats,
+        key: family.key,
+        label: match.option.name,
+        ...match,
         onSelect: (event: Event) => {
           event.preventDefault();
-          toggleItem(option.key);
+          const selected = selectedFamilies.value.has(family.key);
+          setRarities(family, selected ? [] : [match.option.key]);
         },
       };
 
-      if (starredKeys.value.includes(option.key)) {
+      if (isStarred(family.key)) {
         starredItems.push(itemNode);
         continue;
       }
@@ -249,18 +179,19 @@ const treeItems = computed(() => {
       filteredItems.push(itemNode);
     }
 
-    if (filteredItems.length) {
+    const count = collapsed ? group.families.length : filteredItems.length;
+    if (count) {
       const groupNode: MarketTreeGroupNode = {
         kind: "group",
         key: `group:${group.tag}`,
         label: group.tag === "?" ? "Uncategorized" : group.tag,
-        count: filteredItems.length,
+        count,
         tag: group.tag,
         children: filteredItems,
         onSelect: (event: Event) => event.preventDefault(),
       };
 
-      if (starredKeys.value.includes(groupNode.key)) {
+      if (isStarred(groupNode.key)) {
         starredGroups.push(groupNode);
         continue;
       }
@@ -325,57 +256,69 @@ function viewSalesItem(key: string) {
   window.scrollTo({ top: 0 });
 }
 
-function summarizeOrders(orders: AuctionListingState[] = []) {
-  if (!orders.length) return { count: 0, price: "—" };
-  const prices = orders.map((order) => order.price_threshold);
-  const low = Math.min(...prices);
-  const high = Math.max(...prices);
+function summarizeOrders(key: string, side: "buy" | "sell") {
+  // The catalog already has the ranges, even before the full order book arrives.
+  const stats = marketStatsData.value?.order_counts[key];
+  const orders = marketOrders.value[`${side}_orders`][key] ?? [];
+  const prices =
+    ordersStatus.value === "success" ? orders.map((order) => order.price_threshold) : null;
+  const count = prices ? prices.length : Number(stats?.[side] ?? 0);
+  const low = prices ? Math.min(...prices) : stats?.[`${side}_price_lowest`];
+  const high = prices ? Math.max(...prices) : stats?.[`${side}_price_highest`];
+  if (!count || low == null || high == null) return { count, price: "—" };
   return {
-    count: orders.length,
+    count,
     price:
       low === high ? low.toLocaleString() : `${low.toLocaleString()} – ${high.toLocaleString()}`,
   };
 }
 
+const selectedFamilies = computed(() => {
+  const selected = new Map<string, { family: MarketFamily; keys: string[] }>();
+  for (const key of selectedItemKeys.value) {
+    const family = catalog.value.familyByKey.get(key);
+    if (!family) continue;
+    const entry = selected.get(family.key);
+    if (entry) entry.keys.push(key);
+    else selected.set(family.key, { family, keys: [key] });
+  }
+  return selected;
+});
+
 const selectedItems = computed(() =>
-  selectedItemKeys.value.flatMap((key) => {
-    const item = itemOptionByKey.value.get(key);
-    if (!item) return [];
-    return [
-      {
+  [...selectedFamilies.value.values()].map(({ family, keys }) => {
+    const items = family.variants
+      .filter((item) => keys.includes(item.key))
+      .map((item) => ({
         ...item,
-        Sell: summarizeOrders(marketOrders.value.sell_orders[key]),
-        Buy: summarizeOrders(marketOrders.value.buy_orders[key]),
-      },
-    ];
+        Sell: summarizeOrders(item.key, "sell"),
+        Buy: summarizeOrders(item.key, "buy"),
+      }));
+    return { family, items, option: items[0]!, keys };
   }),
 );
 
-const selectedTreeItems = computed<MarketTreeItemNode[]>(() =>
-  selectedItems.value.map((option) => ({
-    kind: "item",
-    key: option.key,
-    label: option.name,
-    option,
-  })),
-);
+const selectedTreeItems = computed(() => {
+  const selected = selectedFamilies.value;
+  if (!selected.size) return [];
+  return treeItems.value.flatMap((group) => group.children.filter((item) => selected.has(item.key)));
+});
+
+function setRarities(family: MarketFamily, keys: string[]) {
+  const current = selectedItemKeys.value;
+  const index = current.findIndex((key) => treeKey(key) === family.key);
+  const next = current.filter((key) => treeKey(key) !== family.key);
+  next.splice(index < 0 ? next.length : index, 0, ...keys);
+  selectedItemKeys.value = next;
+}
 
 watch(
-  [selectedItemKeys, itemTagByKey],
-  ([keys]) => {
-    if (!keys.length) {
-      return;
-    }
-
+  selectedFamilies,
+  (families) => {
     const nextTags = new Set(openGroupTags.value);
-
-    for (const key of keys) {
-      const tag = starredKeys.value.includes(key) ? "group:Star" : itemTagByKey.value.get(key);
-      if (tag) {
-        nextTags.add(tag);
-      }
+    for (const { family } of families.values()) {
+      nextTags.add(isStarred(family.key) ? "group:Star" : `group:${family.tag}`);
     }
-
     if (nextTags.size !== openGroupTags.value.length) {
       openGroupTags.value = [...nextTags];
     }
@@ -414,7 +357,7 @@ const upsertOrder = (book: keyof MarketOrdersResponse, message: AuctionListingSt
       sell_amount_highest: null,
     };
   } else {
-    const index = orderBook[key].findIndex((order) => order.entity_id === message.entity_id);
+    const index = orderBook[key].findIndex((order) => String(order.entity_id) === String(message.entity_id));
 
     if (index > -1) {
       orderBook[key][index] = message;
@@ -459,7 +402,7 @@ const removeOrder = (book: keyof MarketOrdersResponse, message: AuctionListingSt
     return;
   }
 
-  const index = orderBook[key].findIndex((order) => order.entity_id === message.entity_id);
+  const index = orderBook[key].findIndex((order) => String(order.entity_id) === String(message.entity_id));
 
   if (index > -1) {
     orderBook[key].splice(index, 1);
@@ -589,26 +532,20 @@ const { data: claimNames } = useActiveFetchMsPack<Record<string, ClaimSummary>>(
   () => `/claims/names`,
 );
 
-const toggleItem = (key: string) => {
-  if (selectedItemKeys.value.includes(key)) {
-    selectedItemKeys.value = selectedItemKeys.value.filter((value) => value !== key);
-    return;
-  }
+function isStarred(key: string) {
+  return starredTreeKeys.value.has(key);
+}
 
-  selectedItemKeys.value = [...selectedItemKeys.value, key];
-};
-
-const isStarred = (key: string) => {
-  return starredKeys.value.includes(key);
-};
-
-const toggleStar = (key: string) => {
+const toggleStar = (item: MarketTreeNode) => {
+  const key = item.key;
   if (isStarred(key)) {
-    starredKeys.value = starredKeys.value.filter((value) => value !== key);
+    starredKeys.value = starredKeys.value.filter((value) => treeKey(value) !== key);
     return;
   }
 
-  starredKeys.value = [...starredKeys.value, key];
+  const preferredKey =
+    item.kind === "item" ? (selectedFamilies.value.get(key)?.keys[0] ?? item.option.key) : key;
+  starredKeys.value = [...starredKeys.value, preferredKey];
 };
 
 const handleTreeExpanded = (keys: string[]) => {
@@ -764,14 +701,17 @@ useSeoMeta({
               </template>
               <template v-else>
                 <BitcraftInventoryImg
-                  :key="item.key"
+                  :key="item.option.key"
                   :item="item.option"
                   :width="28"
                   :height="28"
                   class="size-7 shrink-0"
                   aria-hidden="true"
                 />
-                <span class="min-w-0 flex-1" :title="item.option.label">
+                <span
+                  class="min-w-0 flex-1"
+                  :title="item.rarityCount > 1 ? item.label : item.option.label"
+                >
                   <span class="block truncate font-medium">{{ item.label }}</span>
                   <span
                     class="flex items-center gap-1.5 text-xs text-muted whitespace-nowrap overflow-hidden"
@@ -779,15 +719,20 @@ useSeoMeta({
                     <span v-if="item.option.tier > 0" :class="tierToTextClass(item.option.tier)"
                       >T{{ item.option.tier }}</span
                     >
+                    <span v-if="item.rarityCount > 1"
+                      ><template v-if="item.option.tier > 0">· </template
+                      >{{ item.rarityCount }} rarities</span
+                    >
                     <span
+                      v-else
                       :class="
                         item.option.rarity !== 'Common' && rarityToTextClass(item.option.rarity)
                       "
                       >{{ item.option.rarity }}</span
                     >
-                    <span v-if="item.stats?.total"
-                      >· {{ item.stats.total.toLocaleString() }}
-                      {{ Number(item.stats.total) === 1 ? "order" : "orders" }}</span
+                    <span v-if="item.total"
+                      >· {{ item.total.toLocaleString() }}
+                      {{ item.total === 1 ? "order" : "orders" }}</span
                     >
                   </span>
                 </span>
@@ -806,7 +751,7 @@ useSeoMeta({
                 :icon="isStarred(item.key) ? 'i-mdi-star' : 'i-lucide-star'"
                 :aria-label="`${isStarred(item.key) ? 'Unstar' : 'Star'} ${item.label}`"
                 :aria-pressed="isStarred(item.key)"
-                @click.stop="toggleStar(item.key)"
+                @click.stop="toggleStar(item)"
               />
             </template>
           </UTree>
@@ -824,7 +769,7 @@ useSeoMeta({
           <UCard variant="subtle" :ui="{ body: 'p-3 sm:p-4' }">
             <div class="mb-2 flex items-center justify-between">
               <h2 class="font-semibold text-highlighted">
-                Selected items · {{ selectedItemKeys.length }}
+                Selected items · {{ selectedItems.length }}
               </h2>
               <UButton
                 size="sm"
@@ -837,39 +782,33 @@ useSeoMeta({
             </div>
             <div class="divide-y divide-default">
               <div
-                v-for="item in selectedItems"
-                :key="item.key"
-                class="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2 py-2 sm:grid-cols-[minmax(0,1fr)_auto_auto] sm:gap-4"
+                v-for="{ family, items, option, keys } in selectedItems"
+                :key="family.key"
+                class="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2 py-2"
+                :class="{
+                  'sm:grid-cols-[minmax(0,1fr)_56%_auto] sm:gap-4': family.variants.length === 1,
+                }"
               >
                 <div class="flex min-w-0 items-center gap-2">
                   <BitcraftInventoryImg
-                    :item="item"
+                    :key="option.key"
+                    :item="option"
                     :width="32"
                     :height="32"
                     class="size-8 shrink-0"
                     aria-hidden="true"
                   />
                   <div class="min-w-0">
-                    <p class="truncate text-sm font-semibold text-highlighted" :title="item.name">
-                      {{ item.name }}
+                    <p class="truncate text-sm font-semibold text-highlighted" :title="option.name">
+                      {{ option.name }}
                     </p>
                     <p class="text-xs text-muted">
-                      <template v-if="item.tier > 0">T{{ item.tier }} · </template>{{ item.rarity }}
-                    </p>
-                  </div>
-                </div>
-                <div
-                  v-if="ordersStatus === 'success'"
-                  class="col-span-2 grid grid-cols-2 gap-4 text-xs tabular-nums sm:col-span-1 sm:gap-6"
-                >
-                  <div v-for="side in ['Sell', 'Buy'] as const" :key="side" class="sm:min-w-36">
-                    <p class="font-medium" :class="side === 'Sell' ? 'text-warning' : 'text-info'">
-                      {{ side }} · {{ item[side].count.toLocaleString() }}
-                      {{ item[side].count === 1 ? "order" : "orders" }}
-                    </p>
-                    <p class="text-sm text-highlighted">
-                      {{ item[side].price }}
-                      <span v-if="item[side].count" class="text-xs text-muted">coins / unit</span>
+                      <template v-if="option.tier > 0">T{{ option.tier }} · </template>
+                      {{
+                        family.variants.length > 1
+                          ? `${family.variants.length} rarities`
+                          : option.rarity
+                      }}
                     </p>
                   </div>
                 </div>
@@ -878,28 +817,85 @@ useSeoMeta({
                   variant="ghost"
                   size="sm"
                   icon="i-lucide-x"
-                  class="col-start-2 row-start-1 sm:col-auto sm:row-auto"
-                  :aria-label="`Remove ${item.name}`"
-                  @click="toggleItem(item.key)"
+                  class="col-start-2 row-start-1"
+                  :class="{ 'sm:col-start-3': family.variants.length === 1 }"
+                  :aria-label="`Remove ${option.name}`"
+                  @click="setRarities(family, [])"
                 />
+                <BitcraftMarketRarityPicker
+                  v-if="family.variants.length > 1"
+                  class="col-span-full"
+                  :variants="family.variants"
+                  :selected="keys"
+                  :counts="marketStatsData?.order_counts"
+                  @change="setRarities(family, $event)"
+                />
+                <BitcraftMarketResize
+                  class="col-span-full min-w-0 text-xs tabular-nums"
+                  :class="{
+                    'sm:col-start-2 sm:col-end-3 sm:row-start-1': family.variants.length === 1,
+                  }"
+                >
+                  <div
+                    v-for="item in items"
+                    :key="item.key"
+                    class="grid grid-cols-2 items-start gap-x-4 not-first:mt-2 sm:gap-x-6"
+                    :class="{
+                      'sm:grid-cols-[6rem_minmax(0,1fr)_minmax(0,1fr)]': family.variants.length > 1,
+                    }"
+                  >
+                    <p
+                      v-if="family.variants.length > 1"
+                      class="col-span-2 font-semibold sm:col-span-1 sm:self-center"
+                    >
+                      {{ item.rarity }}
+                    </p>
+                    <div
+                      v-for="side in ['Sell', 'Buy'] as const"
+                      :key="`${side}:${item[side].price}`"
+                      class="market-range min-w-0"
+                    >
+                      <p
+                        class="font-medium"
+                        :class="side === 'Sell' ? 'text-warning' : 'text-info'"
+                      >
+                        {{ side }} · {{ item[side].count.toLocaleString() }}
+                        {{ item[side].count === 1 ? "order" : "orders" }}
+                      </p>
+                      <p class="text-sm text-highlighted">
+                        {{ item[side].price }}
+                        <span v-if="item[side].count" class="text-xs whitespace-nowrap text-muted"
+                          >coins / unit</span
+                        >
+                      </p>
+                    </div>
+                  </div>
+                </BitcraftMarketResize>
               </div>
             </div>
           </UCard>
-          <UProgress v-if="showPending" color="neutral" aria-label="Loading orders" />
           <p v-if="ordersError" role="alert" class="text-sm text-muted">
             Could not load open orders.
           </p>
-          <div v-else-if="ordersStatus === 'success'" class="grid gap-4 xl:grid-cols-2">
-            <BitcraftMarketOrderBook
-              v-for="side in ['Sell', 'Buy'] as const"
-              :key="side"
-              :side="side"
-              :orders="side === 'Sell' ? sellOrders : buyOrders"
-              :options="itemOptionByKey"
-              :claims="claimNames"
-              :selected-keys="selectedItemKeys"
+          <BitcraftMarketResize v-else class="relative min-h-28" :aria-busy="selectedOrdersPending">
+            <UProgress
+              v-if="showPending"
+              class="absolute inset-x-0 top-0"
+              color="neutral"
+              aria-label="Loading orders"
             />
-          </div>
+            <div v-if="ordersStatus === 'success'" class="grid gap-4 xl:grid-cols-2">
+              <LazyBitcraftMarketOrderBook
+                v-for="side in ['Sell', 'Buy'] as const"
+                :key="side"
+                :side="side"
+                :orders="side === 'Sell' ? sellOrders : buyOrders"
+                :options="itemOptionByKey"
+                :claims="claimNames"
+                :selected-keys="selectedItemKeys"
+              />
+            </div>
+          </BitcraftMarketResize>
         </template>
 
         <BitcraftMarketSalesHistory
@@ -911,3 +907,18 @@ useSeoMeta({
     </div>
   </UContainer>
 </template>
+
+<style scoped>
+@media (prefers-reduced-motion: no-preference) {
+  .market-range {
+    animation: market-range-in 150ms ease-out;
+  }
+}
+
+@keyframes market-range-in {
+  from {
+    opacity: 0.4;
+    transform: translateY(2px);
+  }
+}
+</style>

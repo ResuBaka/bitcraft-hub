@@ -17,6 +17,7 @@ const corner = useStorage<SnapPosition>("back-to-top-corner", "bottom-right", un
   initOnMounted: true,
 });
 const { y } = useWindowScroll();
+const pastThreshold = computed(() => y.value > 300);
 const { width, height } = useWindowSize();
 const drag = ref<{
   pointerId: number;
@@ -142,7 +143,7 @@ function moveWithKeyboard(event: KeyboardEvent) {
 <template>
   <Transition name="back-to-top">
     <button
-      v-if="y > 300 || drag"
+      v-if="pastThreshold || drag"
       type="button"
       aria-label="Back to top"
       title="Back to top. Drag to a corner or the center of an edge, or use Alt + arrow keys to reposition."

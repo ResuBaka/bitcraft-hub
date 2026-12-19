@@ -2,12 +2,22 @@
 import { useDelayedPending } from "~/utils";
 import type { BuildingDescriptionsResponse } from "~/types/BuildingDescriptionsResponse";
 
+function buildingCards({ buildings, total }: BuildingDescriptionsResponse) {
+  return {
+    total,
+    buildings: buildings.map(({ id, name, description, count, icon_asset_name, functions }) =>
+      ({ id, name, description, count, icon_asset_name, functions }),
+    ),
+  };
+}
+
 const perPage = 30;
 const { page, search, searchTerm } = useCatalogControls();
-const { data, pending } = await useLazyFetchMsPack<BuildingDescriptionsResponse>(
+const { data, pending } = await useLazyFetchMsPack<BuildingDescriptionsResponse, ReturnType<typeof buildingCards>>(
   "/api/bitcraft/desc/buildings",
   {
     key: "catalog:buildings",
+    transform: buildingCards,
     query: computed(() => ({ page: page.value, per_page: perPage, search: searchTerm.value })),
   },
 );

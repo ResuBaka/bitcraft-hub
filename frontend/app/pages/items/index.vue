@@ -182,7 +182,14 @@ useSeoMeta({
             placeholder="Search items"
             variant="outline"
           />
-          <USelect v-model="tag" :items="tagOptions" placeholder="All tags" variant="outline" />
+          <USelectMenu
+            v-model="tag"
+            :items="tagOptions"
+            value-key="value"
+            placeholder="All tags"
+            aria-label="Filter by tag"
+            virtualize
+          />
           <USelect v-model="tier" :items="tierOptions" placeholder="All tiers" variant="outline" />
         </div>
       </div>

@@ -3,6 +3,7 @@ import { useIntervalFn, watchDebounced } from "@vueuse/core";
 import { registerWebsocketMessageHandler } from "~/composables/websocket";
 import type { PlayerActivitySnapshot } from "~/types/PlayerActivitySnapshot";
 import { ActivityLinger, currentPlayerActivity } from "~/utils/playerActivity";
+import { regionUnavailable } from "~/utils/regionStatus";
 import { SnapshotRevision } from "~/utils/snapshotRevision";
 import { hasSubscribedTopic } from "~/utils/websocketTopicRegistry";
 
@@ -18,11 +19,18 @@ export function useOverviewActivity(playerId: string) {
   const requestRevisions = new WeakMap<object, number>();
   let responseRevision = revisions.capture();
   const snapshot = shallowRef<PlayerActivitySnapshot | null>(null);
+  const unavailable = computed(() =>
+    regionUnavailable(websocket.regionStatus, snapshot.value?.region),
+  );
+  const awaitingSnapshot = ref(false);
+  const stale = computed(() => unavailable.value || awaitingSnapshot.value);
   const signedIn = ref<boolean | null>(null);
   const clock = ref(Date.now());
   const serverOffset = ref(0);
   function applySnapshot(value: PlayerActivitySnapshot) {
     if (value.player_id !== playerId) return;
+    if (snapshot.value && unavailable.value && snapshot.value.region === value.region) return;
+    if (!regionUnavailable(websocket.regionStatus, value.region)) awaitingSnapshot.value = false;
     clock.value = Date.now();
     const serverTime = Number(value.server_time_ms);
     serverOffset.value = Number.isFinite(serverTime) ? serverTime - clock.value : 0;
@@ -68,7 +76,7 @@ export function useOverviewActivity(playerId: string) {
     { immediate: true },
   );
   useIntervalFn(() => {
-    clock.value = Date.now();
+    if (!stale.value) clock.value = Date.now();
   }, 500);
 
   let dirty = false;
@@ -88,11 +96,22 @@ export function useOverviewActivity(playerId: string) {
     }
   }
   const invalidations = ref(0);
+  watch(() => websocket.regionStatus, (current, previous) => {
+    if (!snapshot.value) return;
+    const region = snapshot.value.region;
+    if (regionUnavailable(current, region) || !regionUnavailable(previous, region)) return;
+    // The browser socket can stay open across an upstream reconnect. Resume
+    // timers and alerts only after the new activity snapshot arrives.
+    awaitingSnapshot.value = true;
+    revisions.invalidate();
+    invalidations.value++;
+  }, { flush: "sync" });
   registerWebsocketMessageHandler(
     "PlayerActivityChanged",
     ["player_activity", `player_activity.${playerId}`],
     (message) => {
       if (message.player_id !== null && message.player_id !== playerId) return;
+      if (message.player_id === null && snapshot.value && unavailable.value) return;
       revisions.invalidate();
       if (message.player_id === playerId && message.activity?.player_id === playerId)
         applySnapshot(message.activity);
@@ -100,8 +119,13 @@ export function useOverviewActivity(playerId: string) {
     },
   );
   registerWebsocketMessageHandler("PlayerLocation", [`player_location.${playerId}`], (message) => {
-    if (String(message.entity_id) === playerId && snapshot.value)
-      snapshot.value = { ...snapshot.value, walking: message.location?.is_walking ?? null };
+    if (String(message.entity_id) === playerId && snapshot.value) {
+      snapshot.value = {
+        ...snapshot.value,
+        region: message.location?.region ?? snapshot.value.region,
+        walking: message.location?.is_walking ?? null,
+      };
+    }
   });
   registerWebsocketMessageHandler(
     "PlayerPresenceChanged",
@@ -136,5 +160,5 @@ export function useOverviewActivity(playerId: string) {
   }
   onMounted(() => document.addEventListener("visibilitychange", onVisibilityChange));
   onBeforeUnmount(() => document.removeEventListener("visibilitychange", onVisibilityChange));
-  return { snapshot, signedIn, clock, raw, current, pending, error, refreshActivity };
+  return { snapshot, signedIn, stale, unavailable, clock, raw, current, pending, error, refreshActivity };
 }

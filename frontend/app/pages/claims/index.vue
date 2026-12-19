@@ -1,14 +1,16 @@
 <script setup lang="ts">
+import { claimCards, type ClaimCards } from "~/utils/claimCards";
 import { useDelayedPending } from "~/utils";
 import type { ClaimResponse } from "~/types/ClaimResponse";
 
 const perPage = 20;
 const { page, search, searchTerm, filter } = useCatalogControls();
 const showEmptySupplies = filter("ses", (value) => value === "true", (value) => value ? "true" : undefined);
-const { data: claims, pending } = await useLazyFetchMsPack<ClaimResponse>(
+const { data: claims, pending } = await useLazyFetchMsPack<ClaimResponse, ClaimCards>(
   "/api/bitcraft/claims",
   {
     key: "catalog:claims",
+    transform: claimCards,
     query: computed(() => ({
       page: page.value,
       per_page: perPage,
@@ -63,7 +65,12 @@ useSeoMeta({
       </div>
 
       <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5">
-        <bitcraft-card-claim v-for="claim in currentClaims" :key="claim.entity_id" :claim="claim" />
+        <LazyBitcraftCardClaim
+          v-for="claim in currentClaims"
+          :key="claim.entity_id"
+          :claim="claim"
+          hydrate-on-visible
+        />
       </div>
     </div>
   </UContainer>

@@ -1,6 +1,4 @@
 <script setup lang="ts">
-import { watchThrottled } from "@vueuse/shared";
-import type { ClaimResponse } from "~/types/ClaimResponse";
 
 const emit = defineEmits({
   search_changed(payload: string) {
@@ -16,46 +14,9 @@ const claim = ref<string>("");
 const claim_id = ref<string | null>(null);
 const router = useRouter();
 
-const {
-  data: claimData,
-  pending,
-  refresh: refreshClaim,
-} = await useLazyFetchMsPack<ClaimResponse>(
-  () => {
-    return `/api/bitcraft/claims`;
-  },
-  {
-    onRequest: ({ options }) => {
-      options.query = options.query || {};
-
-      if (claim.value) {
-        options.query.search = claim.value;
-      }
-      options.query.per_page = 20;
-
-      if (Object.keys(options.query).length >= 2) {
-        const query = { claim: claim.value };
-        router.push({ query });
-      } else if (options.query.page <= 1) {
-        router.push({});
-      }
-    },
-  },
-);
-
-watchThrottled(
-  () => [claim.value],
-  () => {
-    refreshClaim();
-  },
-  { throttle: 50 },
-);
-
-const claimOptions = computed(() => {
-  return (claimData.value?.claims ?? []).map((item) => ({
-    label: item.name,
-    value: item.entity_id.toString(),
-  }));
+const { open, term, pending, options: claimOptions } = useDirectoryOptions("claims", claim);
+watch(term, (value) => {
+  if (value) void router.push({ query: { claim: value } });
 });
 
 watch(claim, (value) => {
@@ -72,7 +33,8 @@ watch(claim_id, (value) => {
 </script>
 
 <template>
-  <UInputMenu
+  <UInputMenu open-on-click
+    v-model:open="open"
     v-model="claim_id"
     v-model:search-term="claim"
     :items="claimOptions"

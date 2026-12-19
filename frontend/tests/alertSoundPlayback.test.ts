@@ -110,6 +110,55 @@ test("autoplay rejection can be retried once without another alert event", async
   expect(played).toEqual(["a"]);
 });
 
+test("a gesture unlocks the same element for later alerts without replaying or interrupting them", async () => {
+  let gesture = true;
+  let elements = 0;
+  const played: string[] = [];
+  const playback = createAlertSoundPlayback({
+    volume: () => 70,
+    allowed: () => true,
+    sound: () => "alert.wav",
+    notice: (message) => {
+      throw new Error(message);
+    },
+    createAudio() {
+      elements++;
+      let permitted = false;
+      const media = {
+        src: "",
+        async play() {
+          permitted ||= gesture;
+          if (!permitted) throw new DOMException("Click required", "NotAllowedError");
+          played.push(media.src);
+        },
+      };
+      return media as HTMLAudioElement;
+    },
+  });
+  playback.unlock();
+  await Promise.resolve();
+  gesture = false;
+  playback.unlock();
+  playback.enqueue("a", "low-health");
+  playback.unlock();
+  expect(elements).toBe(1);
+  expect(played).toEqual([expect.stringContaining("data:audio/wav"), "alert.wav"]);
+});
+
+test("a gesture retries a blocked alert directly, but respects a muted queue", async () => {
+  const { playback, played, state } = fixture();
+  state.blocked = true;
+  playback.enqueue("a", "low-health");
+  await Promise.resolve();
+  state.blocked = false;
+  state.volume = 0;
+  playback.unlock();
+  expect(played).toEqual([]);
+  state.volume = 60;
+  playback.unlock();
+  expect(played).toEqual(["a"]);
+});
+
 test("settings test uses the same player as live alerts; leaving drops pending audio", () => {
   const { playback, audio, played } = fixture();
   playback.test();

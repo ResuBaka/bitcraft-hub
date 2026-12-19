@@ -1,6 +1,4 @@
 <script setup lang="ts">
-import { watchThrottled } from "@vueuse/shared";
-import type { PlayersResponse } from "~/types/PlayersResponse";
 
 const player = ref<string>("");
 const player_id = ref<string | null>(null);
@@ -17,46 +15,9 @@ const emit = defineEmits({
   },
 });
 
-const {
-  data: playerData,
-  pending,
-  refresh: refreshPlayer,
-} = await useLazyFetchMsPack<PlayersResponse>(
-  () => {
-    return `/api/bitcraft/players`;
-  },
-  {
-    onRequest: ({ options }) => {
-      options.query = options.query || {};
-
-      if (player.value) {
-        options.query.search = player.value;
-      }
-      options.query.per_page = 20;
-
-      if (Object.keys(options.query).length >= 2) {
-        const query = { player: player.value };
-        router.push({ query });
-      } else if (options.query.page <= 1) {
-        router.push({});
-      }
-    },
-  },
-);
-
-watchThrottled(
-  () => [player.value],
-  () => {
-    refreshPlayer();
-  },
-  { throttle: 50 },
-);
-
-const playerOptions = computed(() => {
-  return (playerData.value?.players ?? []).map((item) => ({
-    label: item.username,
-    value: item.entity_id.toString(),
-  }));
+const { open, term, pending, options: playerOptions } = useDirectoryOptions("players", player);
+watch(term, (value) => {
+  if (value) void router.push({ query: { player: value } });
 });
 
 watch(player, (value) => {
@@ -73,7 +34,8 @@ watch(player_id, (value) => {
 </script>
 
 <template>
-  <UInputMenu
+  <UInputMenu open-on-click
+    v-model:open="open"
     v-model="player_id"
     v-model:search-term="player"
     :items="playerOptions"

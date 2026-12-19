@@ -953,7 +953,7 @@ function describe(change: PlanChange) {
               >
             </p>
             <UCheckbox v-model="erase" label="Erase selected type" />
-            <ClaimPlannerPlacementPicker
+            <LazyClaimPlannerPlacementPicker
               v-if="field === 'tile' && !erase"
               v-model="tile"
               kind="paving"
@@ -962,7 +962,7 @@ function describe(change: PlanChange) {
               @pick="returnToBoard"
             />
             <template v-if="field === 'building' && !erase">
-              <ClaimPlannerPlacementPicker
+              <LazyClaimPlannerPlacementPicker
                 v-model="buildingChoice"
                 kind="building"
                 label="Player-buildable building"
@@ -1276,9 +1276,9 @@ function describe(change: PlanChange) {
               @submit.prevent="attach"
             >
               <strong>Import a claim layer</strong>
-              <ClaimPlannerClaimPicker v-model="selectedClaim" />
+              <LazyClaimPlannerClaimPicker v-model="selectedClaim" />
               <UCheckbox v-model="track" label="Track live layout (read-only)" />
-              <ClaimPlannerImportLayers v-if="!track" v-model="separateLayers" />
+              <LazyClaimPlannerImportLayers v-if="!track" v-model="separateLayers" />
               <UButton
                 type="submit"
                 :disabled="locked || !selectedClaim || attaching"
@@ -1374,7 +1374,7 @@ function describe(change: PlanChange) {
               <code class="block select-all break-all py-2">{{ editCode }}</code>
               Send this code separately to people with an edit link.
             </details>
-            <ClaimPlannerSharing
+            <LazyClaimPlannerSharing
               v-if="role && !needsEditCode"
               :id="id"
               :role="role"

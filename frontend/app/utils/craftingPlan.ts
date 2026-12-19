@@ -5,6 +5,16 @@ import type { ItemType } from "../types/ItemType";
 import { resolveDropOutcomes } from "./dropEstimates";
 import type { ExperienceStackF32 } from "../types/ExperienceStackF32";
 
+export type RecipeMetadata = Omit<RecipesAllResponse, "recipes">;
+export type CraftingCatalog = RecipeMetadata & { graph: CraftingGraph };
+
+// Normalize at the fetch boundary so the page keeps the graph, not the
+// thousands of original recipe rows and their unused requirements as well.
+export function buildCraftingCatalog(data: RecipesAllResponse): CraftingCatalog {
+  const { item_desc, cargo_desc, item_list_desc } = data;
+  return { item_desc, cargo_desc, item_list_desc, graph: buildCraftingGraph(data) };
+}
+
 export type ResourceEffort = Record<string, number>;
 export type InventoryQuantities = Record<ItemType, Record<number, number>>;
 export const itemKey = (type: ItemType, id: number) => `${type}:${id}`;
@@ -109,7 +119,11 @@ export function buildCraftingGraph(data: RecipesAllResponse): CraftingGraph {
           : "craft",
     };
     recipes.set(recipe.id, recipe);
-    const outcomes = new Map(
+    // A single, direct stack has a guaranteed yield. Only lists and multiple
+    // outputs need probability expansion and merging of repeated items.
+    const single = recipe.outputs.length === 1 ? recipe.outputs[0] : undefined;
+    const direct = single && (single.item_type !== "Item" || !data.item_desc[single.item_id]?.item_list_id);
+    const outcomes = direct ? undefined : new Map(
       resolveDropOutcomes(recipe.outputs, data).outcomes.map((output) => [
         itemKey(output.type, output.id),
         output,
@@ -127,7 +141,7 @@ export function buildCraftingGraph(data: RecipesAllResponse): CraftingGraph {
       const item = getItem(stack.item_type, stack.item_id);
       const key = `${recipe.id}:${stack.quantity}`;
       if (!item.recipes.some((output) => output.recipeId === recipe.id)) {
-        const outcome = outcomes.get(itemKey(stack.item_type, stack.item_id));
+        const outcome = outcomes?.get(itemKey(stack.item_type, stack.item_id));
         const expectedQuantity = outcome?.expectedQuantity ?? stack.quantity;
         const edge: RecipeOutput = {
           key,
@@ -194,7 +208,7 @@ export function buildCraftingGraph(data: RecipesAllResponse): CraftingGraph {
     }
   }
   for (let i = 0; i < queue.length; i++) {
-    for (const { output, inputs } of dependents.get(queue[i]) ?? []) {
+    for (const { output, inputs } of dependents.get(queue[i]!) ?? []) {
       update(output, 1 + Math.max(0, ...inputs.map((input) => input.rank)));
     }
   }
@@ -243,14 +257,14 @@ export function buildCraftingGraph(data: RecipesAllResponse): CraftingGraph {
 
 export function buildExtractionEffort(
   recipes: readonly ExtractionRecipeResponse[],
-  data: RecipesAllResponse | undefined,
+  data: RecipeMetadata | undefined,
 ): ResourceEffort {
   return buildExtractionSources(recipes, data).effort;
 }
 
 export function buildExtractionSources(
   recipes: readonly ExtractionRecipeResponse[],
-  data: RecipesAllResponse | undefined,
+  data: RecipeMetadata | undefined,
 ): { effort: ResourceEffort; experience: Record<string, number | null> } {
   const best: ResourceEffort = {};
   const experience: Record<string, number | null> = {};
@@ -553,7 +567,7 @@ export function buildCraftingPlan(
       );
     ancestors.add(key);
     for (let i = 0; i < recipe.ingredients.length; i++) {
-      const input = recipe.ingredients[i];
+      const input = recipe.ingredients[i]!;
       const child = visit(
         input.item_type,
         input.item_id,
@@ -578,7 +592,7 @@ export function buildCraftingPlan(
   // Round only the final aggregated shopping totals, not every rarity stage.
   for (const type of ["Item", "Cargo"] as const) {
     for (const id of Object.keys(shoppingList[type])) {
-      const value = shoppingList[type][Number(id)];
+      const value = shoppingList[type][Number(id)]!;
       const rounded = Math.round(value);
       shoppingList[type][Number(id)] =
         Math.abs(value - rounded) <= Number.EPSILON * Math.max(1, value) * 16

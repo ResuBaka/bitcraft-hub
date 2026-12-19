@@ -1,5 +1,4 @@
 import { deepMerge } from "@antfu/utils";
-import { skipHydrate } from "pinia";
 import { onMounted } from "vue";
 
 const IN_BROWSER = typeof window !== "undefined";
@@ -56,7 +55,7 @@ export const useConfigStore = defineStore("config", () => {
     if (import.meta.client) {
       const stored = localStorage.getItem("b-tool@config");
       const data = stored ? JSON.parse(stored) : {};
-      const needsRefresh = data.version === state.version;
+      const needsRefresh = data.version !== state.version;
 
       data.version = state.version;
       const newState = deepMerge(state, data);
@@ -71,8 +70,7 @@ export const useConfigStore = defineStore("config", () => {
   function save() {
     if (!IN_BROWSER) return;
 
-    console.log("SAVE", JSON.stringify(state));
-    localStorage.setItem("b-tool@config", JSON.stringify(state, null, 2));
+    localStorage.setItem("b-tool@config", JSON.stringify(state));
   }
 
   function reset() {

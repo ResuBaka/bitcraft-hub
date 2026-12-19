@@ -4,12 +4,12 @@ import type { CraftingGraph, GraphRecipe, InventoryQuantities } from "~/utils/cr
 import { itemKey } from "~/utils/craftingPlan";
 import { buildItemOperation } from "~/utils/itemOperations";
 import { estimateDrop } from "~/utils/dropEstimates";
-import type { RecipesAllResponse } from "~/types/RecipesAllResponse";
+import type { RecipeMetadata } from "~/utils/craftingPlan";
 
 const props = defineProps<{
   graph: CraftingGraph;
   recipes: readonly GraphRecipe[];
-  data: RecipesAllResponse;
+  data: RecipeMetadata;
   type: ItemType;
   id: number;
   inventory: InventoryQuantities;

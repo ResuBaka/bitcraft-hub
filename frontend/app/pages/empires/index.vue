@@ -11,7 +11,9 @@ const sortItems: { label: string; value: EmpireSort }[] = [
 const perPage = 24;
 const filtered = computed(() => {
   const term = searchTerm.value?.toLowerCase() ?? "";
-  const rows = (data.value ?? []).filter(e => `${e.name} ${e.capital_name ?? ""}`.toLowerCase().includes(term));
+  const entries = data.value ?? [];
+  if (!term && sort.value === "territory") return entries;
+  const rows = term ? entries.filter(e => `${e.name} ${e.capital_name ?? ""}`.toLowerCase().includes(term)) : entries.slice();
   if (sort.value !== "territory") rows.sort((a, b) =>
     (sort.value === "members" ? b.members - a.members : 0) || a.name.localeCompare(b.name, "en"));
   return rows;
@@ -22,7 +24,7 @@ const currentPage = computed({
 });
 const visible = computed(() => filtered.value.slice((currentPage.value - 1) * perPage, currentPage.value * perPage));
 const totalChunks = computed(() => data.value?.reduce((n, e) => n + e.chunks, 0) ?? 0);
-const fmt = (n: number) => n.toLocaleString("en-US");
+const fmt = new Intl.NumberFormat("en-US").format;
 useSeoMeta({ title: "Empires", description: "Explore BitCraft empires, their territory, citizens, and settlements." });
 </script>
 

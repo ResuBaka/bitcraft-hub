@@ -1,8 +1,7 @@
 <script setup lang="ts">
 import type { SortingState } from "@tanstack/vue-table";
 import { getPaginationRowModel, getSortedRowModel } from "@tanstack/vue-table";
-import type { ClaimDescriptionStateMember } from "~/types/ClaimDescriptionStateMember";
-import type { ItemExpended } from "~/types/ItemExpended";
+import type { ClaimPageMember, ClaimPageTool } from "~/utils/claimPageData";
 import { expToLevel, levelToColor, levelToTier } from "~/utils";
 
 const props = defineProps<{
@@ -12,15 +11,15 @@ const props = defineProps<{
   showOnlyOnlineMembers: boolean;
   memberSorting: SortingState;
   memberColumns: any[];
-  membersForTable: ({ permissions: number } & ClaimDescriptionStateMember)[];
-  allMembers: ClaimDescriptionStateMember[];
+  membersForTable: ({ permissions: number } & ClaimPageMember)[];
+  allMembers: ClaimPageMember[];
   memberSkills: readonly string[];
   memberSecondarySkills: readonly string[];
   tierToColor: Record<number, string>;
   skillToToolIndex: Record<string, number | undefined>;
   tierToBgStyle: (tier: number) => { backgroundColor: string };
-  getSkillTool: (member: ClaimDescriptionStateMember, skill: string) => ItemExpended | undefined;
-  getToolLabel: (item: ItemExpended | undefined) => string | null;
+  getSkillTool: (member: ClaimPageMember, skill: string) => ClaimPageTool | undefined;
+  getToolLabel: (item: ClaimPageTool | undefined) => string | null;
 }>();
 
 const skillMaxLevels = computed(() => {
@@ -49,7 +48,7 @@ const paginationOptions = {
   getPaginationRowModel: getPaginationRowModel(),
   autoResetPageIndex: false,
 };
-const getRowId = (member: ClaimDescriptionStateMember) => String(member.entity_id);
+const getRowId = (member: ClaimPageMember) => String(member.entity_id);
 function setMemberPage(pageIndex: number) {
   if (pagination.value.pageIndex !== pageIndex) {
     pagination.value = { ...pagination.value, pageIndex };
@@ -68,9 +67,9 @@ watch(
   },
 );
 
-const toolHint = (member: ClaimDescriptionStateMember, skill: string) => {
+const toolHint = (member: ClaimPageMember, skill: string) => {
   const xp = member.skills_ranks?.[skill];
-  if (props.skillToToolIndex[skill] === undefined || !member.inventory || xp == null) return null;
+  if (props.skillToToolIndex[skill] === undefined || !member.tools || xp == null) return null;
 
   const expectedTier = levelToTier(expToLevel(xp));
   const tool = props.getSkillTool(member, skill);

@@ -4,9 +4,9 @@ import type { InventorysResponse } from "~/types/InventorysResponse";
 
 const route = useRoute();
 
-const { data: buildingsFetch, pending: buildingPending } = useFetchMsPack<BuildingState>(() => {
+const { data: buildingsFetch, pending: buildingPending } = useFetchMsPack<BuildingState & { nickname?: string }>(() => {
   return `/buildings/${route.params.id}`;
-});
+}, { pick: ["nickname", "entity_id"] });
 
 const { data: inventoryFetch, pending: inventoryPending } = useFetchMsPack<InventorysResponse>(
   () => {
@@ -70,7 +70,7 @@ useSeoMeta({
           </div>
 
           <div v-if="inventories.length" class="grid grid-cols-1 gap-4 lg:grid-cols-2">
-            <bitcraft-inventory
+            <LazyBitcraftInventory
               v-for="inventory in inventories.slice(0, visibleCount)"
               :key="inventory.entity_id.toString()"
               :inventory="inventory"

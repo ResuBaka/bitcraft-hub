@@ -6,7 +6,7 @@ import type { ItemCargo } from "~/types/ItemCargo";
 import type { ResolvedInventory } from "~/types/ResolvedInventory";
 import type { HouseResponse } from "~/types/HouseResponse";
 import { rarityToBorderClass } from "~/utils";
-import { pocketMatchesSearch } from "~/utils/inventorySearch";
+import type { ItemSlotResolved } from "~/types/ItemSlotResolved";
 
 const AutocompleteItem = defineAsyncComponent(() => import("./autocomplete/AutocompleteItem.vue"));
 const AutocompleteUser = defineAsyncComponent(() => import("./autocomplete/AutocompleteUser.vue"));
@@ -20,9 +20,35 @@ const props = defineProps<{
   house?: HouseResponse;
 }>();
 
-const visiblePockets = computed(() =>
-  props.inventory.pockets.filter((pocket) => pocketMatchesSearch(pocket, props.search ?? "")),
-);
+const visiblePockets = computed(() => {
+  const term = props.search?.trim().toLowerCase();
+  return props.inventory.pockets.filter((pocket): pocket is OccupiedPocket =>
+    !!pocket.contents && (!term || pocket.contents.item.name.toLowerCase().includes(term)),
+  );
+});
+
+// Only a single slot can show a tooltip. Keep the actual focusable elements
+// mounted while moving the tooltip between slots.
+type OccupiedPocket = ItemSlotResolved & { contents: NonNullable<ItemSlotResolved["contents"]> };
+const hint = shallowRef<{ anchor: HTMLElement; pocket: OccupiedPocket }>();
+let hintTimer: ReturnType<typeof setTimeout> | undefined;
+function hideHint() {
+  clearTimeout(hintTimer);
+  hint.value = undefined;
+}
+function showHint(event: FocusEvent | PointerEvent, pocket: OccupiedPocket) {
+  if ("pointerType" in event && event.pointerType === "touch") return;
+  hideHint();
+  const next = { anchor: event.currentTarget as HTMLElement, pocket };
+  if (event.type === "focus") hint.value = next;
+  else hintTimer = setTimeout(() => { hint.value = next; }, 250);
+}
+watch(visiblePockets, hideHint);
+onScopeDispose(hideHint);
+
+function capacity(pocket: OccupiedPocket) {
+  return Number(pocket.volume) / (pocket.contents.item.volume || 1);
+}
 
 const showChangelog = ref(false);
 const playerId = ref<bigint | null>();
@@ -36,17 +62,17 @@ const numberFormat = new Intl.NumberFormat(undefined, {
   maximumSignificantDigits: 3,
 });
 
-const itemPockets = computed(() => {
-  return props.inventory?.pockets.slice(0, props.inventory.cargo_index) ?? [];
-});
-
-const cargoPockets = computed(() => {
-  return (
-    props.inventory?.pockets.slice(
-      props.inventory.pockets.length -
-        (props.inventory.pockets.length - props.inventory.cargo_index),
-    ) ?? []
-  );
+const slots = computed(() => {
+  const { pockets, cargo_index } = props.inventory;
+  const itemCount = Math.min(pockets.length, Math.max(0, cargo_index));
+  let items = 0;
+  let cargo = 0;
+  for (const [index, pocket] of pockets.entries()) {
+    if (!pocket.contents) continue;
+    if (index < itemCount) items++;
+    else cargo++;
+  }
+  return { items, cargo, itemCount, cargoCount: pockets.length - itemCount };
 });
 
 const inventoryLabel = computed(() => {
@@ -97,18 +123,14 @@ const updateInventoryChangesRange = (range: { startDay: string; endDay: string }
               <div class="inventory-stat">
                 <span class="inventory-stat-label">Item</span>
                 <span class="inventory-stat-value">
-                  {{ itemPockets.filter((pocket) => !!pocket.contents).length }}/{{
-                    itemPockets.length
-                  }}
+                  {{ slots.items }}/{{ slots.itemCount }}
                 </span>
                 <div class="inventory-stat-bar" aria-hidden="true"></div>
               </div>
               <div class="inventory-stat">
                 <span class="inventory-stat-label">Cargo</span>
                 <span class="inventory-stat-value">
-                  {{ cargoPockets.filter((pocket) => !!pocket.contents).length }}/{{
-                    cargoPockets.length
-                  }}
+                  {{ slots.cargo }}/{{ slots.cargoCount }}
                 </span>
                 <div class="inventory-stat-bar" aria-hidden="true"></div>
               </div>
@@ -139,49 +161,54 @@ const updateInventoryChangesRange = (range: { startDay: string; endDay: string }
       <div>
         <div class="inventory-grid">
           <div v-for="(pocket, index) in visiblePockets" :key="index" class="inventory-slot">
-            <ItemHint :label="pocket.contents.item_type" :item="pocket.contents.item">
-              <template #details>
-                <dl>
-                  <div class="flex justify-between gap-4">
-                    <dt class="text-muted">Volume</dt>
-                    <dd class="font-semibold tabular-nums">
-                      {{ pocket.contents.quantity }}/{{
-                        numberFormat.format(
-                          pocket.volume /
-                            (pocket.contents.item.volume === 0 ? 1 : pocket.contents.item.volume),
-                        )
-                      }}
-                    </dd>
-                  </div>
-                </dl>
-              </template>
-              <div
-                class="inventory-slot-box"
-                :class="`background-color-tier-${pocket.contents.item.tier} ${rarityToBorderClass(pocket.contents.item.rarity)}`"
-                role="img"
-                :aria-label="pocket.contents.item.name"
-                tabindex="0"
-              >
-                <div class="tier-label">T{{ pocket.contents.item.tier }}</div>
-                <div class="item-icon">
-                  <InventoryImg :item="pocket.contents.item" width="85%" height="85%" />
-                </div>
-                <div
-                  class="quantity-badge"
-                  :class="
-                    pocket.volume /
-                      (pocket.contents.item.volume === 0 ? 1 : pocket.contents.item.volume) ==
-                    pocket.contents.quantity
-                      ? 'text-green-700'
-                      : ''
-                  "
-                >
-                  {{ numberFormat.format(pocket.contents.quantity) }}
-                </div>
+            <div
+              class="inventory-slot-box"
+              :class="`background-color-tier-${pocket.contents.item.tier} ${rarityToBorderClass(pocket.contents.item.rarity)}`"
+              role="img"
+              :aria-label="pocket.contents.item.name"
+              :aria-description="`${pocket.contents.item.rarity}, tier ${pocket.contents.item.tier}, volume ${pocket.contents.quantity}/${numberFormat.format(capacity(pocket))}`"
+              tabindex="0"
+              @pointerenter="showHint($event, pocket)"
+              @pointerleave="hideHint"
+              @focus="showHint($event, pocket)"
+              @blur="hideHint"
+              @keydown.esc="hideHint"
+            >
+              <div class="tier-label">T{{ pocket.contents.item.tier }}</div>
+              <div class="item-icon">
+                <InventoryImg :item="pocket.contents.item" width="85%" height="85%" />
               </div>
-            </ItemHint>
+              <div
+                class="quantity-badge"
+                :class="
+                  capacity(pocket) === pocket.contents.quantity
+                    ? 'text-green-700'
+                    : ''
+                "
+              >
+                {{ numberFormat.format(pocket.contents.quantity) }}
+              </div>
+            </div>
           </div>
         </div>
+        <ItemHint
+          v-if="hint"
+          :reference="hint.anchor"
+          :label="hint.pocket.contents.item_type"
+          :item="hint.pocket.contents.item"
+          :open="true"
+          @update:open="!$event && hideHint()"
+        >
+          <span hidden />
+          <template #details>
+            <dl class="flex justify-between gap-4">
+              <dt class="text-muted">Volume</dt>
+              <dd class="font-semibold tabular-nums">
+                {{ hint.pocket.contents.quantity }}/{{ numberFormat.format(capacity(hint.pocket)) }}
+              </dd>
+            </dl>
+          </template>
+        </ItemHint>
       </div>
 
       <template #footer>

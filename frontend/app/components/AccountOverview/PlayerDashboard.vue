@@ -64,9 +64,10 @@ const activity = useOverviewActivity(props.player.id);
 provide(overviewActivityKey, activity);
 provide(
   overviewStatsKey,
-  useOverviewStats(() => props.player.id),
+  useOverviewStats(() => props.player.id, activity.unavailable),
 );
-const { signedIn } = activity;
+const { signedIn, stale } = activity;
+useOverviewAlertGuard(props.player.id, stale);
 
 function onDragOver(event: DragEvent) {
   if (!props.editMode || !event.dataTransfer?.types.includes(blockDragType)) return;
@@ -124,16 +125,17 @@ watch(
               :to="`/players/${player.id}`"
               class="hover:underline"
               :class="
-                signedIn === null
+                stale ? 'text-warning' : signedIn === null
                   ? undefined
                   : signedIn
                     ? 'text-green-600'
                     : 'text-gray-900 dark:text-gray-100'
               "
-              :title="signedIn === null ? 'Status unknown' : signedIn ? 'Online' : 'Offline'"
+              :title="stale ? 'Last known status' : signedIn === null ? 'Status unknown' : signedIn ? 'Online' : 'Offline'"
               >{{ player.name }}</NuxtLink
             >
           </h2>
+          <UBadge v-if="stale" color="warning" variant="subtle" size="sm">Last known</UBadge>
         </div>
         <div class="flex shrink-0 items-center">
           <AccountOverviewMuteButton :player-id="player.id" :scope-label="player.name" />

@@ -1,8 +1,6 @@
 <script setup lang="ts">
-import { refDebounced, useLocalStorage } from "@vueuse/core";
+import { useLocalStorage } from "@vueuse/core";
 import { formatNumber } from "~/utils/formatNumber";
-import DashboardGrid from "~/components/AccountOverview/DashboardGrid.client.vue";
-import type { PlayersResponse } from "~/types/PlayersResponse";
 import type { AccountOverviewBlockId, AddBlockRequest } from "~/utils/accountOverviewBlocks";
 import {
   decodeTrackingSetup,
@@ -34,7 +32,6 @@ onBeforeUnmount(() => {
 onMounted(() => {
   mounted.value = true;
 });
-const playerQuery = refDebounced(playerSearch, 250);
 const selectedPlayer = ref<string | null>(null);
 const monitoredPlayers = useLocalStorage<TrackedPlayer[]>("bitcraft-hub@monitored-players", [], {
   initOnMounted: true,
@@ -51,6 +48,9 @@ useSeoMeta({
 useHead(() => ({
   link: unseenCount.value ? [{ key: "favicon", rel: "icon", href: "/overview-alert.svg" }] : [],
 }));
+const DashboardGrid = defineAsyncComponent(
+  () => import("~/components/AccountOverview/DashboardGrid.client.vue"),
+);
 const dashboardGrid = ref<InstanceType<typeof DashboardGrid> | null>(null);
 const shareOpen = ref(false);
 const shareLink = ref("");
@@ -98,21 +98,7 @@ function addBlock(playerId: string, blockId: AccountOverviewBlockId) {
   addRequest.value = { playerId, blockId, sequence: ++addSequence };
 }
 
-const {
-  data: players,
-  pending,
-  error,
-} = await useLazyFetchMsPack<PlayersResponse>(
-  () => `/api/bitcraft/players?per_page=20&search=${encodeURIComponent(playerQuery.value)}`,
-  { server: false },
-);
-
-const playerOptions = computed(() =>
-  (players.value?.players ?? []).map((player) => ({
-    value: String(player.entity_id),
-    label: player.username,
-  })),
-);
+const { open: playerMenuOpen, pending, error, options: playerOptions } = useDirectoryOptions("players", playerSearch);
 
 watch(selectedPlayer, (id) => {
   if (!id) return;
@@ -161,8 +147,9 @@ watch(selectedPlayer, (id) => {
         />
         <template v-else>
           <UFormField label="Add player" class="w-full sm:w-72">
-            <UInputMenu
+            <UInputMenu open-on-click
               v-model="selectedPlayer"
+              v-model:open="playerMenuOpen"
               v-model:search-term="playerSearch"
               :items="playerOptions"
               :loading="mounted && pending"
@@ -190,7 +177,7 @@ watch(selectedPlayer, (id) => {
               class="absolute right-0 top-full z-50 mt-2 max-h-[min(80dvh,40rem)] w-64 max-w-[90vw] overflow-auto rounded-lg bg-default shadow-lg"
               @keydown.esc.stop="showBlocks = false"
             >
-              <AccountOverviewBlockSidebar :players="monitoredPlayers" @add="addBlock" />
+              <LazyAccountOverviewBlockSidebar :players="monitoredPlayers" @add="addBlock" />
             </div>
           </div>
           <UButton

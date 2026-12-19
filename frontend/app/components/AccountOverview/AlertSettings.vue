@@ -38,6 +38,10 @@ const player = computed(
           description="Turning this off mutes all players and sounds."
         />
         <AccountOverviewAlertSoundLibrary />
+        <p class="text-xs text-muted">
+          With alerts enabled, the dashboard tries to start audio when it opens. If your browser
+          blocks autoplay, click or press a key here once before switching tabs.
+        </p>
         <div>
           <p class="mb-1 text-sm font-medium">Global sound</p>
           <AccountOverviewAlertSound label="Global sound" />
@@ -90,7 +94,9 @@ const player = computed(
               :aria-valuetext="`${prefs.volume}%`"
               class="min-w-0 flex-1 accent-primary"
             />
-            <span class="text-right text-sm tabular-nums">{{ formatPercent(prefs.volume / 100) }}</span>
+            <span class="text-right text-sm tabular-nums">{{
+              formatPercent(prefs.volume / 100)
+            }}</span>
           </div>
           <p class="text-xs text-muted">
             Applies to all alert sounds. At 0%, visual alerts still appear.

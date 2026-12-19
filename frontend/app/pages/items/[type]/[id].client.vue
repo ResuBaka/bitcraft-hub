@@ -8,12 +8,13 @@ import type { ExtractionRecipeResponse } from "~/types/ExtractionRecipeResponse"
 import type { InventorysResponse } from "~/types/InventorysResponse";
 import type { RecipesAllResponse } from "~/types/RecipesAllResponse";
 import {
-  buildCraftingGraph,
+  buildCraftingCatalog,
+  type CraftingCatalog,
   buildCraftingPlan,
   buildExtractionSources,
   changeCraftingSelection,
 } from "~/utils/craftingPlan";
-import type { InventoryQuantities, RecipeSelections } from "~/utils/craftingPlan";
+import type { CraftingIngredient, InventoryQuantities, RecipeSelections } from "~/utils/craftingPlan";
 import { getItemOperationRecipes } from "~/utils/itemOperations";
 import { rarityToTextClass, tierToTextClass } from "~/utils";
 
@@ -29,10 +30,15 @@ const selections = shallowRef<RecipeSelections>(new Map());
 const route = useRoute();
 
 const { data: claimInventoryData } =
-  useActiveFetchMsPack<ClaimDescriptionStateWithInventoryAndPlayTime>(
+  useActiveFetchMsPack<ClaimDescriptionStateWithInventoryAndPlayTime, CraftingIngredient[]>(
     "item-recipe:claim-inventory",
     () => claimId.value != null,
     () => `/api/bitcraft/claims/${claimId.value}`,
+    {
+      transform: ({ inventorys }) => (inventorys.buildings ?? []).map(({ item_type, item_id, quantity }) =>
+        ({ item_type, item_id, quantity }),
+      ),
+    },
   );
 const { data: playerInventoryData } =
   useActiveFetchMsPack<InventorysResponse>(
@@ -41,22 +47,23 @@ const { data: playerInventoryData } =
     () => `/api/bitcraft/inventorys/owner_entity_id/${playerId.value}`,
   );
 
-const { data: allRecipiesFetch } = useFetchMsPack<RecipesAllResponse>(() => `/recipes/get_all`);
+const { data: allRecipiesFetch } = useFetchMsPack<RecipesAllResponse, CraftingCatalog>(
+  () => "/recipes/get_all",
+  { key: "crafting:catalog", deep: false, transform: buildCraftingCatalog },
+);
 const { data: extractionRecipesFetch } = useFetchMsPack<ExtractionRecipeResponse[]>(
   () => `/api/bitcraft/extractionRecipes/all`,
 );
 
 // Static metadata is shared and never proxied or expanded into alternative trees.
-const graph = computed(() =>
-  allRecipiesFetch.value ? markRaw(buildCraftingGraph(allRecipiesFetch.value)) : undefined,
-);
+const graph = computed(() => allRecipiesFetch.value?.graph);
 const extractionSources = computed(() =>
   buildExtractionSources(extractionRecipesFetch.value ?? [], allRecipiesFetch.value),
 );
 
 const inventoryQuantities = computed(() => {
   const inventory: InventoryQuantities = { Cargo: {}, Item: {} };
-  for (const item of claimInventoryData.value?.inventorys?.buildings ?? []) {
+  for (const item of claimInventoryData.value ?? []) {
     inventory[item.item_type][item.item_id] =
       (inventory[item.item_type][item.item_id] || 0) + (item.quantity || 0);
   }

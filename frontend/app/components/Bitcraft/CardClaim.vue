@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import type { ClaimDescriptionState } from "~/types/ClaimDescriptionState";
+import type { ClaimCards } from "~/utils/claimCards";
 import InventoryImg from "~/components/Bitcraft/InventoryImg.vue";
 
 export interface CardClaimProps {
-  claim: ClaimDescriptionState;
+  claim: ClaimCards["claims"][number];
   defaultMembers?: number;
 }
 
@@ -81,7 +81,7 @@ const claimOwner = computed(() => {
       </div>
       <div class="flex items-start justify-between gap-3 py-2">
         <span class="text-gray-500 dark:text-gray-400">Supplies</span>
-        <span class="text-gray-900 dark:text-gray-100">{{ parseInt(claim.supplies) }}</span>
+        <span class="text-gray-900 dark:text-gray-100">{{ claim.supplies }}</span>
       </div>
       <div v-if="claim.running_upgrade" class="flex items-start justify-between gap-3 py-2">
         <span class="text-gray-500 dark:text-gray-400">Research</span>

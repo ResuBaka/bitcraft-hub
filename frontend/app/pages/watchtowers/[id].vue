@@ -9,8 +9,10 @@ const cursors = ref<string[]>([]);
 const query = computed(() => ({ before: cursors.value.at(-1) }));
 const fetchedAt = useState<number | null>(`watchtower-reading:${id}`, () => null);
 const { data, error, status, refresh } = await useFetchMsPack<WatchtowerDetail>(`/api/bitcraft/watchtowers/${id}`, {
+  key: `watchtower:${id}`,
   query, onResponse({ response }) { if (response.ok) fetchedAt.value = Date.now(); },
 });
+onScopeDispose(() => { if (import.meta.client) clearNuxtState(`watchtower-reading:${id}`); });
 const missing = computed(() => error.value?.statusCode === 404);
 if (import.meta.server && error.value) setResponseStatus(missing.value ? 404 : 502);
 const tower = computed(() => data.value?.tower);

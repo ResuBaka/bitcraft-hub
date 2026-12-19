@@ -1,4 +1,4 @@
-import type { RecipesAllResponse } from "../types/RecipesAllResponse";
+import type { RecipeMetadata } from "./craftingPlan";
 import type { ItemType } from "../types/ItemType";
 import { itemKey } from "./craftingPlan";
 import { resolveDropOutcomes } from "./dropEstimates";
@@ -39,7 +39,7 @@ export type ItemOperation = {
 // the crafting planner: never manufacture equipment just to scrap or reroll it.
 export function buildItemOperation(
   graph: CraftingGraph,
-  data: RecipesAllResponse,
+  data: RecipeMetadata,
   recipeId: number,
   requestedRuns: number,
   inventory: InventoryQuantities,

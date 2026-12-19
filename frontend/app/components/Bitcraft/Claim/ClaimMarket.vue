@@ -114,9 +114,7 @@ const showPending = useDelayedPending(isMarketPending, 150);
 
 const marketOrders = shallowRef<MarketOrdersResponse>(createEmptyMarketOrders());
 const itemGroups = shallowRef<ItemGroup[]>([]);
-const itemNameByKey = shallowRef(new Map<string, string>());
 const itemOptionByKey = shallowRef(new Map<string, PreparedItemOption>());
-const itemTagByKey = shallowRef(new Map<string, string>());
 const openGroupTags = ref<string[]>([]);
 
 watch(
@@ -132,20 +130,12 @@ watch(
   (response) => {
     if (!response) {
       itemGroups.value = [];
-      itemNameByKey.value = new Map();
       itemOptionByKey.value = new Map();
-      itemTagByKey.value = new Map();
       return;
     }
 
     const groups: ItemGroup[] = [];
-    const names = new Map<string, string>();
     const options = new Map<string, PreparedItemOption>();
-    const tagsByKey = new Map<string, string>();
-
-    for (const key in response.item_name_by_key) {
-      names.set(key, response.item_name_by_key[key]);
-    }
 
     for (const defaultTag in response.items_grouped) {
       const rawItems = response.items_grouped[defaultTag];
@@ -164,11 +154,6 @@ watch(
 
         normalizedItems.push(normalizedItem);
         options.set(normalizedItem.key, normalizedItem);
-        tagsByKey.set(normalizedItem.key, `group:${normalizedItem.tag || defaultTag || "Other"}`);
-
-        if (!names.has(normalizedItem.key)) {
-          names.set(normalizedItem.key, normalizedItem.name);
-        }
       }
 
       normalizedItems.sort((a, b) => {
@@ -189,9 +174,7 @@ watch(
     groups.sort((a, b) => a.tag.localeCompare(b.tag));
 
     itemGroups.value = groups;
-    itemNameByKey.value = names;
     itemOptionByKey.value = options;
-    itemTagByKey.value = tagsByKey;
   },
   { immediate: true },
 );
@@ -402,9 +385,9 @@ watch(
     const nextTags = new Set(openGroupTags.value);
 
     for (const key of keys) {
-      const tag = itemTagByKey.value.get(key);
-      if (tag) {
-        nextTags.add(tag);
+      const option = itemOptionByKey.value.get(key);
+      if (option) {
+        nextTags.add(`group:${option.tag || "Other"}`);
       }
     }
 
@@ -446,7 +429,7 @@ const upsertOrder = (book: keyof MarketOrdersResponse, message: AuctionListingSt
       sell_amount_highest: null,
     };
   } else {
-    const index = orderBook[key].findIndex((order) => order.entity_id === message.entity_id);
+    const index = orderBook[key].findIndex((order) => String(order.entity_id) === String(message.entity_id));
 
     if (index > -1) {
       orderBook[key][index] = message;
@@ -491,7 +474,7 @@ const removeOrder = (book: keyof MarketOrdersResponse, message: AuctionListingSt
     return;
   }
 
-  const index = orderBook[key].findIndex((order) => order.entity_id === message.entity_id);
+  const index = orderBook[key].findIndex((order) => String(order.entity_id) === String(message.entity_id));
 
   if (index > -1) {
     orderBook[key].splice(index, 1);
@@ -962,7 +945,8 @@ registerWebsocketMessageHandler("PlayerUsername", userIdsTopics, (message) => {
                       />
                       <span class="truncate">
                         {{
-                          itemNameByKey.get(`${row.original.item_type}:${row.original.item_id}`) ||
+                          itemOptions?.item_name_by_key[`${row.original.item_type}:${row.original.item_id}`] ||
+                          itemOptionByKey.get(`${row.original.item_type}:${row.original.item_id}`)?.name ||
                           `#${row.original.item_id}`
                         }}
                       </span>
@@ -1050,7 +1034,8 @@ registerWebsocketMessageHandler("PlayerUsername", userIdsTopics, (message) => {
                       />
                       <span class="truncate">
                         {{
-                          itemNameByKey.get(`${row.original.item_type}:${row.original.item_id}`) ||
+                          itemOptions?.item_name_by_key[`${row.original.item_type}:${row.original.item_id}`] ||
+                          itemOptionByKey.get(`${row.original.item_type}:${row.original.item_id}`)?.name ||
                           `#${row.original.item_id}`
                         }}
                       </span>

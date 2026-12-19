@@ -1,4 +1,4 @@
-import type { RecipesAllResponse } from "../types/RecipesAllResponse";
+import type { RecipeMetadata } from "./craftingPlan";
 import type { ItemType } from "../types/ItemType";
 import type { CraftingIngredient } from "./craftingPlan";
 // Keep this resolver independent of the planner (which also consumes its odds).
@@ -17,7 +17,7 @@ export type DropOutcome = {
 // Possibilities in a list are exclusive; separate stacks / list draws are independent.
 export function resolveDropOutcomes(
   stacks: readonly CraftingIngredient[],
-  data: RecipesAllResponse,
+  data: RecipeMetadata,
 ) {
   type Outcomes = Map<string, DropOutcome>;
   const lists = new Set<number>();

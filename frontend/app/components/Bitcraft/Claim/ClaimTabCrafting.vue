@@ -124,22 +124,25 @@ watch(data, (crafts) => {
   if (expiryTimer) clearTimeout(expiryTimer);
   if (!import.meta.client) return;
   const now = Date.now();
-  const next = (crafts ?? [])
-    .filter((craft) => craft.kind === "Active" && craft.status === "Active" && craft.timestamp)
-    .map((craft) => new Date(craft.timestamp!).getTime())
-    .filter((time) => Number.isFinite(time) && time > now)
-    .reduce((earliest, time) => Math.min(earliest, time), Infinity);
+  let next = Infinity;
+  for (const craft of crafts ?? []) {
+    if (craft.kind !== "Active" || craft.status !== "Active" || !craft.timestamp) continue;
+    const time = Date.parse(craft.timestamp);
+    if (time > now && time < next) next = time;
+  }
   if (Number.isFinite(next)) {
     expiryTimer = setTimeout(() => { void refreshAll(); }, Math.min(next - now + 250, 2_147_483_647));
   }
 }, { immediate: true });
 onBeforeUnmount(() => { if (expiryTimer) clearTimeout(expiryTimer); });
+const searchTerm = computed(() => search.value.toLowerCase().trim());
 const visible = computed(() => (data.value ?? []).filter((craft) => {
   if (!isCraftVisible(craft, showAllActiveCrafts.value, showFinishedActive.value, showPassiveCrafts.value)) return false;
   if (filter.value === "members" && !craft.is_member) return false;
   if (filter.value === "visitors" && craft.is_member) return false;
+  if (!searchTerm.value) return true;
   const text = `${craft.building_name} ${craft.building_context?.claim_name ?? ""} ${craft.owner_name ?? craft.owner_id} ${craft.recipe_name ?? craft.recipe_id}`.toLowerCase();
-  return text.includes(search.value.toLowerCase().trim());
+  return text.includes(searchTerm.value);
 }));
 function groupBuildings(crafts: Craft[]) {
   const groups = new Map<string, { id: string; name: string; icon: string | null; context: Craft["building_context"]; functionTypes: number[]; crafts: Craft[] }>();
