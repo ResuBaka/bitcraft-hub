@@ -48,6 +48,8 @@ python3 scripts/worker_metrics.py --url http://app-api-live:8000/metrics --rss -
 
 | What to graph alongside `process_resident_memory_bytes` | What to look for |
 | --- | --- |
+| `process_threads`, `bitcraft_database_last_connected_timestamp_seconds` | Check whether threads and RSS stay high after a regional catch-up while light traffic continues. SDK `5b0334d93` keeps short bursts off Tokio's blocking pool so idle workers can exit. Other work also uses this pool. Compare the same number of regions and runtime workers. |
+| Worker sampler with `--worker placeable_state --worker placeable_growth_timer` | Compare sent and received rates across several minutes. Older writers issued one statement per change. The batched writers drain up to 256 ready messages and keep the last change per key between snapshots. A rising queue can still indicate database pressure. |
 | `websocket_broadcast_queue_after_receive_messages` | Number left in the unbounded shared queue immediately after the broadcaster takes up to 500 messages. A sustained rise points to fan-out falling behind. It is a last-dequeue sample; it cannot see new arrivals while the broadcaster is stalled. |
 | `websocket_client_queue_messages`, `websocket_largest_client_queue_messages`, `websocket_clients_connected_total` | Total and largest outgoing queue at scrape time. One queue approaching 1,999 indicates a slow writer; many partly full queues can retain substantial memory before any client is disconnected. Counts exclude the message being written and do not measure bytes. |
 | `websocket_client_subscriptions` | Counts memberships, including the same topic on different sockets. Growth with a flat client count points to increasing subscription sets. The count should fall as clients leave. |

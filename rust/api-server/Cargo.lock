@@ -4599,7 +4599,7 @@ dependencies = [
 [[package]]
 name = "spacetimedb-bindings-macro"
 version = "2.10.1"
-source = "git+https://github.com/ResuBaka/SpacetimeDB?rev=346fd88161c241720660a26926b29e706823927d#346fd88161c241720660a26926b29e706823927d"
+source = "git+https://github.com/ResuBaka/SpacetimeDB?rev=5b0334d937bf780157ffe0a1a510e1b851533763#5b0334d937bf780157ffe0a1a510e1b851533763"
 dependencies = [
  "heck 0.4.1",
  "humantime",
@@ -4611,7 +4611,7 @@ dependencies = [
 [[package]]
 name = "spacetimedb-client-api-messages"
 version = "2.10.1"
-source = "git+https://github.com/ResuBaka/SpacetimeDB?rev=346fd88161c241720660a26926b29e706823927d#346fd88161c241720660a26926b29e706823927d"
+source = "git+https://github.com/ResuBaka/SpacetimeDB?rev=5b0334d937bf780157ffe0a1a510e1b851533763#5b0334d937bf780157ffe0a1a510e1b851533763"
 dependencies = [
  "bytes",
  "bytestring",
@@ -4630,7 +4630,7 @@ dependencies = [
 [[package]]
 name = "spacetimedb-data-structures"
 version = "2.10.1"
-source = "git+https://github.com/ResuBaka/SpacetimeDB?rev=346fd88161c241720660a26926b29e706823927d#346fd88161c241720660a26926b29e706823927d"
+source = "git+https://github.com/ResuBaka/SpacetimeDB?rev=5b0334d937bf780157ffe0a1a510e1b851533763#5b0334d937bf780157ffe0a1a510e1b851533763"
 dependencies = [
  "ahash 0.8.12",
  "crossbeam-queue",
@@ -4644,7 +4644,7 @@ dependencies = [
 [[package]]
 name = "spacetimedb-lib"
 version = "2.10.1"
-source = "git+https://github.com/ResuBaka/SpacetimeDB?rev=346fd88161c241720660a26926b29e706823927d#346fd88161c241720660a26926b29e706823927d"
+source = "git+https://github.com/ResuBaka/SpacetimeDB?rev=5b0334d937bf780157ffe0a1a510e1b851533763#5b0334d937bf780157ffe0a1a510e1b851533763"
 dependencies = [
  "anyhow",
  "blake3",
@@ -4660,7 +4660,7 @@ dependencies = [
 [[package]]
 name = "spacetimedb-metrics"
 version = "2.10.1"
-source = "git+https://github.com/ResuBaka/SpacetimeDB?rev=346fd88161c241720660a26926b29e706823927d#346fd88161c241720660a26926b29e706823927d"
+source = "git+https://github.com/ResuBaka/SpacetimeDB?rev=5b0334d937bf780157ffe0a1a510e1b851533763#5b0334d937bf780157ffe0a1a510e1b851533763"
 dependencies = [
  "arrayvec",
  "itertools 0.12.1",
@@ -4671,7 +4671,7 @@ dependencies = [
 [[package]]
 name = "spacetimedb-primitives"
 version = "2.10.1"
-source = "git+https://github.com/ResuBaka/SpacetimeDB?rev=346fd88161c241720660a26926b29e706823927d#346fd88161c241720660a26926b29e706823927d"
+source = "git+https://github.com/ResuBaka/SpacetimeDB?rev=5b0334d937bf780157ffe0a1a510e1b851533763#5b0334d937bf780157ffe0a1a510e1b851533763"
 dependencies = [
  "bitflags",
  "either",
@@ -4683,7 +4683,7 @@ dependencies = [
 [[package]]
 name = "spacetimedb-query-builder"
 version = "2.10.1"
-source = "git+https://github.com/ResuBaka/SpacetimeDB?rev=346fd88161c241720660a26926b29e706823927d#346fd88161c241720660a26926b29e706823927d"
+source = "git+https://github.com/ResuBaka/SpacetimeDB?rev=5b0334d937bf780157ffe0a1a510e1b851533763#5b0334d937bf780157ffe0a1a510e1b851533763"
 dependencies = [
  "spacetimedb-lib",
 ]
@@ -4691,7 +4691,7 @@ dependencies = [
 [[package]]
 name = "spacetimedb-sats"
 version = "2.10.1"
-source = "git+https://github.com/ResuBaka/SpacetimeDB?rev=346fd88161c241720660a26926b29e706823927d#346fd88161c241720660a26926b29e706823927d"
+source = "git+https://github.com/ResuBaka/SpacetimeDB?rev=5b0334d937bf780157ffe0a1a510e1b851533763#5b0334d937bf780157ffe0a1a510e1b851533763"
 dependencies = [
  "anyhow",
  "arrayvec",
@@ -4722,7 +4722,7 @@ dependencies = [
 [[package]]
 name = "spacetimedb-sdk"
 version = "2.10.1"
-source = "git+https://github.com/ResuBaka/SpacetimeDB?rev=346fd88161c241720660a26926b29e706823927d#346fd88161c241720660a26926b29e706823927d"
+source = "git+https://github.com/ResuBaka/SpacetimeDB?rev=5b0334d937bf780157ffe0a1a510e1b851533763#5b0334d937bf780157ffe0a1a510e1b851533763"
 dependencies = [
  "brotli 9.1.3",
  "bytemuck",

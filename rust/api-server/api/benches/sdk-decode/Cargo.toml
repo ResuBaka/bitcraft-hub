@@ -11,4 +11,4 @@ bytes = "1"
 flate2 = { version = "1.1.11", features = ["zlib-rs"] }
 game_module = { path = "../../../game_module" }
 libc = "0.2"
-spacetimedb-sdk = { git = "https://github.com/ResuBaka/SpacetimeDB", rev = "346fd88161c241720660a26926b29e706823927d", default-features = false, features = ["streaming-decompression", "tokio-websockets-rustls"] }
+spacetimedb-sdk = { git = "https://github.com/ResuBaka/SpacetimeDB", rev = "5b0334d937bf780157ffe0a1a510e1b851533763", default-features = false, features = ["streaming-decompression", "tokio-websockets-rustls"] }

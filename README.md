@@ -237,7 +237,9 @@ project's checked-in global bindings.
 
 The API pins the [Rust SDK fork](https://github.com/ResuBaka/SpacetimeDB)
 in `rust/api-server/Cargo.toml`. Its `parallel-frame-decoding` feature
-decodes bursts of short frames in parallel and delivers them in wire order.
+offloads bursts of at least 32 short frames, with up to four concurrent
+decode jobs shared across connections. Smaller bursts and overflow stay on
+the connection task. All messages are delivered in wire order.
 Capture and debug logging use serial decoding. The local `tokio-websockets`
 patch releases oversized read buffers after snapshots.
 
