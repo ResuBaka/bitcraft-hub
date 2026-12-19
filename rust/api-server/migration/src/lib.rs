@@ -88,6 +88,11 @@ mod m20261206_000004_claim_edit_code;
 mod m20261206_000005_claim_layer_deletion;
 mod m20261206_000006_construction_recipe_buildings;
 mod m20261206_000007_claim_selection_moves;
+mod m20261218_000001_batch_experience_history;
+mod m20261218_000002_duplicate_state_indexes;
+mod m20261218_000003_snapshot_indexes;
+mod m20261218_000004_xp_append_index;
+mod m20261218_000005_craft_activity_indexes;
 
 pub struct Migrator;
 
@@ -183,6 +188,11 @@ impl MigratorTrait for Migrator {
             Box::new(m20261206_000005_claim_layer_deletion::Migration),
             Box::new(m20261206_000006_construction_recipe_buildings::Migration),
             Box::new(m20261206_000007_claim_selection_moves::Migration),
+            Box::new(m20261218_000001_batch_experience_history::Migration),
+            Box::new(m20261218_000002_duplicate_state_indexes::Migration),
+            Box::new(m20261218_000003_snapshot_indexes::Migration),
+            Box::new(m20261218_000004_xp_append_index::Migration),
+            Box::new(m20261218_000005_craft_activity_indexes::Migration),
         ]
     }
 }
