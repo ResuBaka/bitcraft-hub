@@ -4999,7 +4999,6 @@ dependencies = [
 [[package]]
 name = "spacetimedb-sdk"
 version = "2.10.1"
-source = "git+https://github.com/ResuBaka/SpacetimeDB?branch=feature%2Fno-client-cache-feature#62b6ec8d0a438b81b8e9165de2c924605c046514"
 dependencies = [
  "brotli 9.1.1",
  "bytes",
@@ -5553,8 +5552,6 @@ dependencies = [
 [[package]]
 name = "tokio-websockets"
 version = "0.13.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d52efb639344a7c6adb8e62c6f3d2c19c001ff1b79a5041ba1c6ed42e19c6aa5"
 dependencies = [
  "base64 0.22.1",
  "bytes",

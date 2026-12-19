@@ -194,6 +194,7 @@ pub(crate) enum UpstreamCompression {
     #[default]
     Gzip,
     Brotli,
+    Zstd,
 }
 
 impl From<UpstreamCompression> for spacetimedb_sdk::Compression {
@@ -202,6 +203,7 @@ impl From<UpstreamCompression> for spacetimedb_sdk::Compression {
             UpstreamCompression::None => Self::None,
             UpstreamCompression::Gzip => Self::Gzip,
             UpstreamCompression::Brotli => Self::Brotli,
+            UpstreamCompression::Zstd => Self::Zstd,
         }
     }
 }

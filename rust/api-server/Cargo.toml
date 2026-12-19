@@ -18,6 +18,7 @@ opt-level = 1
 opt-level = 3
 
 [workspace]
+exclude = ["vendor/tokio-websockets", "vendor/spacetimedb-sdk"]
 members = [".", "api", "service", "entity", "migration", "game_module", "game_global_module"]
 
 [workspace.dependencies]
@@ -58,3 +59,10 @@ tokio = { version = "1.54.1", features = [ "full" ] }
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 mimalloc-safe = { version = "0.1.71", features = ["v3"] }
+
+[patch.crates-io]
+# Release oversized snapshot read buffers between SDK messages.
+tokio-websockets = { path = "vendor/tokio-websockets" }
+
+[patch."https://github.com/ResuBaka/SpacetimeDB"]
+spacetimedb-sdk = { path = "vendor/spacetimedb-sdk" }
