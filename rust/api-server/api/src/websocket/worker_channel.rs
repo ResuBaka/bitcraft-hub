@@ -8,9 +8,9 @@ use kanal_backend as backend;
 #[cfg(feature = "tokio-worker-queues")]
 use tokio::sync::mpsc as backend;
 
-#[cfg(not(feature = "tokio-worker-queues"))]
+#[cfg(all(test, not(feature = "tokio-worker-queues")))]
 use backend::TryRecvError as BackendTryRecvError;
-#[cfg(feature = "tokio-worker-queues")]
+#[cfg(all(test, feature = "tokio-worker-queues"))]
 use backend::error::TryRecvError as BackendTryRecvError;
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -42,6 +42,7 @@ pub(crate) struct UnboundedReceiver<T> {
 #[derive(Debug)]
 pub(crate) struct SendError;
 
+#[cfg(test)]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum TryRecvError {
     Empty,
@@ -94,6 +95,7 @@ impl<T: Send + 'static> UnboundedReceiver<T> {
         self.inner.recv().await
     }
 
+    #[cfg(test)]
     pub(crate) fn try_recv(&mut self) -> Result<T, TryRecvError> {
         match self.inner.try_recv() {
             Ok(value) => Ok(value),
@@ -103,24 +105,8 @@ impl<T: Send + 'static> UnboundedReceiver<T> {
     }
 
     pub(crate) async fn recv_many(&mut self, buffer: &mut Vec<T>, limit: usize) -> usize {
-        if limit == 0 {
-            return 0;
-        }
-        let Some(first) = self.recv().await else {
-            return 0;
-        };
-        buffer.push(first);
-        let mut count = 1;
-        while count < limit {
-            match self.try_recv() {
-                Ok(value) => {
-                    buffer.push(value);
-                    count += 1;
-                }
-                Err(_) => break,
-            }
-        }
-        count
+        // Tokio can pop a ready burst with one cooperative budget and wakeup check.
+        self.inner.recv_many(buffer, limit).await
     }
 
     pub(crate) fn is_closed(&self) -> bool {

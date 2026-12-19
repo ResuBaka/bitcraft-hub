@@ -2,177 +2,68 @@ use crate::AppState;
 use crate::websocket::SpacetimeUpdateMessages;
 use crate::websocket::batched_worker::BatchedWorker;
 use crate::websocket::worker_channel::{UnboundedReceiver, UnboundedSender};
+use entity::location_state::{Model, ModelBuilder};
 use entity::shared::Region;
+use foldhash::{HashMap, HashMapExt};
 use game_module::module_bindings::LocationState;
-use sea_orm::{
-    ColumnTrait, ConnectionTrait, EntityTrait, IntoActiveModel, QueryFilter, TryIntoModel,
-};
-use std::collections::HashMap;
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use snapshot::Snapshot;
+use std::collections::hash_map::Entry;
 use std::time::Duration;
 use tokio::sync::mpsc::Sender;
 
-// Backpressure the row-to-ActiveModel expansion while PostgreSQL catches up.
+mod snapshot;
+mod typed;
+
+pub(crate) enum Message {
+    Initial(Snapshot, Region),
+    Insert(LocationState, Region),
+    Update(LocationState, Region),
+    Remove(LocationState, Region),
+}
+
+impl From<SpacetimeUpdateMessages<LocationState>> for Message {
+    fn from(msg: SpacetimeUpdateMessages<LocationState>) -> Self {
+        match msg {
+            SpacetimeUpdateMessages::Initial {
+                data,
+                database_name,
+                ..
+            } => Message::Initial(Snapshot::new(data), database_name),
+            SpacetimeUpdateMessages::Insert {
+                new, database_name, ..
+            } => Message::Insert(new, database_name),
+            SpacetimeUpdateMessages::Update {
+                new, database_name, ..
+            } => Message::Update(new, database_name),
+            SpacetimeUpdateMessages::Remove {
+                delete,
+                database_name,
+                ..
+            } => Message::Remove(delete, database_name),
+        }
+    }
+}
+
+// Backpressure the row-to-database-model expansion while PostgreSQL catches up.
 // Each operation is at most one worker batch, rather than a full snapshot.
-const LOCATION_DB_QUEUE_CAPACITY: usize = 8;
+const LOCATION_DB_QUEUE_CAPACITY: usize = 2;
 
-// pub(crate) async fn insert_many_location_state(
-//     global_app_state: &AppState,
-//     on_conflict: &sea_orm::sea_query::OnConflict,
-//     messages: &mut Vec<::entity::location_state::ActiveModel>,
-// ) -> Result<(), sea_orm::DbErr> {
-//     if messages.is_empty() {
-//         return Ok(());
-//     }
-//
-//     ::entity::location_state::Entity::insert_many(messages.clone())
-//         .on_conflict(on_conflict.clone())
-//         .exec(&global_app_state.conn)
-//         .await?;
-//
-//     messages.clear();
-//     Ok(())
-// }
-
-// pub(crate) fn start_worker_location_state(
-//     global_app_state: AppState,
-//     mut rx: UnboundedReceiver<SpacetimeUpdateMessages<LocationState>>,
-//     batch_size: usize,
-//     time_limit: Duration,
-// ) {
-//     tokio::spawn(async move {
-//         let on_conflict =
-//             sea_orm::sea_query::OnConflict::columns([::entity::location_state::Column::EntityId])
-//                 .update_columns([
-//                     ::entity::location_state::Column::ChunkIndex,
-//                     ::entity::location_state::Column::X,
-//                     ::entity::location_state::Column::Z,
-//                     ::entity::location_state::Column::Dimension,
-//                     ::entity::location_state::Column::Region,
-//                 ])
-//                 .to_owned();
-//
-//         loop {
-//             let mut messages = Vec::with_capacity(batch_size + 10);
-//             let mut messages_delete = Vec::with_capacity(batch_size + 10);
-//             let timer = sleep(time_limit);
-//             tokio::pin!(timer);
-//
-//             loop {
-//                 tokio::select! {
-//                     Some(msg) = rx.recv() => {
-//                         record_worker_received("location_state", 1);
-//                         match msg {
-//                             SpacetimeUpdateMessages::Initial { data, database_name, .. } => {
-//                                 let mut local_messages = Vec::with_capacity(batch_size + 10);
-//                                 for entry in data {
-//                                     let model = ::entity::location_state::ModelBuilder::new(entry)
-//                                         .with_region(database_name)
-//                                         .build();
-//                                     if let Some(index) = messages.iter().position(|value: &::entity::location_state::ActiveModel| value.entity_id.as_ref() == &model.entity_id) {
-//                                         messages.remove(index);
-//                                     }
-//                                     local_messages.push(model.into_active_model());
-//                                     if local_messages.len() >= batch_size {
-//                                         let insert = insert_many_location_state(
-//                                             &global_app_state,
-//                                             &on_conflict,
-//                                             &mut local_messages,
-//                                         )
-//                                         .await;
-//                                         if let Err(e) = insert {
-//                                             tracing::error!("Error inserting LocationState: {}", e);
-//                                         }
-//                                     }
-//                                 }
-//                             }
-//                             SpacetimeUpdateMessages::Insert { new, database_name, .. } => {
-//                                 let model = ::entity::location_state::ModelBuilder::new(new)
-//                                     .with_region(database_name)
-//                                     .build();
-//                                 if let Some(index) = messages_delete.iter().position(|value| *value == model.entity_id) {
-//                                     messages_delete.remove(index);
-//                                 }
-//                                 if let Some(index) = messages.iter().position(|value: &::entity::location_state::ActiveModel| value.entity_id.as_ref() == &model.entity_id) {
-//                                   messages.remove(index);
-//                                 }
-//                                 messages.push(model.into_active_model());
-//                                 if messages.len() >= batch_size { break; }
-//                             }
-//                             SpacetimeUpdateMessages::Update { new, database_name, .. } => {
-//                                 let model = ::entity::location_state::ModelBuilder::new(new)
-//                                     .with_region(database_name)
-//                                     .build();
-//                                 if let Some(index) = messages_delete.iter().position(|value| *value == model.entity_id) {
-//                                     messages_delete.remove(index);
-//                                 }
-//                                 if let Some(index) = messages.iter().position(|value: &::entity::location_state::ActiveModel| value.entity_id.as_ref() == &model.entity_id) {
-//                                   messages.remove(index);
-//                                 }
-//                                 messages.push(model.into_active_model());
-//                                 if messages.len() >= batch_size { break; }
-//                             }
-//                             SpacetimeUpdateMessages::Remove { delete, database_name, .. } => {
-//                                 let model = ::entity::location_state::ModelBuilder::new(delete)
-//                                     .with_region(database_name)
-//                                     .build();
-//                                 if let Some(index) = messages.iter().position(|value| value.entity_id.as_ref() == &model.entity_id) {
-//                                     messages.remove(index);
-//                                 }
-//                                 messages_delete.push(model.entity_id);
-//                                 if messages_delete.len() >= batch_size { break; }
-//                             }
-//                         }
-//                     }
-//                     _ = &mut timer => { break; }
-//                     else => { break; }
-//                 }
-//             }
-//
-//             if !messages.is_empty() {
-//                 let insert =
-//                     insert_many_location_state(&global_app_state, &on_conflict, &mut messages)
-//                         .await;
-//                 if let Err(e) = insert {
-//                     tracing::error!("Error inserting LocationState: {}", e);
-//                 }
-//             }
-//
-//             if !messages_delete.is_empty() {
-//                 for chunk_ids in messages_delete.chunks(1000) {
-//                     let chunk_ids = chunk_ids.to_vec();
-//                     if let Err(error) = ::entity::location_state::Entity::delete_many()
-//                         .filter(::entity::location_state::Column::EntityId.is_in(chunk_ids.clone()))
-//                         .exec(&global_app_state.conn)
-//                         .await
-//                     {
-//                         let chunk_ids_str: Vec<String> =
-//                             chunk_ids.iter().map(|id| id.to_string()).collect();
-//                         tracing::error!(
-//                             LocationState = chunk_ids_str.join(","),
-//                             error = error.to_string(),
-//                             "Could not delete LocationState"
-//                         );
-//                     }
-//                 }
-//                 messages_delete.clear();
-//             }
-//
-//             if messages.is_empty() && messages_delete.is_empty() && rx.is_closed() {
-//                 break;
-//             }
-//         }
-//     });
-// }
+#[derive(Clone, Copy)]
+enum WriteSource {
+    Snapshot,
+    Live,
+}
 
 enum LocationStateDbOperation {
-    Upsert(Vec<::entity::location_state::ActiveModel>),
+    Upsert(Vec<Model>, WriteSource),
     Delete(Vec<i64>),
 }
 
 impl LocationStateDbOperation {
     fn kind_and_rows(&self) -> (&'static str, usize) {
         match self {
-            Self::Upsert(rows) => ("upsert", rows.len()),
+            Self::Upsert(rows, _) => ("upsert", rows.len()),
             Self::Delete(rows) => ("delete", rows.len()),
         }
     }
@@ -207,12 +98,12 @@ impl Drop for InFlightLocationDbOperation {
 }
 
 pub(crate) struct LocationStateWorker {
-    rx: UnboundedReceiver<SpacetimeUpdateMessages<LocationState>>,
-    tx: UnboundedSender<SpacetimeUpdateMessages<LocationState>>,
+    rx: UnboundedReceiver<Message>,
+    tx: UnboundedSender<Message>,
     batch_size: usize,
     time_limit: Duration,
     db_tx: Sender<LocationStateDbOperation>,
-    messages: Vec<::entity::location_state::ActiveModel>,
+    messages: Vec<Model>,
     message_positions: HashMap<i64, usize>,
     messages_delete: Vec<i64>,
     delete_positions: HashMap<i64, usize>,
@@ -237,13 +128,17 @@ impl LocationStateWorker {
         }
     }
 
-    async fn queue_upserts(&self, messages: Vec<::entity::location_state::ActiveModel>) {
+    async fn queue_upserts(&self, messages: Vec<Model>, source: WriteSource) {
         if messages.is_empty() {
             return;
         }
 
         let count = messages.len();
-        if let Err(error) = self.db_tx.send(LocationStateDbOperation::Upsert(messages)).await {
+        if let Err(error) = self
+            .db_tx
+            .send(LocationStateDbOperation::Upsert(messages, source))
+            .await
+        {
             tracing::error!(
                 error = error.to_string(),
                 "Could not queue LocationState upserts"
@@ -275,53 +170,40 @@ impl LocationStateWorker {
         }
     }
 
-    async fn process_message(&mut self, msg: SpacetimeUpdateMessages<LocationState>) {
-        match msg {
-            SpacetimeUpdateMessages::Initial {
-                data,
-                database_name,
-                ..
-            } => {
-                self.handle_initial(data, database_name).await;
-            }
-            SpacetimeUpdateMessages::Insert {
-                new, database_name, ..
-            } => {
-                self.handle_insert(new, database_name).await;
-            }
-            SpacetimeUpdateMessages::Update {
-                new, database_name, ..
-            } => {
-                self.handle_update(new, database_name).await;
-            }
-            SpacetimeUpdateMessages::Remove {
-                delete,
-                database_name,
-                ..
-            } => {
-                self.handle_remove(delete, database_name).await;
-            }
-        }
+    #[cfg(test)]
+    async fn handle_initial(&mut self, data: Vec<LocationState>, database_name: Region) {
+        self.handle_message(Message::from(SpacetimeUpdateMessages::Initial {
+            data,
+            database_name,
+            batches: None,
+        }))
+        .await;
     }
 
-    async fn handle_initial(&mut self, data: Vec<LocationState>, database_name: Region) {
+    fn snapshot_limit(&self) -> usize {
+        self.batch_size.saturating_mul(50).min(150_000)
+    }
+
+    async fn handle_initial_rows(
+        &mut self,
+        data: impl IntoIterator<Item = LocationState> + Send,
+        database_name: Region,
+    ) {
         // Each initial subscription covers only one chunk, not the whole region.
         // Upsert all received rows (including new entities), but never interpret
         // absent entities as deletions from other chunks. Live deletes still apply.
+        let limit = self.snapshot_limit();
         for location in data {
             self.handle_insert(location, database_name).await;
-            if self.messages.len() >= self.batch_size {
-                self.flush_messages().await;
+            if self.messages.len() >= limit {
+                self.flush_messages(WriteSource::Snapshot).await;
             }
         }
-        self.flush_messages().await;
+        self.flush_messages(WriteSource::Snapshot).await;
     }
 
     async fn handle_insert(&mut self, new: LocationState, database_name: Region) {
-        let model: ::entity::location_state::Model =
-            ::entity::location_state::ModelBuilder::new(new)
-                .with_region(database_name)
-                .build();
+        let model = ModelBuilder::new(new).with_region(database_name).build();
 
         // The conflict key is entity_id alone, including across regions. A later
         // operation supersedes every pending write/delete for this entity.
@@ -334,11 +216,12 @@ impl LocationStateWorker {
                 self.delete_positions.insert(moved_id, index);
             }
         }
-        if let Some(&index) = self.message_positions.get(&id) {
-            self.messages[index] = model.into_active_model();
-        } else {
-            self.message_positions.insert(id, self.messages.len());
-            self.messages.push(model.into_active_model());
+        match self.message_positions.entry(id) {
+            Entry::Occupied(slot) => self.messages[*slot.get()] = model,
+            Entry::Vacant(slot) => {
+                slot.insert(self.messages.len());
+                self.messages.push(model);
+            }
         }
     }
 
@@ -349,33 +232,29 @@ impl LocationStateWorker {
     }
 
     async fn handle_remove(&mut self, delete: LocationState, database_name: Region) {
-        let model: ::entity::location_state::Model =
-            ::entity::location_state::ModelBuilder::new(delete)
-                .with_region(database_name)
-                .build();
+        let model = ModelBuilder::new(delete).with_region(database_name).build();
         let id = model.entity_id;
 
         if let Some(index) = self.message_positions.remove(&id) {
             self.messages.swap_remove(index);
             if let Some(moved) = self.messages.get(index) {
-                self.message_positions
-                    .insert(*moved.entity_id.as_ref(), index);
+                self.message_positions.insert(moved.entity_id, index);
             }
         }
-        if !self.delete_positions.contains_key(&id) {
-            self.delete_positions.insert(id, self.messages_delete.len());
+        if let Entry::Vacant(slot) = self.delete_positions.entry(id) {
+            slot.insert(self.messages_delete.len());
             self.messages_delete.push(id);
         }
     }
 
-    async fn flush_messages(&mut self) {
+    async fn flush_messages(&mut self, source: WriteSource) {
         if self.messages.is_empty() {
             return;
         }
 
         let messages = std::mem::take(&mut self.messages);
         self.message_positions.clear();
-        self.queue_upserts(messages).await;
+        self.queue_upserts(messages, source).await;
     }
 
     async fn flush_deletes(&mut self) {
@@ -391,13 +270,13 @@ impl LocationStateWorker {
 }
 
 impl BatchedWorker for LocationStateWorker {
-    type Entity = LocationState;
+    type Message = Message;
 
-    fn rx(&mut self) -> &mut UnboundedReceiver<SpacetimeUpdateMessages<Self::Entity>> {
+    fn rx(&mut self) -> &mut UnboundedReceiver<Self::Message> {
         &mut self.rx
     }
 
-    fn tx(&self) -> UnboundedSender<SpacetimeUpdateMessages<Self::Entity>> {
+    fn tx(&self) -> UnboundedSender<Self::Message> {
         self.tx.clone()
     }
 
@@ -419,20 +298,26 @@ impl BatchedWorker for LocationStateWorker {
 
     fn reset_batch(&mut self) {}
 
-    async fn handle_message(&mut self, msg: SpacetimeUpdateMessages<Self::Entity>) {
-        self.process_message(msg).await;
+    async fn handle_message(&mut self, msg: Self::Message) {
+        match msg {
+            Message::Initial(snapshot, region) => {
+                self.handle_initial_rows(snapshot.into_rows(), region).await;
+            }
+            Message::Insert(new, region) => self.handle_insert(new, region).await,
+            Message::Update(new, region) => self.handle_update(new, region).await,
+            Message::Remove(delete, region) => self.handle_remove(delete, region).await,
+        }
     }
 
     async fn flush(&mut self) {
-        self.flush_messages().await;
+        self.flush_messages(WriteSource::Live).await;
         self.flush_deletes().await;
     }
 }
 
-fn start_location_state_db_worker(
-    global_app_state: AppState,
-) -> Sender<LocationStateDbOperation> {
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<LocationStateDbOperation>(LOCATION_DB_QUEUE_CAPACITY);
+fn start_location_state_db_worker(global_app_state: AppState) -> Sender<LocationStateDbOperation> {
+    let (tx, mut rx) =
+        tokio::sync::mpsc::channel::<LocationStateDbOperation>(LOCATION_DB_QUEUE_CAPACITY);
     global_app_state.shutdown.clone().spawn_worker(async move {
         while let Some(operation) = rx.recv().await {
             let (kind, count) = operation.kind_and_rows();
@@ -442,8 +327,8 @@ fn start_location_state_db_worker(
                 .increment(count as u64);
             let _in_flight = InFlightLocationDbOperation::new(kind, count);
             match operation {
-                LocationStateDbOperation::Upsert(messages) => {
-                    insert_multiple_location_state(&global_app_state, messages).await;
+                LocationStateDbOperation::Upsert(messages, source) => {
+                    insert_multiple_location_state(&global_app_state, messages, source).await;
                 }
                 LocationStateDbOperation::Delete(ids) => {
                     delete_multiple_location_state(&global_app_state, ids).await;
@@ -475,55 +360,22 @@ async fn delete_multiple_location_state(global_app_state: &AppState, ids: Vec<i6
 
 async fn insert_multiple_location_state(
     global_app_state: &AppState,
-    messages: Vec<::entity::location_state::ActiveModel>,
+    messages: Vec<Model>,
+    source: WriteSource,
 ) {
-    let statement = match location_upsert_statement(messages) {
-        Ok(statement) => statement,
-        Err(err) => {
-            tracing::error!("Error preparing LocationState: {}", err);
-            return;
+    let count = messages.len() as u64;
+    let pool = global_app_state.conn.get_postgres_connection_pool();
+    match typed::write(pool, messages, source).await {
+        Ok(written) => {
+            metrics::counter!("location_db_unchanged_rows_total").increment(count - written)
         }
-    };
-    let insert = global_app_state.conn.execute_raw(statement).await;
-
-    if let Err(err) = insert {
-        tracing::error!("Error inserting LocationState: {}", err)
+        Err(err) => tracing::error!(%err, "Error inserting LocationState"),
     }
 }
 
-fn location_upsert_statement(
-    messages: Vec<::entity::location_state::ActiveModel>,
-) -> Result<sea_orm::Statement, sea_orm::DbErr> {
-    let mut entity_ids = Vec::with_capacity(messages.len());
-    let mut chunks = Vec::with_capacity(messages.len());
-    let mut xs = Vec::with_capacity(messages.len());
-    let mut zs = Vec::with_capacity(messages.len());
-    let mut dimensions = Vec::with_capacity(messages.len());
-    let mut regions = Vec::with_capacity(messages.len());
-    for message in messages {
-        let model = message.try_into_model()?;
-        entity_ids.push(model.entity_id);
-        chunks.push(model.chunk_index);
-        xs.push(model.x);
-        zs.push(model.z);
-        dimensions.push(model.dimension);
-        regions.push(model.region);
-    }
-    Ok(sea_orm::Statement::from_sql_and_values(
-        sea_orm::DbBackend::Postgres,
-        r#"INSERT INTO "location_state" ("entity_id", "chunk_index", "x", "z", "dimension", "region")
-SELECT * FROM unnest($1::bigint[], $2::bigint[], $3::bigint[], $4::bigint[], $5::bigint[], $6::smallint[])
-ON CONFLICT ("entity_id") DO UPDATE SET "chunk_index" = EXCLUDED."chunk_index", "x" = EXCLUDED."x", "z" = EXCLUDED."z", "dimension" = EXCLUDED."dimension", "region" = EXCLUDED."region""#,
-        [
-            entity_ids.into(),
-            chunks.into(),
-            xs.into(),
-            zs.into(),
-            dimensions.into(),
-            regions.into(),
-        ],
-    ))
-}
+#[cfg(test)]
+#[path = "../../benches/location-snapshot/replay.rs"]
+mod replay;
 
 #[cfg(test)]
 mod tests {
@@ -540,26 +392,6 @@ mod tests {
         let url = std::env::var("FIXED_SHAPE_TEST_DATABASE_URL").unwrap();
         let db = Database::connect(url).await.unwrap();
         let tx = db.begin().await.unwrap();
-        tx.execute_raw(Statement::from_string(DbBackend::Postgres,
-            "CREATE TEMP TABLE location_state (entity_id bigint PRIMARY KEY, chunk_index bigint NOT NULL, x bigint NOT NULL, z bigint NOT NULL, dimension bigint NOT NULL, region smallint NOT NULL) ON COMMIT DROP".to_owned())).await.unwrap();
-        tx.execute_raw(location_upsert_statement(vec![model(1, 10, 1)]).unwrap())
-            .await
-            .unwrap();
-        tx.execute_raw(location_upsert_statement(vec![model(1, 30, 2), model(2, 20, 3)]).unwrap())
-            .await
-            .unwrap();
-        let rows = tx
-            .query_all_raw(Statement::from_string(
-                DbBackend::Postgres,
-                "SELECT entity_id, x, region FROM location_state ORDER BY entity_id".to_owned(),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].try_get::<i64>("", "x").unwrap(), 30);
-        assert_eq!(rows[0].try_get::<i16>("", "region").unwrap(), 2);
-        assert_eq!(rows[1].try_get::<i64>("", "x").unwrap(), 20);
-
         tx.execute_raw(Statement::from_string(DbBackend::Postgres,
             "CREATE TEMP TABLE building_state (entity_id bigint PRIMARY KEY, region smallint NOT NULL) ON COMMIT DROP".to_owned())).await.unwrap();
         tx.execute_raw(Statement::from_string(
@@ -590,7 +422,9 @@ mod tests {
         let handle = recorder.handle();
         metrics::with_local_recorder(&recorder, || {
             let (worker, mut operations) = worker();
-            futures::executor::block_on(worker.queue_upserts(vec![model(1, 1, 1), model(2, 2, 1)]));
+            futures::executor::block_on(
+                worker.queue_upserts(vec![model(1, 1, 1), model(2, 2, 1)], WriteSource::Live),
+            );
             futures::executor::block_on(worker.queue_deletes(vec![3]));
             let first = operations.try_recv().unwrap();
             let (kind, count) = first.kind_and_rows();
@@ -621,14 +455,13 @@ mod tests {
         }
     }
 
-    fn model(entity_id: u64, x: i32, region: Region) -> ::entity::location_state::ActiveModel {
-        ::entity::location_state::ModelBuilder::new(location(entity_id, x))
+    pub(super) fn model(entity_id: u64, x: i32, region: Region) -> Model {
+        ModelBuilder::new(location(entity_id, x))
             .with_region(region)
             .build()
-            .into_active_model()
     }
 
-    fn worker() -> (
+    pub(super) fn worker() -> (
         LocationStateWorker,
         tokio::sync::mpsc::Receiver<LocationStateDbOperation>,
     ) {
@@ -652,7 +485,6 @@ mod tests {
 
     #[tokio::test]
     async fn repeated_updates_write_only_latest_row_per_conflict_key() {
-        use sea_orm::{DbBackend, MockDatabase, MockExecResult, Transaction};
         let (mut worker, mut operations) = worker();
         worker.handle_insert(location(1, 10), 1).await;
         worker.handle_insert(location(2, 20), 1).await;
@@ -661,38 +493,24 @@ mod tests {
         worker.handle_update(location(1, 50), 3).await;
         assert_eq!(worker.messages, [model(1, 50, 3), model(2, 20, 1)]);
         worker.flush().await;
-        let LocationStateDbOperation::Upsert(rows) = operations.try_recv().unwrap() else {
+        let LocationStateDbOperation::Upsert(rows, WriteSource::Live) =
+            operations.try_recv().unwrap()
+        else {
             panic!("expected upsert");
         };
         assert!(operations.try_recv().is_err());
         assert_eq!(rows, [model(1, 50, 3), model(2, 20, 1)]);
-
-        let db = MockDatabase::new(DbBackend::Postgres)
-            .append_exec_results([MockExecResult {
-                last_insert_id: 0,
-                rows_affected: 2,
-            }])
-            .into_connection();
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let state = AppState::new(db, tx, Default::default());
-        let expected = location_upsert_statement(vec![model(1, 50, 3), model(2, 20, 1)]).unwrap();
-        insert_multiple_location_state(&state, rows).await;
-        assert_eq!(
-            state.conn.into_transaction_log(),
-            [Transaction::one(expected)]
-        );
     }
 
     #[test]
     fn location_upsert_uses_fixed_shape_and_paired_arrays() {
-        let one = location_upsert_statement(vec![model(1, 10, 1)]).unwrap();
-        let many = location_upsert_statement(vec![model(1, 10, 1), model(2, 20, 3)]).unwrap();
-        assert_eq!(one.sql, many.sql);
-        let values = many.values.unwrap().0;
-        assert_eq!(values.len(), 6);
-        assert_eq!(values[0], sea_orm::Value::from(vec![1_i64, 2]));
-        assert_eq!(values[2], sea_orm::Value::from(vec![10_i64, 20]));
-        assert_eq!(values[5], sea_orm::Value::from(vec![1_i16, 3]));
+        use sea_orm::sqlx::{Arguments, Execute};
+        for source in [WriteSource::Live, WriteSource::Snapshot] {
+            let one = typed::bind(vec![model(1, 10, 1)], source);
+            let mut many = typed::bind(vec![model(1, 10, 1), model(2, 20, 3)], source);
+            assert_eq!(many.take_arguments().unwrap().unwrap().len(), 6);
+            assert_eq!(one.sql(), many.sql());
+        }
     }
 
     #[tokio::test]
@@ -711,7 +529,7 @@ mod tests {
         worker.handle_remove(location(1, 40), 3).await;
         worker.flush().await;
         assert!(
-            matches!(operations.try_recv().unwrap(), LocationStateDbOperation::Upsert(rows) if rows == [model(2, 20, 1)])
+            matches!(operations.try_recv().unwrap(), LocationStateDbOperation::Upsert(rows, _) if rows == [model(2, 20, 1)])
         );
         assert!(
             matches!(operations.try_recv().unwrap(), LocationStateDbOperation::Delete(ids) if ids == [1])
@@ -744,9 +562,9 @@ mod tests {
                 let mut seen = HashSet::new();
                 while let Ok(operation) = operations.try_recv() {
                     match operation {
-                        LocationStateDbOperation::Upsert(rows) => {
+                        LocationStateDbOperation::Upsert(rows, _) => {
                             for row in rows {
-                                let id = *row.entity_id.as_ref();
+                                let id = row.entity_id;
                                 assert!(seen.insert(id), "duplicate conflict key {id}");
                                 actual.insert(id, Some(row));
                             }
@@ -767,6 +585,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn compact_queue_drains_live_and_snapshot_rows_in_order_on_shutdown() {
+        let shutdown = crate::shutdown::Shutdown::default();
+        let (mut worker, mut operations) = worker();
+        (worker.tx, worker.rx) = crate::websocket::worker_channel::shutdown_channel(&shutdown);
+        worker.time_limit = Duration::from_secs(60);
+        let tx = worker.tx();
+        let send = |msg| tx.send(Message::from(msg)).unwrap();
+        send(SpacetimeUpdateMessages::Insert {
+            event: None,
+            new: location(1, 10),
+            database_name: 1,
+        });
+        send(SpacetimeUpdateMessages::Remove {
+            event: None,
+            delete: location(u64::MAX, 10),
+            database_name: 1,
+        });
+        // The last duplicate is in a new storage block. It must replace the
+        // previous row without a flush, and cancel the pending live delete.
+        let mut data = vec![location(u64::MAX, 20); snapshot::BLOCK_ROWS];
+        data.push(location(u64::MAX, i32::MIN));
+        send(SpacetimeUpdateMessages::Initial {
+            data,
+            database_name: 2,
+            batches: None,
+        });
+        send(SpacetimeUpdateMessages::Update {
+            event: None,
+            old: location(1, 10),
+            new: location(1, i32::MAX),
+            database_name: 3,
+        });
+        send(SpacetimeUpdateMessages::Remove {
+            event: None,
+            delete: location(u64::MAX, i32::MIN),
+            database_name: 2,
+        });
+        worker.start(&shutdown);
+        let drain = tokio::spawn(async move { shutdown.drain().await });
+        let Some(LocationStateDbOperation::Upsert(initial, WriteSource::Snapshot)) =
+            operations.recv().await
+        else {
+            panic!("expected snapshot flush");
+        };
+        assert_eq!(initial, [model(1, 10, 1), model(u64::MAX, i32::MIN, 2)]);
+        let Some(LocationStateDbOperation::Upsert(live, WriteSource::Live)) =
+            operations.recv().await
+        else {
+            panic!("expected live upsert on shutdown");
+        };
+        assert_eq!(live, [model(1, i32::MAX, 3)]);
+        assert!(matches!(
+            operations.recv().await,
+            Some(LocationStateDbOperation::Delete(ids)) if ids == [u64::MAX as i64]
+        ));
+        tokio::time::timeout(Duration::from_secs(2), drain)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(operations.recv().await.is_none());
+    }
+
+    #[tokio::test]
     async fn initial_chunk_duplicates_and_live_updates_remain_ordered_across_flushes() {
         let (mut worker, mut operations) = worker();
         worker.handle_update(location(1, 10), 1).await;
@@ -774,13 +655,13 @@ mod tests {
             .handle_initial(vec![location(1, 20), location(1, 30)], 2)
             .await;
         assert!(
-            matches!(operations.try_recv().unwrap(), LocationStateDbOperation::Upsert(rows) if rows == [model(1, 30, 2)])
+            matches!(operations.try_recv().unwrap(), LocationStateDbOperation::Upsert(rows, _) if rows == [model(1, 30, 2)])
         );
         worker.handle_update(location(1, 40), 2).await;
         worker.handle_update(location(1, 50), 2).await;
         worker.flush().await;
         assert!(
-            matches!(operations.try_recv().unwrap(), LocationStateDbOperation::Upsert(rows) if rows == [model(1, 50, 2)])
+            matches!(operations.try_recv().unwrap(), LocationStateDbOperation::Upsert(rows, _) if rows == [model(1, 50, 2)])
         );
         worker.handle_initial(vec![], 2).await;
         assert!(
@@ -794,8 +675,10 @@ mod tests {
         let (mut worker, mut operations) = worker();
         worker.batch_size = 2;
         let batches = LOCATION_DB_QUEUE_CAPACITY + 3;
-        let count = batches * worker.batch_size;
-        let initial = worker.handle_initial((0..count as u64).map(|id| location(id, 10)).collect(), 1);
+        let limit = worker.snapshot_limit();
+        let count = batches * limit;
+        let initial =
+            worker.handle_initial((0..count as u64).map(|id| location(id, 10)).collect(), 1);
         tokio::pin!(initial);
         assert!(futures::poll!(initial.as_mut()).is_pending());
         assert_eq!(operations.len(), LOCATION_DB_QUEUE_CAPACITY);
@@ -803,11 +686,12 @@ mod tests {
         let (_, ids) = tokio::join!(initial, async {
             let mut ids = Vec::new();
             for _ in 0..batches {
-                let LocationStateDbOperation::Upsert(rows) = operations.recv().await.unwrap() else {
+                let LocationStateDbOperation::Upsert(rows, _) = operations.recv().await.unwrap()
+                else {
                     panic!("expected an upsert batch");
                 };
-                assert_eq!(rows.len(), 2);
-                ids.extend(rows.into_iter().map(|row| row.entity_id.unwrap()));
+                assert_eq!(rows.len(), limit);
+                ids.extend(rows.iter().map(|row| row.entity_id));
             }
             ids
         });
@@ -820,12 +704,17 @@ mod tests {
         let (mut worker, operations) = worker();
         worker.batch_size = 1;
         let initial = worker.handle_initial(
-            (0..LOCATION_DB_QUEUE_CAPACITY as u64 + 2).map(|id| location(id, 10)).collect(), 1,
+            (0..((LOCATION_DB_QUEUE_CAPACITY + 2) * worker.snapshot_limit()) as u64)
+                .map(|id| location(id, 10))
+                .collect(),
+            1,
         );
         tokio::pin!(initial);
         assert!(futures::poll!(initial.as_mut()).is_pending());
         drop(operations);
-        tokio::time::timeout(Duration::from_secs(1), initial).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), initial)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -856,11 +745,11 @@ mod tests {
                     1,
                 )
                 .await;
-            let Some(LocationStateDbOperation::Upsert(rows)) = db_rx.recv().await else {
+            let Some(LocationStateDbOperation::Upsert(rows, _)) = db_rx.recv().await else {
                 panic!("chunk snapshot must enqueue an upsert, not a delete");
             };
             assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0].entity_id.clone().unwrap(), entity_id as i64);
+            assert_eq!(rows[0].entity_id, entity_id as i64);
         }
         worker.handle_initial(Vec::new(), 1).await;
         assert!(db_rx.try_recv().is_err());

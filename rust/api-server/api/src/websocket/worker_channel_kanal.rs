@@ -128,7 +128,6 @@ impl<T: Send + 'static> UnboundedReceiver<T> {
         Ok(value)
     }
 
-    #[cfg(test)]
     pub(crate) async fn recv_many(&mut self, buffer: &mut Vec<T>, limit: usize) -> usize {
         if limit == 0 {
             return 0;

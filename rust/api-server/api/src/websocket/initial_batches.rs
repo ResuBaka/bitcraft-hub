@@ -52,7 +52,7 @@ impl<T> Drop for InitialBatches<T> {
 
 pub(crate) fn send_initial<T: Send + 'static>(
     worker: &'static str,
-    tx: &UnboundedSender<SpacetimeUpdateMessages<T>>,
+    tx: &UnboundedSender<impl From<SpacetimeUpdateMessages<T>>>,
     rows: Vec<T>,
     region: entity::shared::Region,
     batch_rows: usize,
@@ -190,7 +190,9 @@ mod tests {
             for closed_before_send in [false, true] {
                 let drops = Arc::new(AtomicUsize::new(0));
                 let input = (0..5).map(|_| Row(Arc::clone(&drops))).collect();
-                let (tx, mut rx) = super::super::worker_channel::unbounded_channel();
+                let (tx, mut rx) = super::super::worker_channel::unbounded_channel::<
+                    SpacetimeUpdateMessages<Row>,
+                >();
                 if closed_before_send {
                     drop(rx);
                     send_initial("test", &tx, input, 7, batch_rows);

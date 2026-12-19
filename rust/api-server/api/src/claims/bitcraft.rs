@@ -350,13 +350,13 @@ impl ClaimLocalStateWorker {
 }
 
 impl BatchedWorker for ClaimLocalStateWorker {
-    type Entity = ClaimLocalState;
+    type Message = SpacetimeUpdateMessages<ClaimLocalState>;
 
-    fn rx(&mut self) -> &mut UnboundedReceiver<SpacetimeUpdateMessages<Self::Entity>> {
+    fn rx(&mut self) -> &mut UnboundedReceiver<Self::Message> {
         &mut self.rx
     }
 
-    fn tx(&self) -> UnboundedSender<SpacetimeUpdateMessages<Self::Entity>> {
+    fn tx(&self) -> UnboundedSender<Self::Message> {
         self.tx.clone()
     }
 
@@ -378,7 +378,7 @@ impl BatchedWorker for ClaimLocalStateWorker {
 
     fn reset_batch(&mut self) {}
 
-    async fn handle_message(&mut self, msg: SpacetimeUpdateMessages<Self::Entity>) {
+    async fn handle_message(&mut self, msg: Self::Message) {
         self.process_message(msg).await;
     }
 
@@ -781,13 +781,13 @@ impl ClaimMemberStateWorker {
 }
 
 impl BatchedWorker for ClaimMemberStateWorker {
-    type Entity = ClaimMemberState;
+    type Message = SpacetimeUpdateMessages<ClaimMemberState>;
 
-    fn rx(&mut self) -> &mut UnboundedReceiver<SpacetimeUpdateMessages<Self::Entity>> {
+    fn rx(&mut self) -> &mut UnboundedReceiver<Self::Message> {
         &mut self.rx
     }
 
-    fn tx(&self) -> UnboundedSender<SpacetimeUpdateMessages<Self::Entity>> {
+    fn tx(&self) -> UnboundedSender<Self::Message> {
         self.tx.clone()
     }
 
@@ -809,7 +809,7 @@ impl BatchedWorker for ClaimMemberStateWorker {
 
     fn reset_batch(&mut self) {}
 
-    async fn handle_message(&mut self, msg: SpacetimeUpdateMessages<Self::Entity>) {
+    async fn handle_message(&mut self, msg: Self::Message) {
         self.process_message(msg).await;
     }
 
@@ -1208,13 +1208,13 @@ impl ClaimTechStateWorker {
 }
 
 impl BatchedWorker for ClaimTechStateWorker {
-    type Entity = ClaimTechState;
+    type Message = SpacetimeUpdateMessages<ClaimTechState>;
 
-    fn rx(&mut self) -> &mut UnboundedReceiver<SpacetimeUpdateMessages<Self::Entity>> {
+    fn rx(&mut self) -> &mut UnboundedReceiver<Self::Message> {
         &mut self.rx
     }
 
-    fn tx(&self) -> UnboundedSender<SpacetimeUpdateMessages<Self::Entity>> {
+    fn tx(&self) -> UnboundedSender<Self::Message> {
         self.tx.clone()
     }
 
@@ -1236,7 +1236,7 @@ impl BatchedWorker for ClaimTechStateWorker {
 
     fn reset_batch(&mut self) {}
 
-    async fn handle_message(&mut self, msg: SpacetimeUpdateMessages<Self::Entity>) {
+    async fn handle_message(&mut self, msg: Self::Message) {
         self.process_message(msg).await;
     }
 

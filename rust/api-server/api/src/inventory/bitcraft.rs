@@ -561,13 +561,13 @@ impl InventoryStateWorker {
 }
 
 impl BatchedWorker for InventoryStateWorker {
-    type Entity = Option<InventoryState>;
+    type Message = InventoryMessage;
 
-    fn rx(&mut self) -> &mut UnboundedReceiver<SpacetimeUpdateMessages<Self::Entity>> {
+    fn rx(&mut self) -> &mut UnboundedReceiver<Self::Message> {
         &mut self.rx
     }
 
-    fn tx(&self) -> UnboundedSender<SpacetimeUpdateMessages<Self::Entity>> {
+    fn tx(&self) -> UnboundedSender<Self::Message> {
         self.tx.clone()
     }
 
@@ -593,7 +593,7 @@ impl BatchedWorker for InventoryStateWorker {
 
     fn reset_batch(&mut self) {}
 
-    async fn handle_message(&mut self, msg: SpacetimeUpdateMessages<Self::Entity>) {
+    async fn handle_message(&mut self, msg: Self::Message) {
         self.process_message(msg).await;
     }
 

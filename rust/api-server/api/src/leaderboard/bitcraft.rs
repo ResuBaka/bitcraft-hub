@@ -842,13 +842,13 @@ impl ExperienceStateWorker {
 }
 
 impl BatchedWorker for ExperienceStateWorker {
-    type Entity = ExperienceState;
+    type Message = SpacetimeUpdateMessages<ExperienceState>;
 
-    fn rx(&mut self) -> &mut UnboundedReceiver<SpacetimeUpdateMessages<Self::Entity>> {
+    fn rx(&mut self) -> &mut UnboundedReceiver<Self::Message> {
         &mut self.rx
     }
 
-    fn tx(&self) -> UnboundedSender<SpacetimeUpdateMessages<Self::Entity>> {
+    fn tx(&self) -> UnboundedSender<Self::Message> {
         self.tx.clone()
     }
 
@@ -867,7 +867,9 @@ impl BatchedWorker for ExperienceStateWorker {
     }
 
     fn is_idle(&self) -> bool {
-        self.pending.upserts.is_empty() && self.pending.deletes.is_empty() && self.pending.claim_history.is_empty()
+        self.pending.upserts.is_empty()
+            && self.pending.deletes.is_empty()
+            && self.pending.claim_history.is_empty()
     }
 
     fn reset_batch(&mut self) {}

@@ -48,13 +48,13 @@ impl WorkerSendMetrics {
 
     pub(super) fn send<T>(
         &self,
-        tx: &super::worker_channel::UnboundedSender<super::SpacetimeUpdateMessages<T>>,
+        tx: &super::worker_channel::UnboundedSender<impl From<super::SpacetimeUpdateMessages<T>>>,
         message: super::SpacetimeUpdateMessages<T>,
     ) {
         self.sent
             .get_or_init(|| metrics::counter!("worker_queue_sent_total", "worker" => self.worker))
             .increment(1);
-        if tx.send(message).is_err() {
+        if tx.send(message.into()).is_err() {
             self.errors
                 .get_or_init(
                     || metrics::counter!("worker_queue_send_errors_total", "worker" => self.worker),

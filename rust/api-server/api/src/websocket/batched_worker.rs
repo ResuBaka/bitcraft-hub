@@ -1,9 +1,12 @@
+use super::WorkerReceiveMetrics;
 use super::worker_channel::{UnboundedReceiver, UnboundedSender};
-use super::{SpacetimeUpdateMessages, WorkerReceiveMetrics};
 use std::future::Future;
 use std::pin::Pin;
 use tokio::time::Duration;
 use tokio::time::{Instant, Sleep, sleep_until};
+
+const BURST_ROWS: usize = 32;
+const BURST_IDLE: Duration = Duration::from_millis(75);
 
 /// Event writers consume either a bounded Tokio queue or a shutdown-aware worker queue.
 pub(crate) trait DbBatchInput<T> {
@@ -39,9 +42,15 @@ pub(crate) async fn collect_db_batch<T>(
     if count == 0 || count == limit || delay.is_zero() {
         return count;
     }
-    let timeout = tokio::time::sleep(delay);
+    let deadline = Instant::now() + delay;
+    let timeout = sleep_until(deadline);
     tokio::pin!(timeout);
     while batch.len() < limit {
+        if batch.len() >= BURST_ROWS {
+            timeout
+                .as_mut()
+                .reset(deadline.min(Instant::now() + BURST_IDLE));
+        }
         let remaining = limit - batch.len();
         tokio::select! {
             biased;
@@ -57,6 +66,7 @@ pub(crate) async fn collect_db_batch<T>(
 pub(crate) struct BatchTimer {
     delay: Duration,
     deadline: Option<Instant>,
+    idle: Option<Instant>,
     sleep: Option<Pin<Box<Sleep>>>,
 }
 
@@ -65,15 +75,18 @@ impl BatchTimer {
         Self {
             delay,
             deadline: None,
+            idle: None,
             sleep: None,
         }
     }
 
     pub(crate) fn start(&mut self) {
+        let now = Instant::now();
+        self.idle = Some(now + BURST_IDLE);
         if self.deadline.is_none() {
-            let deadline = Instant::now() + self.delay;
+            let deadline = now + self.delay;
             self.deadline = Some(deadline);
-            self.sleep = Some(Box::pin(sleep_until(deadline)));
+            self.sleep = Some(Box::pin(sleep_until(deadline.min(now + BURST_IDLE))));
         }
     }
 
@@ -81,27 +94,34 @@ impl BatchTimer {
         self.deadline.is_some_and(|end| Instant::now() >= end)
     }
 
+    // At the tail of a burst, don't park ready writes for a whole window.
+    // More input may extend the idle interval, never the first-row deadline.
     pub(crate) async fn elapsed(&mut self) {
-        // Cancelling this select branch drops only a borrow, not the registered
-        // Sleep. It is pinned once per active batch and never reset by messages.
-        match self.sleep.as_mut() {
-            Some(sleep) => sleep.as_mut().await,
-            None => std::future::pending().await,
+        // Recheck the latest idle deadline only when the sleep wakes, avoiding
+        // timer-wheel updates for each message in a continuously active batch.
+        let (Some(sleep), Some(limit), Some(idle)) = (&mut self.sleep, self.deadline, self.idle)
+        else {
+            return std::future::pending().await;
+        };
+        sleep.as_mut().await;
+        let end = limit.min(idle);
+        if Instant::now() < end {
+            sleep.as_mut().reset(end);
+            sleep.as_mut().await;
         }
     }
 }
 
 pub(crate) trait BatchedWorker {
-    type Entity;
+    type Message: Send + 'static;
 
-    fn rx(&mut self) -> &mut UnboundedReceiver<SpacetimeUpdateMessages<Self::Entity>>;
+    fn rx(&mut self) -> &mut UnboundedReceiver<Self::Message>;
 
-    fn tx(&self) -> UnboundedSender<SpacetimeUpdateMessages<Self::Entity>>;
+    fn tx(&self) -> UnboundedSender<Self::Message>;
 
     fn start(self, shutdown: &crate::shutdown::Shutdown)
     where
         Self: Sized + Send + 'static,
-        Self::Entity: Send + 'static,
     {
         shutdown.spawn_worker(async move {
             let mut worker = self;
@@ -119,10 +139,7 @@ pub(crate) trait BatchedWorker {
 
     fn reset_batch(&mut self);
 
-    fn handle_message(
-        &mut self,
-        msg: SpacetimeUpdateMessages<Self::Entity>,
-    ) -> impl Future<Output = ()> + Send;
+    fn handle_message(&mut self, msg: Self::Message) -> impl Future<Output = ()> + Send;
 
     fn flush(&mut self) -> impl Future<Output = ()> + Send;
 }
@@ -130,48 +147,52 @@ pub(crate) trait BatchedWorker {
 pub(crate) async fn run_batched_worker<W>(worker: &mut W)
 where
     W: BatchedWorker + Send,
-    W::Entity: Send + 'static,
 {
     tracing::info!(worker = worker.worker_name(), "Worker started");
     let receive_metrics = WorkerReceiveMetrics::new(worker.worker_name());
+    // Bound the work per cooperative receive. A single receive may span multiple
+    // flushes; never let a queue burst move a row across its deadline or barrier.
+    const READY_LIMIT: usize = 32;
+    let mut ready = Vec::new();
+    let mut timer = BatchTimer::new(worker.batch_delay());
     loop {
-        let mut timer = BatchTimer::new(worker.batch_delay());
-
-        loop {
-            tokio::select! {
-                msg = worker.rx().recv() => {
-                    let Some(msg) = msg else { break; };
-                    timer.start();
-                    receive_metrics.record(1);
-                    worker.handle_message(msg).await;
-                    if worker.should_flush() {
-                        break;
-                    }
-                }
-                _ = timer.elapsed() => {
-                    break;
-                }
-                else => {
-                    break;
-                }
+        let count = tokio::select! {
+            biased;
+            _ = timer.elapsed() => {
+                worker.flush().await;
+                worker.reset_batch();
+                timer = BatchTimer::new(worker.batch_delay());
+                continue;
             }
-        }
-
-        worker.flush().await;
-        worker.reset_batch();
-
-        if worker.is_idle() && worker.rx().is_closed() && worker.rx().is_empty() {
+            count = worker.rx().recv_many(&mut ready, READY_LIMIT) => count,
+        };
+        if count == 0 {
+            if !worker.is_idle() {
+                worker.flush().await;
+                worker.reset_batch();
+            }
             tracing::warn!(
                 worker = worker.worker_name(),
                 "Worker is idle and worker closed, exiting"
             );
             break;
         }
+        receive_metrics.record(count);
+        for msg in ready.drain(..) {
+            timer.start();
+            worker.handle_message(msg).await;
+            if worker.should_flush() || timer.is_due() {
+                worker.flush().await;
+                worker.reset_batch();
+                timer = BatchTimer::new(worker.batch_delay());
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::SpacetimeUpdateMessages;
     use super::super::worker_channel::{UnboundedReceiver, UnboundedSender, unbounded_channel};
     use super::*;
 
@@ -216,6 +237,27 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap(), 3);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn burst_tail_flushes_early_without_sliding_past_the_original_deadline() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        for i in 0..BURST_ROWS {
+            tx.try_send(i).unwrap();
+        }
+        let mut batch = Vec::new();
+        let start = Instant::now();
+        assert_eq!(
+            collect_db_batch(&mut rx, &mut batch, 64, Duration::from_secs(2)).await,
+            BURST_ROWS
+        );
+        assert_eq!(start.elapsed(), BURST_IDLE);
+        let mut timer = BatchTimer::new(Duration::from_millis(100));
+        timer.start();
+        tokio::time::advance(Duration::from_millis(50)).await;
+        timer.start();
+        timer.elapsed().await;
+        assert_eq!(start.elapsed(), BURST_IDLE + Duration::from_millis(100));
+    }
+
     struct TestWorker {
         rx: UnboundedReceiver<SpacetimeUpdateMessages<u8>>,
         flushed: UnboundedSender<Vec<u8>>,
@@ -225,7 +267,7 @@ mod tests {
     }
 
     impl BatchedWorker for TestWorker {
-        type Entity = u8;
+        type Message = SpacetimeUpdateMessages<u8>;
         fn rx(&mut self) -> &mut UnboundedReceiver<SpacetimeUpdateMessages<u8>> {
             &mut self.rx
         }
@@ -379,6 +421,28 @@ mod tests {
         assert_eq!(batches.try_recv().unwrap(), vec![0, 1]);
         assert_eq!(batches.try_recv().unwrap(), vec![2, 3]);
         assert_eq!(batches.try_recv().unwrap(), vec![4]);
+        assert!(batches.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn expired_window_splits_a_ready_burst_across_receives() {
+        let (tx, rx) = unbounded_channel();
+        let (flushed, mut batches) = unbounded_channel();
+        let mut worker = TestWorker {
+            rx,
+            flushed,
+            messages: Vec::new(),
+            delay: Duration::ZERO,
+            limit: 100,
+        };
+        for id in 0..70 {
+            tx.send(message(id)).unwrap();
+        }
+        drop(tx);
+        run_batched_worker(&mut worker).await;
+        for id in 0..70 {
+            assert_eq!(batches.try_recv().unwrap(), vec![id]);
+        }
         assert!(batches.try_recv().is_err());
     }
 

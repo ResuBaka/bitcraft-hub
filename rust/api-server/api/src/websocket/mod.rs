@@ -126,7 +126,7 @@ fn reconnect_delay(tries: u32, base_wait_secs: u64) -> Duration {
 
 fn send_worker_message<T>(
     worker_name: &str,
-    tx: &UnboundedSender<SpacetimeUpdateMessages<T>>,
+    tx: &UnboundedSender<impl From<SpacetimeUpdateMessages<T>>>,
     message: SpacetimeUpdateMessages<T>,
 ) {
     metrics::counter!(
@@ -134,7 +134,7 @@ fn send_worker_message<T>(
         &[("worker", worker_name.to_string())]
     )
     .increment(1);
-    if tx.send(message).is_err() {
+    if tx.send(message.into()).is_err() {
         metrics::counter!(
             "worker_queue_send_errors_total",
             &[("worker", worker_name.to_string())]
@@ -427,7 +427,7 @@ async fn connect_to_db_logic(
     >,
     permission_state_tx: &UnboundedSender<SpacetimeUpdateMessages<PermissionState>>,
     portal_state_tx: &UnboundedSender<SpacetimeUpdateMessages<PortalState>>,
-    location_state_tx: &UnboundedSender<SpacetimeUpdateMessages<LocationState>>,
+    location_state_tx: &UnboundedSender<crate::location_state::bitcraft::Message>,
     progressive_action_state_tx: &UnboundedSender<SpacetimeUpdateMessages<ProgressiveActionState>>,
     public_progressive_action_state_tx: &UnboundedSender<SpacetimeUpdateMessages<PublicProgressiveActionState>>,
 ) -> anyhow::Result<()> {

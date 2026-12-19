@@ -133,7 +133,7 @@ where
     E::Model: Sync + PartialEq + IntoActiveModel<E::ActiveModel>,
     K: Copy + Eq + Hash + TryGetableMany + Into<Value> + Send + Sync,
 {
-    type Entity = T;
+    type Message = Message<T>;
     fn rx(&mut self) -> &mut UnboundedReceiver<Message<T>> {
         &mut self.rx
     }

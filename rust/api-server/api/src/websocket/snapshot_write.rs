@@ -13,6 +13,7 @@ macro_rules! arrays {
     };
 }
 
+pub(crate) mod copy;
 mod custom;
 mod regional;
 pub(crate) use custom::{extraction_writer, players};

@@ -8,6 +8,7 @@ mod claim_tech_desc;
 mod claim_tech_state;
 mod claims;
 mod collectible_desc;
+mod compact;
 mod config;
 mod crafting;
 mod crafting_recipe_desc;
