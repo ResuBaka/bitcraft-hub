@@ -236,9 +236,10 @@ b35 SHA-256: `e5f105b4e02f6100a4b593e746bd1fa81586a750f4e6b824bdc7db2baec2e155`.
 
 ### Changes since b16
 
-* The vendored SDK decodes short frames already available on a native
-  socket in up to eight batches of 192 frames, delivering them in arrival
-  order. Capture and debug logging retain serial decoding.
+* The SDK decodes short frames already available on a native socket in up
+  to eight batches of 192 frames, delivering them in arrival order. Capture
+  and debug logging retain serial decoding. This optimization now lives in
+  the SDK fork under `parallel-frame-decoding`.
 * Snapshot limits rise to 150,000 location rows (up to three concurrent
   writes), 81,920 vault collectibles and 12,000 inventories. Sparse
   vault repairs can share a write across comparison batches. These limits

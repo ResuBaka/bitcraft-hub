@@ -11,9 +11,8 @@ ENV CARGO_PROFILE_RELEASE_OPT_LEVEL=3 \
     CARGO_PROFILE_RELEASE_LTO=thin
 
 COPY --from=planner /usr/src/api-server/recipe.json recipe.json
-# Patched path dependencies live outside the workspace recipe.
+# The patched WebSocket transport lives outside the workspace recipe.
 COPY vendor/tokio-websockets vendor/tokio-websockets
-COPY vendor/spacetimedb-sdk vendor/spacetimedb-sdk
 # Build dependencies - this is the caching Docker layer!
 RUN apt update && apt install cmake binutils -y
 RUN cargo chef cook --release --recipe-path recipe.json

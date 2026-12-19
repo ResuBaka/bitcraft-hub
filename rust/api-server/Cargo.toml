@@ -18,7 +18,7 @@ opt-level = 1
 opt-level = 3
 
 [workspace]
-exclude = ["vendor/tokio-websockets", "vendor/spacetimedb-sdk"]
+exclude = ["vendor/tokio-websockets"]
 members = [".", "api", "service", "entity", "migration", "game_module", "game_global_module"]
 
 [workspace.dependencies]
@@ -35,8 +35,8 @@ rayon = "1.12.0"
 anyhow = "1.0.105"
 clap = { version = "4.6.9", features = ["derive"] }
 axum-codec = { version = "0.0.20", features = ["serde", "json", "msgpack"] }
-# Keep the vendored SDK, its SpacetimeDB dependencies and the bindings on the same revision.
-spacetimedb-sdk = { git = "https://github.com/ResuBaka/SpacetimeDB", rev = "b89d7282c3ab06c4c9bc9e45c06b65dd4e2095ff", default-features = false, features = ["streaming-decompression", "native-small-gzip"] }
+# Keep the standalone api/benches/sdk-decode manifest on the same SDK revision.
+spacetimedb-sdk = { git = "https://github.com/ResuBaka/SpacetimeDB", rev = "31d899c4528968647062de0de8e5fcaa492fe88e", default-features = false, features = ["streaming-decompression", "native-small-gzip", "parallel-frame-decoding"] }
 ts-rs = "12.0.1"
 tracing = "0.1.44"
 chrono = "0.4.45"
@@ -61,6 +61,3 @@ mimalloc-safe = { version = "0.1.71", features = ["v3"] }
 [patch.crates-io]
 # Release oversized snapshot read buffers between SDK messages.
 tokio-websockets = { path = "vendor/tokio-websockets" }
-
-[patch."https://github.com/ResuBaka/SpacetimeDB"]
-spacetimedb-sdk = { path = "vendor/spacetimedb-sdk" }

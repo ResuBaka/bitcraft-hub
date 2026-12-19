@@ -233,7 +233,17 @@ and per-player notification read cursors are not needed for these views.
 BitCraftPublic also defines a membership blacklist, which is absent from this
 project's checked-in global bindings.
 
-#### Upstream WebSocket TLS
+#### SpacetimeDB SDK and WebSocket TLS
+
+The API pins the [Rust SDK fork](https://github.com/ResuBaka/SpacetimeDB)
+in `rust/api-server/Cargo.toml`. Its `parallel-frame-decoding` feature
+decodes bursts of short frames in parallel and delivers them in wire order.
+Capture and debug logging use serial decoding. The local `tokio-websockets`
+patch releases oversized read buffers after snapshots.
+
+When regenerating regional and global bindings, check that row types shared
+with private staging tables retain all public indexed columns. Keep the
+existing per-type query helpers if the CLI drops those indexes.
 
 The SpacetimeDB SDK uses `tokio-websockets`. For `wss://`, the API defaults
 to Rustls with ring and the platform certificate verifier over raw TCP.
