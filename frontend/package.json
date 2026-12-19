@@ -8,30 +8,33 @@
     "generate": "nuxt generate",
     "preview": "nuxt preview",
     "test": "bun test tests",
+    "generate:websocket": "protoc --plugin=protoc-gen-ts_proto=node_modules/.bin/protoc-gen-ts_proto -I ../rust/api-server/api/src/websocket/protobuf --ts_proto_out=app/generated --ts_proto_opt=snakeToCamel=false,forceLong=bigint,oneof=unions-value,outputJsonMethods=false,outputPartialMethods=false,useNullAsOptional=true,env=browser websocket.proto",
     "postinstall": "nuxt prepare",
     "format": "oxfmt format ./app --write",
     "format:check": "oxfmt format ./app"
   },
   "dependencies": {
     "@antfu/utils": "^9.3.0",
-    "@nuxt/ui": "^4.13.1",
+    "@bufbuild/protobuf": "2.17.0",
+    "@nuxt/ui": "^4.13.2",
     "@pinia/nuxt": "^1.0.3",
-    "@tanstack/charts": "^1.5.0",
+    "@tanstack/charts": "^1.5.1",
     "gridstack": "^14.1.1",
     "msgpackr": "^2.1.4",
-    "nuxt": "^4.7.0",
+    "nuxt": "^4.7.1",
     "ol": "10.11.0",
     "tailwindcss": "^4.3.5",
-    "vue": "^3.6.0-rc.16"
+    "vue": "^3.6.0-rc.19"
   },
   "overrides": {
-    "vue": "^3.6.0-rc.16",
-    "@nuxt/devtools": "^4.0.0"
+    "vue": "^3.6.0-rc.19",
+    "@nuxt/devtools": "^4.3.0"
   },
   "devDependencies": {
     "@vueuse/core": "^15.1.0",
     "@vueuse/shared": "^15.1.0",
-    "oxfmt": "^0.80.0",
-    "oxlint": "^1.95.0"
+    "oxfmt": "^0.83.0",
+    "oxlint": "^1.98.0",
+    "ts-proto": "2.25.0"
   }
 }

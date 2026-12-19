@@ -9,9 +9,11 @@ use axum::{
     http::StatusCode,
 };
 use axum_codec::Codec;
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use service::Query;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 use tokio::time::{Duration, MissedTickBehavior};
 use ts_rs::TS;
 
@@ -36,45 +38,45 @@ pub(crate) struct LeaderboardBoard {
 #[ts(export)]
 pub(crate) struct LeaderboardBoardRow {
     // Use a decimal string so every player ID is exact in the browser.
-    player_id: String,
-    player_name: Option<String>,
-    signed_in: bool,
+    pub(crate) player_id: String,
+    pub(crate) player_name: Option<String>,
+    pub(crate) signed_in: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    experience: Option<i64>,
+    pub(crate) experience: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    level: Option<i32>,
+    pub(crate) level: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    time_played: Option<i64>,
+    pub(crate) time_played: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    tool: Option<super::LeaderboardTool>,
+    pub(crate) tool: Option<super::LeaderboardTool>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
 #[ts(export)]
 pub(crate) struct LeaderboardBoardUpdate {
     pub(crate) board_id: i32,
-    epoch: String,
-    revision: u32,
-    rows: Vec<LeaderboardBoardRow>,
+    pub(crate) epoch: String,
+    pub(crate) revision: u32,
+    pub(crate) rows: Vec<LeaderboardBoardRow>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
 #[ts(export)]
 pub(crate) struct LeaderboardBoardDelta {
     pub(crate) board_id: i32,
-    epoch: String,
-    base_revision: u32,
-    revision: u32,
-    upserts: Vec<LeaderboardBoardRow>,
+    pub(crate) epoch: String,
+    pub(crate) base_revision: u32,
+    pub(crate) revision: u32,
+    pub(crate) upserts: Vec<LeaderboardBoardRow>,
     // Indexes into the old order followed by new IDs from `upserts`.
     // Besides rank changes, an omitted index identifies a removal.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    order: Option<Vec<u8>>,
+    pub(crate) order: Option<Vec<u8>>,
 }
 
 #[derive(Serialize, TS)]
@@ -242,9 +244,10 @@ struct BoardRevision {
     rows: Vec<LeaderboardBoardRow>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct PublishedBoard {
-    history: VecDeque<BoardRevision>,
+    // When a reconnect overlaps publication, copy just the revision handles.
+    history: VecDeque<Arc<BoardRevision>>,
 }
 
 impl PublishedBoard {
@@ -257,7 +260,7 @@ impl PublishedBoard {
         if self.history.len() == RETAINED_REVISIONS {
             self.history.pop_front();
         }
-        self.history.push_back(BoardRevision { revision, rows });
+        self.history.push_back(Arc::new(BoardRevision { revision, rows }));
         Some(revision)
     }
 
@@ -350,7 +353,7 @@ impl PublishedBoard {
 
 pub(crate) struct LiveBoards {
     epoch: String,
-    published: dashmap::DashMap<i32, PublishedBoard>,
+    published: RwLock<HashMap<i32, Arc<PublishedBoard>>>,
 }
 
 impl Default for LiveBoards {
@@ -374,9 +377,8 @@ impl LiveBoards {
         } else {
             None
         };
-        self.published
-            .get(&board_id)?
-            .frame(board_id, &self.epoch, base)
+        let board = self.published.read().get(&board_id).cloned()?;
+        board.frame(board_id, &self.epoch, base)
     }
 
     fn publish(
@@ -385,9 +387,15 @@ impl LiveBoards {
         rows: Vec<LeaderboardBoardRow>,
         snapshots: bool,
     ) -> [Option<OutboundWebSocketMessages>; 2] {
-        let mut board = self.published.entry(board_id).or_default();
-        let Some(revision) = board.update(rows) else {
-            return [None, None];
+        // One periodic publisher. Release the lock before building frames and
+        // comparing their JSON and MessagePack sizes, just as on reconnect.
+        let (board, revision) = {
+            let mut published = self.published.write();
+            let board = published.entry(board_id).or_default();
+            let Some(revision) = Arc::make_mut(board).update(rows) else {
+                return [None, None];
+            };
+            (Arc::clone(board), revision)
         };
         [
             snapshots.then(|| {
@@ -575,6 +583,33 @@ mod tests {
     }
 
     #[test]
+    fn reconnect_can_finish_from_its_snapshot_after_history_rolls_over() {
+        let live = LiveBoards::default();
+        let mut rows = sample_rows();
+        live.publish(42, rows.clone(), false);
+        rows[0].experience = Some(1_501);
+        live.publish(42, rows.clone(), false);
+        let reconnect = Arc::clone(&live.published.read()[&42]);
+
+        for i in 0..RETAINED_REVISIONS {
+            rows[0].experience = Some(2_000 + i as i64);
+            live.publish(42, rows.clone(), false);
+        }
+
+        let Some(OutboundWebSocketMessages::LeaderboardBoardDelta(delta)) =
+            reconnect.frame(42, &live.epoch, Some(1))
+        else {
+            panic!("expected a delta from the retained snapshot")
+        };
+        assert_eq!((delta.base_revision, delta.revision), (1, 2));
+        assert_eq!(delta.upserts[0].experience, Some(1_501));
+        assert!(matches!(
+            live.sync(42, Some(&live.epoch), Some(1)),
+            Some(OutboundWebSocketMessages::LeaderboardBoardReset(snapshot)) if snapshot.rows == rows
+        ));
+    }
+
+    #[test]
     fn a_board_wide_change_prefers_a_smaller_snapshot() {
         let live = LiveBoards::default();
         let mut rows = sample_rows();
@@ -599,9 +634,7 @@ mod tests {
         let (other_tx, other_rx) = kanal::bounded_async(2);
         for (client, tx, id) in [("selected", selected_tx, -1), ("other", other_tx, 42)] {
             let client = client.to_owned();
-            clients
-                .add_client(client.clone(), tx, crate::WebsocketEncoding::MessagePack)
-                .await;
+            clients.add_client(client.clone(), tx).await;
             clients
                 .add_topic_to_client(&client, "leaderboard_board", Some(id))
                 .await;
@@ -613,7 +646,7 @@ mod tests {
             rows: Vec::new(),
         });
         clients
-            .broadcast_topics(message.topics().unwrap(), &message)
+            .broadcast_topics(message.topics().unwrap(), message)
             .await;
         assert!(selected_rx.try_recv().unwrap().is_some());
         assert!(other_rx.try_recv().unwrap().is_none());

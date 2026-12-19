@@ -51,7 +51,9 @@ use crate::config::{Config, TechTierResearchMap};
 use crate::leaderboard::{
     EXCLUDED_USERS_FROM_LEADERBOARD, Leaderboard, RankingSystem, experience_to_level,
 };
-use crate::websocket::{InboundWebSocketMessages, OutboundWebSocketMessages};
+use crate::websocket::{
+    InboundWebSocketMessages, OutboundWebSocketMessages, outbound::QueuedMessage,
+};
 use axum::extract::{MatchedPath, Query, Request, State};
 use axum::http::{HeaderValue, Version};
 use axum::middleware::Next;
@@ -72,7 +74,7 @@ use service::sea_orm::{Database, DatabaseConnection};
 use sockudo_ws::{
     Config as WebSocketConfig, Message,
     axum_integration::{WebSocket, WebSocketUpgrade},
-    deflate::DeflateConfig,
+    deflate::{DeflateConfig, DeflateWindowBits},
 };
 use spacetimedb_sdk::Identity;
 use spacetimedb_sdk::unstable::CLIENT_METRICS;
@@ -581,6 +583,7 @@ mod database_metric_tests {
 #[derive(Deserialize)]
 struct QueryWebsocketOptions {
     encoding: Option<WebsocketEncoding>,
+    protocol: Option<String>,
     stream: Option<websocket::atlas_players::StreamKind>,
     regions: Option<String>,
 }
@@ -591,6 +594,11 @@ async fn websocket_handler(
     State(state): State<AppState>,
     Query(websocket_options): Query<QueryWebsocketOptions>,
 ) -> impl IntoResponse {
+    let protobuf = websocket_options.encoding == Some(WebsocketEncoding::Protobuf);
+    if protobuf && websocket_options.stream.is_some() {
+        // Atlas streams use their own snapshot and delta protocols.
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     let filter = match world_map::RegionFilter::parse(
         websocket_options
             .stream
@@ -603,8 +611,17 @@ async fn websocket_handler(
     tracing::debug!("Websocket upgraded with version: {version:?}");
     let clients = state.shutdown.clients.clone();
     let config = WebSocketConfig::builder()
+        // Incoming messages are usually small subscription requests. The read
+        // buffer grows for larger frames, independently of the message limit.
+        .read_buffer_size(4 * 1024)
         .deflate_config(DeflateConfig {
+            // Keep an 8 KiB outgoing history per client. Leave the incoming
+            // window unrestricted for clients that don't negotiate its size.
+            server_max_window_bits: DeflateWindowBits::Bits13,
             compression_level: 1,
+            // Many repeated Protobuf events are below the default 32-byte
+            // threshold but still benefit from the shared DEFLATE history.
+            compression_threshold: if protobuf { 16 } else { 32 },
             ..Default::default()
         })
         // Keep the existing lifetime semantics for quiet subscriptions.
@@ -638,14 +655,30 @@ async fn websocket(
     if state.shutdown.stop.is_cancelled() {
         return;
     }
+    if websocket_options.encoding == Some(WebsocketEncoding::Protobuf) {
+        // Unversioned connections predate negotiation and always mean v1.
+        let protocol = websocket_options.protocol.as_deref().unwrap_or("bitcraft.websocket.v1");
+        if protocol != websocket::protobuf::PROTOCOL {
+            // Browsers can't read an HTTP upgrade error. Use a WebSocket close
+            // before registering the client or sending any application data.
+            let _ = stream.close(4001, websocket::protobuf::PROTOCOL).await;
+            return;
+        }
+    }
     use websocket::atlas_players::StreamKind;
     match websocket_options.stream {
         Some(StreamKind::AtlasPlayers) => {
-            state.atlas_players.serve(stream, state.shutdown.stop.clone(), filter).await;
+            state
+                .atlas_players
+                .serve(stream, state.shutdown.stop.clone(), filter)
+                .await;
             return;
         }
         Some(StreamKind::AtlasResources) => {
-            state.resource_updates.serve(stream, state.shutdown.stop.clone(), filter).await;
+            state
+                .resource_updates
+                .serve(stream, state.shutdown.stop.clone(), filter)
+                .await;
             return;
         }
         None => {}
@@ -656,32 +689,23 @@ async fn websocket(
     let (mut sender, mut receiver) = StreamExt::split(stream);
 
     let id = nanoid::nanoid!();
+    let encoding = websocket_options
+        .encoding
+        .unwrap_or(WebsocketEncoding::Json);
 
-    // Reserve one slot for the message currently being written to the socket.
-    let (tx, rx) =
-        kanal::bounded_async::<OutboundWebSocketMessages>(WEBSOCKET_CLIENT_MAX_IN_FLIGHT - 1);
+    let (tx, rx) = kanal::bounded_async::<QueuedMessage>(WEBSOCKET_CLIENT_QUEUE_CAPACITY);
 
-    state
-        .clients_state
-        .add_client(
-            id.clone(),
-            tx.clone(),
-            websocket_options
-                .encoding
-                .unwrap_or(WebsocketEncoding::Json),
-        )
+    state.clients_state.add_client(id.clone(), tx.clone()).await;
+
+    let msg = format!("{id} joined.");
+    let _ = tx
+        .send(OutboundWebSocketMessages::Message(msg).into())
         .await;
 
-    // Now send the "joined" message to all subscribers.
-    let msg = format!("{id} joined.");
-    let _ = tx.send(OutboundWebSocketMessages::Message(msg)).await;
-
     let internal_id = id.clone();
-    let inner_state = state.clone();
     let writer_stop = stop.clone();
-    // Spawn the first task that will receive broadcast messages and send text
-    // messages over the websocket to our client.
     let mut send_task = tokio::spawn(async move {
+        let mut writer = websocket::outbound::BurstWriter::new(encoding);
         loop {
             let msg = tokio::select! { biased;
                 _ = writer_stop.cancelled() => {
@@ -690,25 +714,8 @@ async fn websocket(
                 },
                 msg = rx.recv() => match msg { Ok(msg) => msg, Err(_) => break },
             };
-            let encoding = inner_state
-                .clients_state
-                .get_encode_format_for_client(&internal_id)
-                .await;
 
-            if encoding.is_none() {
-                tracing::warn!("Could not find encoding for {internal_id}")
-            };
-
-            let encoding = encoding.unwrap();
-
-            match websocket::outbound::send(
-                &mut sender,
-                &msg,
-                encoding,
-                WEBSOCKET_CLIENT_WRITE_TIMEOUT,
-            )
-            .await
-            {
+            match writer.send(&mut sender, msg, &rx, &writer_stop).await {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
                     tracing::error!("Error sending message to client: {error}");
@@ -730,19 +737,24 @@ async fn websocket(
     let recv_state = state.clone();
     let mut recv_task = tokio::spawn(async move {
         while let Some(Ok(message)) = receiver.next().await {
-            let text = match message {
-                Message::Text(text) => text,
+            let command = match message {
+                Message::Binary(bytes) if encoding == WebsocketEncoding::Protobuf => {
+                    websocket::protobuf::decode(&bytes)
+                }
+                Message::Text(text) if encoding != WebsocketEncoding::Protobuf => {
+                    serde_json::from_slice::<InboundWebSocketMessages>(&text).map_err(Into::into)
+                }
                 Message::Ping(_) | Message::Pong(_) => continue,
-                Message::Close(_) | Message::Binary(_) => break,
+                Message::Close(_) | Message::Text(_) | Message::Binary(_) => break,
             };
-            match serde_json::from_slice::<InboundWebSocketMessages>(&text) {
+            match command {
                 Ok(message) => match message {
                     InboundWebSocketMessages::Subscribe { topics } => {
                         for topic in topics {
                             let possible_topic = topic.split_once(".");
 
                             if let Some((topic, id)) = possible_topic {
-                                let id = id.parse::<i64>().unwrap();
+                                let Ok(id) = id.parse::<i64>() else { continue };
 
                                 inner_state
                                     .clients_state
@@ -780,6 +792,10 @@ async fn websocket(
                                     .clients_state
                                     .add_topic_to_client(&inner_id, &topic, None)
                                     .await;
+                                if topic == websocket::regions::TOPIC {
+                                    let status = inner_state.regions.snapshot();
+                                    let _ = tx.send(OutboundWebSocketMessages::RegionStatus(status).into()).await;
+                                }
                             }
                         }
                     }
@@ -787,7 +803,7 @@ async fn websocket(
                         let possible_topic = topic.split_once(".");
 
                         if let Some((topic, id)) = possible_topic {
-                            let id = id.parse::<i64>().unwrap();
+                            let Ok(id) = id.parse::<i64>() else { continue };
                             inner_state
                                 .clients_state
                                 .remove_topic_from_client(&inner_id, &topic.to_string(), Some(id))
@@ -811,20 +827,29 @@ async fn websocket(
 
                         let topics = topics.unwrap();
                         let _ = tx
-                            .send(OutboundWebSocketMessages::SubscribedTopics(topics))
+                            .send(OutboundWebSocketMessages::SubscribedTopics(topics).into())
                             .await;
                     }
-                    InboundWebSocketMessages::SyncLeaderboardBoard { board_id, epoch, revision } => {
-                        if inner_state.clients_state.has_keyed_topic(
-                            &inner_id,
-                            leaderboard::live::DELTA_TOPIC,
-                            i64::from(board_id),
-                        ).await
+                    InboundWebSocketMessages::SyncLeaderboardBoard {
+                        board_id,
+                        epoch,
+                        revision,
+                    } => {
+                        if inner_state
+                            .clients_state
+                            .has_keyed_topic(
+                                &inner_id,
+                                leaderboard::live::DELTA_TOPIC,
+                                i64::from(board_id),
+                            )
+                            .await
                             && let Some(frame) = inner_state.live_leaderboards.sync(
-                                board_id, epoch.as_deref(), revision,
+                                board_id,
+                                epoch.as_deref(),
+                                revision,
                             )
                         {
-                            let _ = tx.send(frame).await;
+                            let _ = tx.send(frame.into()).await;
                         }
                     }
                 },
@@ -877,8 +902,10 @@ async fn broadcast_message(state: AppState, mut rx: UnboundedReceiver<OutboundWe
 
         if !state.clients_state.clients.read().await.is_empty() {
             for message in buffer.drain(..) {
-                if let Some(topics) = message.topics() {
-                    state.clients_state.broadcast_topics(topics, &message).await;
+                if websocket::regions::allow(&state, &message)
+                    && let Some(topics) = message.topics()
+                {
+                    state.clients_state.broadcast_topics(topics, message).await;
                 }
             }
         } else {
@@ -889,12 +916,17 @@ async fn broadcast_message(state: AppState, mut rx: UnboundedReceiver<OutboundWe
 
 // This bounds application-owned messages; OS/socket buffers are managed separately.
 const WEBSOCKET_CLIENT_MAX_IN_FLIGHT: usize = 2_000;
+// Producers can refill the queue while the entire burst is waiting for a flush.
+const WEBSOCKET_CLIENT_QUEUE_CAPACITY: usize =
+    WEBSOCKET_CLIENT_MAX_IN_FLIGHT - websocket::outbound::MAX_BURST;
 const WEBSOCKET_CLIENT_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-fn broadcast_to_clients(
-    senders: impl IntoIterator<Item = AsyncSender<OutboundWebSocketMessages>>,
-    message: &OutboundWebSocketMessages,
+fn broadcast_to_clients<'a>(
+    senders: impl IntoIterator<Item = &'a AsyncSender<QueuedMessage>>,
+    message: OutboundWebSocketMessages,
 ) {
+    // A client may have unsubscribed since the producer's interest check.
+    let message = std::cell::LazyCell::new(|| QueuedMessage::from(message));
     for sender in senders {
         match sender.try_send(message.clone()) {
             Ok(true) => {}
@@ -932,14 +964,22 @@ mod websocket_broadcast_tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         tokio::time::timeout(Duration::from_secs(5), async {
-            for compressed in [false, true] {
-                let (target, offer) = if compressed {
-                    (
-                        "/websocket?encoding=MessagePack",
-                        "Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n",
-                    )
+            let current = format!(
+                "/websocket?encoding=Protobuf&protocol={}",
+                websocket::protobuf::PROTOCOL
+            );
+            let incompatible = "/websocket?encoding=Protobuf&protocol=bitcraft.websocket.v999";
+            for (target, encoding, compressed) in [
+                ("/websocket", WebsocketEncoding::Json, false),
+                ("/websocket?encoding=MessagePack", WebsocketEncoding::MessagePack, true),
+                ("/websocket?encoding=Protobuf", WebsocketEncoding::Protobuf, false),
+                (current.as_str(), WebsocketEncoding::Protobuf, true),
+                (incompatible, WebsocketEncoding::Protobuf, false),
+            ] {
+                let offer = if compressed {
+                    "Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n"
                 } else {
-                    ("/websocket", "")
+                    ""
                 };
                 let mut stream = BufReader::new(TcpStream::connect(addr).await.unwrap());
                 stream
@@ -978,11 +1018,19 @@ mod websocket_broadcast_tests {
                     let deflate = DeflateConfig::from_params(&params).unwrap();
                     let socket =
                         CompressedWebSocketStream::client(stream, Default::default(), deflate);
-                    check_round_trip(socket, WebsocketEncoding::MessagePack).await;
+                    check_round_trip(socket, encoding).await;
                 } else {
                     assert!(extension.is_none());
-                    let socket = WebSocketStream::client(stream, Default::default());
-                    check_round_trip(socket, WebsocketEncoding::Json).await;
+                    let mut socket = WebSocketStream::client(stream, Default::default());
+                    if target == incompatible {
+                        let Message::Close(Some(reason)) = socket.next().await.unwrap().unwrap() else {
+                            panic!("incompatible client received application data");
+                        };
+                        assert_eq!(reason.code, 4001);
+                        assert_eq!(reason.reason, websocket::protobuf::PROTOCOL);
+                    } else {
+                        check_round_trip(socket, encoding).await;
+                    }
                 }
             }
         })
@@ -997,6 +1045,38 @@ mod websocket_broadcast_tests {
             + futures::Sink<Message, Error = sockudo_ws::Error>
             + Unpin,
     {
+        if encoding == WebsocketEncoding::Protobuf {
+            assert!(socket.next().await.unwrap().unwrap().is_binary());
+            // Browser command vectors: subscribe, list, unsubscribe, list.
+            // A malformed frame must not terminate the receiving task.
+            for command in [
+                &b"\x0a\x01"[..],
+                b"\x0a\x09\x0a\x07test.xx",
+                b"\x22\x07test.xx",
+                b"\x0a\x09\x0a\x07test.42",
+                b"\x12\x00",
+                b"\x22\x07test.42",
+                b"\x12\x00",
+            ] {
+                socket.send(Message::Binary(command.into())).await.unwrap();
+            }
+            for expected in [&b"\x12\x09\x0a\x07test.42"[..], b"\x12\x00"] {
+                let frame = socket.next().await.unwrap().unwrap();
+                assert!(frame.is_binary());
+                assert_eq!(frame.as_bytes(), expected);
+            }
+
+            // Exercise both directions above the compression threshold.
+            let topic = format!("{}.42", "test".repeat(20));
+            let topics = [b"\x55\x0a\x53".as_slice(), topic.as_bytes()].concat();
+            let subscribe = [b"\x0a".as_slice(), &topics].concat();
+            socket.send(Message::Binary(subscribe.into())).await.unwrap();
+            socket.send(Message::Binary(b"\x12\x00".as_slice().into())).await.unwrap();
+            let frame = socket.next().await.unwrap().unwrap();
+            assert!(frame.is_binary());
+            assert_eq!(frame.as_bytes(), [b"\x12".as_slice(), &topics].concat());
+            return;
+        }
         let decode = |frame| match (frame, encoding) {
             (Message::Text(payload), WebsocketEncoding::Json) => {
                 serde_json::from_slice(&payload).unwrap()
@@ -1010,6 +1090,20 @@ mod websocket_broadcast_tests {
             decode(socket.next().await.unwrap().unwrap()),
             OutboundWebSocketMessages::Message(_)
         ));
+
+        // A new subscriber gets the current status even without a transition.
+        socket
+            .send(Message::text(r#"{"t":"Subscribe","c":{"topics":["region_status"]}}"#))
+            .await
+            .unwrap();
+        assert!(matches!(
+            decode(socket.next().await.unwrap().unwrap()),
+            OutboundWebSocketMessages::RegionStatus(status) if status == Default::default()
+        ));
+        socket
+            .send(Message::text(r#"{"t":"Unsubscribe","c":{"topic":"region_status"}}"#))
+            .await
+            .unwrap();
 
         // A compressible, scoped topic exercises a compressed request and reply.
         let topic = format!("{}.42", "test".repeat(200));
@@ -1037,13 +1131,9 @@ mod websocket_broadcast_tests {
         let clients = ClientsState::new();
         let (tx, rx) = kanal::bounded_async(10);
         let id = "overlap".to_string();
-        clients
-            .add_client(id.clone(), tx, WebsocketEncoding::Json)
-            .await;
+        clients.add_client(id.clone(), tx).await;
         for topic in ["experience:Mining", "experience"] {
-            clients
-                .add_topic_to_client(&id, topic, Some(7))
-                .await;
+            clients.add_topic_to_client(&id, topic, Some(7)).await;
         }
         for xp in [100, 200] {
             let message = OutboundWebSocketMessages::Experience {
@@ -1054,13 +1144,14 @@ mod websocket_broadcast_tests {
                 user_id: 7,
             };
             clients
-                .broadcast_topics(message.topics().unwrap(), &message)
+                .broadcast_topics(message.topics().unwrap(), message)
                 .await;
         }
         for expected in [100, 100, 200, 200] {
-            assert!(
-                matches!(rx.try_recv().unwrap().unwrap(), OutboundWebSocketMessages::Experience { experience, .. } if experience == expected)
-            );
+            assert!(matches!(
+                rx.try_recv().unwrap().unwrap().raw(),
+                OutboundWebSocketMessages::Experience { experience, .. } if *experience == expected
+            ));
         }
         clients
             .remove_topic_from_client(&id, &"experience".into(), Some(7))
@@ -1073,10 +1164,10 @@ mod websocket_broadcast_tests {
             user_id: 7,
         };
         clients
-            .broadcast_topics(message.topics().unwrap(), &message)
+            .broadcast_topics(message.topics().unwrap(), message)
             .await;
         assert!(matches!(
-            rx.try_recv().unwrap().unwrap(),
+            rx.try_recv().unwrap().unwrap().raw(),
             OutboundWebSocketMessages::Experience {
                 experience: 300,
                 ..
@@ -1105,23 +1196,24 @@ mod websocket_broadcast_tests {
             .await;
         let message = OutboundWebSocketMessages::InsertSellOrder(order);
         clients
-            .broadcast_topics(message.topics().unwrap(), &message)
+            .broadcast_topics(message.topics().unwrap(), message.clone())
             .await;
         assert!(rx.try_recv().unwrap().is_none());
         clients
             .add_topic_to_client(&id, "insert_sell_order", None)
             .await;
         clients
-            .broadcast_topics(message.topics().unwrap(), &message)
+            .broadcast_topics(message.topics().unwrap(), message.clone())
             .await;
+        let received = rx.try_recv().unwrap().unwrap();
         assert!(matches!(
-            rx.try_recv().unwrap().unwrap(),
+            received.raw(),
             OutboundWebSocketMessages::InsertSellOrder(_)
         ));
         assert!(rx.try_recv().unwrap().is_none());
         assert_eq!(
-            axum_codec::Codec(&message).to_msgpack().unwrap(),
-            axum_codec::Codec(message.clone()).to_msgpack().unwrap()
+            axum_codec::Codec(received.raw()).to_msgpack().unwrap(),
+            axum_codec::Codec(message).to_msgpack().unwrap()
         );
     }
 
@@ -1131,9 +1223,7 @@ mod websocket_broadcast_tests {
         let (slow_tx, slow_rx) = kanal::bounded_async(1);
         let (healthy_tx, healthy_rx) = kanal::bounded_async(3);
         for (id, tx) in [("slow", slow_tx), ("healthy", healthy_tx)] {
-            clients
-                .add_client(id.into(), tx, WebsocketEncoding::Json)
-                .await;
+            clients.add_client(id.into(), tx).await;
             clients
                 .add_topic_to_client(&id.into(), "total_experience", Some(7))
                 .await;
@@ -1146,36 +1236,37 @@ mod websocket_broadcast_tests {
                 rank: 1,
             };
             clients
-                .broadcast_topics(message.topics().unwrap(), &message)
+                .broadcast_topics(message.topics().unwrap(), message)
                 .await;
         }
         assert!(slow_rx.is_closed());
         assert_eq!(slow_rx.len(), 0);
         for xp in [1, 2] {
-            assert!(
-                matches!(healthy_rx.try_recv().unwrap().unwrap(), OutboundWebSocketMessages::TotalExperience { experience, .. } if experience == xp)
-            );
+            assert!(matches!(
+                healthy_rx.try_recv().unwrap().unwrap().raw(),
+                OutboundWebSocketMessages::TotalExperience { experience, .. } if *experience == xp
+            ));
         }
     }
 
     #[tokio::test]
     async fn full_client_is_closed_without_blocking_healthy_clients() {
-        let (slow_tx, slow_rx) = kanal::bounded_async(WEBSOCKET_CLIENT_MAX_IN_FLIGHT - 1);
-        let (healthy_tx, healthy_rx) = kanal::bounded_async(WEBSOCKET_CLIENT_MAX_IN_FLIGHT - 1);
+        let (slow_tx, slow_rx) = kanal::bounded_async(WEBSOCKET_CLIENT_QUEUE_CAPACITY);
+        let (healthy_tx, healthy_rx) = kanal::bounded_async(WEBSOCKET_CLIENT_QUEUE_CAPACITY);
         let message = OutboundWebSocketMessages::Message("update".to_string());
 
-        // One socket write plus this queue is at most 2,000 in-flight messages.
-        for _ in 0..WEBSOCKET_CLIENT_MAX_IN_FLIGHT - 1 {
-            assert!(slow_tx.try_send(message.clone()).unwrap());
+        let queued = QueuedMessage::from(message.clone());
+        for _ in 0..WEBSOCKET_CLIENT_QUEUE_CAPACITY {
+            assert!(slow_tx.try_send(queued.clone()).unwrap());
         }
-        assert_eq!(slow_tx.len(), 1_999);
+        assert_eq!(slow_tx.len() + websocket::outbound::MAX_BURST, 2_000);
 
-        broadcast_to_clients(vec![slow_tx.clone(), healthy_tx], &message);
+        broadcast_to_clients([&slow_tx, &healthy_tx], message);
 
         assert!(slow_rx.is_closed());
         assert_eq!(slow_tx.len(), 0, "disconnect must release the backlog");
         assert!(matches!(
-            healthy_rx.recv().await.unwrap(),
+            healthy_rx.recv().await.unwrap().raw(),
             OutboundWebSocketMessages::Message(value) if value == "update"
         ));
     }
@@ -1188,14 +1279,14 @@ mod websocket_broadcast_tests {
 
         for value in ["first", "second"] {
             broadcast_to_clients(
-                vec![closed_tx.clone(), healthy_tx.clone()],
-                &OutboundWebSocketMessages::Message(value.to_string()),
+                [&closed_tx, &healthy_tx],
+                OutboundWebSocketMessages::Message(value.to_string()),
             );
         }
 
         for expected in ["first", "second"] {
             assert!(matches!(
-                healthy_rx.recv().await.unwrap(),
+                healthy_rx.recv().await.unwrap().raw(),
                 OutboundWebSocketMessages::Message(value) if value == expected
             ));
         }
@@ -1517,12 +1608,14 @@ impl AppState {
     pub(crate) async fn subscribe_test_client(
         &self,
         topics: &[(&str, Option<i64>)],
-    ) -> kanal::AsyncReceiver<OutboundWebSocketMessages> {
+    ) -> kanal::AsyncReceiver<QueuedMessage> {
         let id = "test-subscriber".to_owned();
         let (tx, rx) = kanal::bounded_async(100);
-        self.clients_state.add_client(id.clone(), tx, WebsocketEncoding::Json).await;
+        self.clients_state.add_client(id.clone(), tx).await;
         for &(topic, topic_id) in topics {
-            self.clients_state.add_topic_to_client(&id, topic, topic_id).await;
+            self.clients_state
+                .add_topic_to_client(&id, topic, topic_id)
+                .await;
         }
         rx
     }
@@ -1834,6 +1927,7 @@ impl AppState {
 enum WebsocketEncoding {
     Json,
     MessagePack,
+    Protobuf,
 }
 
 impl WebsocketEncoding {
@@ -1841,14 +1935,14 @@ impl WebsocketEncoding {
         match self {
             Self::Json => "json",
             Self::MessagePack => "messagepack",
+            Self::Protobuf => "protobuf",
         }
     }
 }
 
 type WebsocketClient = (
-    AsyncSender<crate::websocket::OutboundWebSocketMessages>,
+    AsyncSender<QueuedMessage>,
     HashMap<String, HashSet<i64>>,
-    WebsocketEncoding,
     HashSet<String>,
 );
 
@@ -1862,7 +1956,7 @@ impl ClientsState {
         let (mut queued, mut largest, mut subscriptions) = (0_usize, 0_usize, 0_usize);
         {
             let clients = self.clients.read().await;
-            for (sender, keyed, _, global) in clients.values() {
+            for (sender, keyed, global) in clients.values() {
                 let depth = sender.len();
                 queued += depth;
                 largest = largest.max(depth);
@@ -1881,14 +1975,9 @@ impl ClientsState {
         }
     }
 
-    pub(crate) async fn add_client(
-        &self,
-        id: String,
-        tx: AsyncSender<OutboundWebSocketMessages>,
-        encoding: WebsocketEncoding,
-    ) {
+    pub(crate) async fn add_client(&self, id: String, tx: AsyncSender<QueuedMessage>) {
         let mut clients = self.clients.write().await;
-        if let Some(previous) = clients.insert(id, (tx, HashMap::new(), encoding, HashSet::new())) {
+        if let Some(previous) = clients.insert(id, (tx, HashMap::new(), HashSet::new())) {
             self.remove_interest(&previous);
         } else {
             metrics::gauge!("websocket_clients_connected_total").increment(1);
@@ -1909,20 +1998,15 @@ impl ClientsState {
                 self.interest.remove(topic, Some(id));
             }
         }
-        for topic in &client.3 {
+        for topic in &client.2 {
             self.interest.remove(topic, None);
         }
     }
 
-    pub(crate) async fn get_encode_format_for_client(
-        &self,
-        id: &String,
-    ) -> Option<WebsocketEncoding> {
-        self.clients.read().await.get(id).map(|client| client.2)
-    }
-
     async fn has_keyed_topic(&self, id: &str, topic: &str, key: i64) -> bool {
-        self.clients.read().await
+        self.clients
+            .read()
+            .await
             .get(id)
             .and_then(|client| client.1.get(topic))
             .is_some_and(|keys| keys.contains(&key))
@@ -1956,9 +2040,13 @@ impl ClientsState {
         let mut clients = self.clients.write().await;
         if let Some(client) = clients.get_mut(id) {
             let added = if let Some(topic_id) = topic_id {
-                client.1.entry(topic.to_owned()).or_default().insert(topic_id)
+                client
+                    .1
+                    .entry(topic.to_owned())
+                    .or_default()
+                    .insert(topic_id)
             } else {
-                client.3.insert(topic.to_owned())
+                client.2.insert(topic.to_owned())
             };
             if added {
                 self.interest.add(topic, topic_id);
@@ -1975,7 +2063,7 @@ impl ClientsState {
         let mut clients = self.clients.write().await;
         if let Some(client) = clients.get_mut(id) {
             let removed = match topic_id {
-                None => client.3.remove(topic),
+                None => client.2.remove(topic),
                 Some(id) => {
                     let removed = client.1.get_mut(topic).is_some_and(|ids| ids.remove(&id));
                     if client.1.get(topic).is_some_and(HashSet::is_empty) {
@@ -1993,27 +2081,26 @@ impl ClientsState {
     async fn broadcast_topics(
         &self,
         topics: crate::websocket::BroadcastTopics,
-        message: &OutboundWebSocketMessages,
+        message: OutboundWebSocketMessages,
     ) {
         // No awaits while holding this guard. Preserve topic order and existing
         // duplicate deliveries for clients subscribed to multiple matching topics.
         let clients = self.clients.read().await;
-        for (topic, topic_id) in topics {
-            let senders = clients
+        let senders = topics.into_iter().flat_map(|(topic, topic_id)| {
+            clients
                 .values()
-                .filter_map(|(tx, subscriptions, _, global)| {
+                .filter_map(move |(tx, subscriptions, global)| {
                     let matches = match topic_id {
                         None => global.contains(topic.as_ref()),
                         Some(id) => subscriptions
                             .get(topic.as_ref())
                             .is_some_and(|ids| ids.contains(&id)),
                     };
-                    matches.then(|| tx.clone())
-                });
-            broadcast_to_clients(senders, message);
-        }
+                    matches.then_some(tx)
+                })
+        });
+        broadcast_to_clients(senders, message);
     }
-
 }
 
 #[derive(Deserialize)]

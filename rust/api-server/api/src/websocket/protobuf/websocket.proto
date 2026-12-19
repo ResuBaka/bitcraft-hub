@@ -1,0 +1,401 @@
+syntax = "proto3";
+package bitcraft.websocket.v1;
+
+// Each binary WebSocket frame contains one ClientFrame or ServerFrame.
+// Field names in the oneofs match the existing browser event tags. Field
+// numbers are permanent. Reserve removed numbers; never reorder or reuse them.
+message ClientFrame {
+  oneof command {
+    Topics Subscribe = 1;
+    Empty ListSubscribedTopics = 2;
+    BoardSync SyncLeaderboardBoard = 3;
+    string Unsubscribe = 4;
+  }
+}
+message Empty {}
+message Topics { repeated string topics = 1; }
+message Regions {
+  repeated sint32 disconnected = 1;
+  repeated sint32 syncing = 2;
+}
+message BoardSync {
+  sint32 board_id = 1;
+  optional string epoch = 2;
+  optional uint32 revision = 3;
+}
+
+message ServerFrame {
+  oneof event {
+    string Message = 1;
+    Topics SubscribedTopics = 2;
+    Username PlayerUsername = 3;
+    Mobile MobileEntityState = 4;
+    LocationUpdate PlayerLocation = 5;
+    Presence PlayerPresenceChanged = 6;
+    Player PlayerState = 7;
+    ClaimLocal ClaimLocalState = 8;
+    Health ResourceHealthChanged = 9;
+    SkillXp Experience = 10;
+    TotalXp TotalExperience = 11;
+    Xp TotalProfessionExperience = 12;
+    Xp TotalAdventureExperience = 13;
+    PlayTime TimePlayed = 14;
+    PlayTime TimeSignedIn = 15;
+    SkillLevel Level = 16;
+    PlayerId ExperienceHistoryChanged = 17;
+    ClaimId ClaimExperienceHistoryChanged = 18;
+    ClaimKey ClaimCraftingChanged = 19;
+    PlayerKey PlayerCraftingChanged = 20;
+    StatsUpdate PlayerStatsChanged = 21;
+    CharacterUpdate PlayerCharacterStatsChanged = 22;
+    ActivityUpdate PlayerActivityChanged = 23;
+    CraftProgress CraftProgressChanged = 24;
+    PassiveCraft PassiveCraftChanged = 25;
+    Movement MovedOutOfClaim = 26;
+    Movement MovedIntoClaim = 27;
+    Movement PlayerMovedIntoClaim = 28;
+    Movement PlayerMovedOutOfClaim = 29;
+    PlayerAction PlayerActionState = 30;
+    ActionName PlayerActionStateChangeName = 31;
+    Task TravelerTaskState = 32;
+    Task TravelerTaskStateDelete = 33;
+    Action ActionState = 34;
+    Listing InsertSellOrder = 35;
+    Listing UpdateSellOrder = 36;
+    Listing RemoveSellOrder = 37;
+    Listing InsertBuyOrder = 38;
+    Listing UpdateBuyOrder = 39;
+    Listing RemoveBuyOrder = 40;
+    InventoryChange InventoryUpdate = 41;
+    InventoryChange InventoryRemove = 42;
+    InventoryAddition InventoryInsert = 43;
+    Rankings LeaderboardUpdated = 44;
+    Board LeaderboardBoardUpdated = 45;
+    BoardDelta LeaderboardBoardDelta = 46;
+    Board LeaderboardBoardReset = 47;
+    Regions RegionStatus = 48;
+  }
+}
+message Username { int64 entity_id = 1; string username = 2; }
+message Presence { string player_id = 1; bool signed_in = 2; }
+message PlayerId { int64 user_id = 1; }
+message ClaimId { int64 claim_id = 1; }
+message ClaimKey { optional string claim_id = 1; }
+message PlayerKey { optional string player_id = 1; }
+message Health { optional string target_id = 1; optional sint32 health = 2; }
+message SkillXp {
+  uint64 experience = 1;
+  uint64 level = 2;
+  uint64 rank = 3;
+  string skill_name = 4;
+  int64 user_id = 5;
+}
+message TotalXp {
+  int64 user_id = 1;
+  uint64 experience = 2;
+  uint64 experience_per_hour = 3;
+  uint64 rank = 4;
+}
+message Xp { int64 user_id = 1; uint64 experience = 2; uint64 rank = 3; }
+message PlayTime { int64 user_id = 1; uint64 time = 2; uint64 rank = 3; }
+message SkillLevel { uint64 level = 1; int64 user_id = 2; string skill_name = 3; }
+message Movement { int64 user_id = 1; uint64 chunk_index = 2; uint64 claim_id = 3; }
+message Coordinates { sint32 x = 1; sint32 z = 2; uint32 dimension = 3; }
+message Mobile {
+  uint64 entity_id = 1;
+  uint64 chunk_index = 2;
+  uint64 timestamp = 3;
+  sint32 location_x = 4;
+  sint32 location_z = 5;
+  sint32 destination_x = 6;
+  sint32 destination_z = 7;
+  uint32 dimension = 8;
+  bool is_walking = 9;
+  int32 region = 10;
+}
+message LocationUpdate {
+  uint64 entity_id = 1;
+  Mobile location = 2;
+  oneof current_claim {
+    Empty unknown = 3;
+    Empty unclaimed = 4;
+    ClaimInfo claim = 5;
+  }
+}
+message ClaimInfo { uint64 claim_id = 1; optional string name = 2; }
+message Teleport { Coordinates location = 1; string location_type = 2; }
+message Player {
+  Teleport teleport_location = 1;
+  int64 entity_id = 2;
+  int32 time_played = 3;
+  int32 session_start_timestamp = 4;
+  int32 time_signed_in = 5;
+  int32 sign_in_timestamp = 6;
+  bool signed_in = 7;
+  int32 traveler_tasks_expiration = 8;
+  int32 region = 9;
+}
+message ClaimLocal {
+  int64 entity_id = 1;
+  int32 supplies = 2;
+  float building_maintenance = 3;
+  int32 num_tiles = 4;
+  int32 num_tile_neighbors = 5;
+  Coordinates location = 6;
+  int32 treasury = 7;
+  int32 xp_gained_since_last_coin_minting = 8;
+  int32 supplies_purchase_threshold = 9;
+  float supplies_purchase_price = 10;
+  int32 building_description_id = 11;
+  int32 region = 12;
+}
+message Task {
+  int64 entity_id = 1;
+  int64 player_entity_id = 2;
+  int32 traveler_id = 3;
+  int32 task_id = 4;
+  bool completed = 5;
+  int32 region = 6;
+}
+message CraftProgress {
+  optional string claim_id = 1;
+  string player_id = 2;
+  string craft_id = 3;
+  int32 progress = 4;
+  string lock_expiration = 5;
+}
+message PassiveCraft {
+  optional string claim_id = 1;
+  string player_id = 2;
+  string craft_id = 3;
+  string status = 4;
+  optional uint32 slot = 5;
+  string timestamp = 6;
+}
+// Wrappers distinguish absent lists (unknown) from known empty lists.
+message StatsUpdate { optional string player_id = 1; Stats stats = 2; }
+message Stats {
+  string player_id = 1;
+  bool available = 2;
+  optional float health = 3;
+  optional float stamina = 4;
+  optional float max_health = 5;
+  optional float max_stamina = 6;
+  Buffs buffs = 7;
+  bool buffs_complete = 8;
+  bool food_metadata_available = 9;
+}
+message Buffs { repeated Buff entries = 1; }
+message Buff {
+  int32 buff_id = 1;
+  optional string name = 2;
+  optional string description = 3;
+  optional string icon_asset_name = 4;
+  int32 duration = 5;
+  int32 start_timestamp = 6;
+  repeated float values = 7;
+  optional int64 remaining_seconds = 8;
+  bool paused = 9;
+  BuffStats stats = 10;
+  optional bool is_food_associated = 11;
+}
+message BuffStats { repeated BuffStat entries = 1; }
+message BuffStat { string name = 1; float value = 2; bool is_percent = 3; }
+message CharacterUpdate { optional string player_id = 1; CharacterDelta delta = 2; }
+message CharacterDelta {
+  uint32 base_revision = 1;
+  uint32 revision = 2;
+  repeated StatChange changes = 3;
+}
+message StatChange { uint32 index = 1; optional float value = 2; }
+message ActivityUpdate { optional string player_id = 1; Activity activity = 2; }
+message Activity {
+  string player_id = 1;
+  bool available = 2;
+  bool signed_in = 3;
+  optional bool walking = 4;
+  uint64 server_time_ms = 5;
+  Actions actions = 6;
+  Mount mount = 7;
+  sint32 region = 8;
+}
+message Actions { repeated ActivityAction entries = 1; }
+message ActivityAction {
+  string action_type = 1;
+  bool successful = 2;
+  bool consumed = 3;
+  uint64 start_ms = 4;
+  uint64 duration_ms = 5;
+  optional int32 recipe_id = 6;
+  optional string target_id = 7;
+  optional string craft_id = 8;
+  optional string craft_owner_id = 9;
+}
+message Mount {
+  string entity_id = 1;
+  bool driver = 2;
+  optional string kind = 3;
+  optional string name = 4;
+}
+// The game's action metadata is schemaless. Unlike google.protobuf.Value,
+// retain exact signed and unsigned 64-bit numbers in these fields.
+message Metadata {
+  oneof kind {
+    Empty null_value = 1;
+    bool boolean = 2;
+    string text = 3;
+    uint64 positive = 4;
+    sint64 negative = 5;
+    double decimal = 6;
+    Sequence sequence = 7;
+    Properties properties = 8;
+  }
+}
+message Sequence { repeated Metadata entries = 1; }
+message Properties { repeated Property entries = 1; }
+message Property { string key = 1; Metadata value = 2; }
+message PlayerAction {
+  uint64 auto_id = 1;
+  uint64 entity_id = 2;
+  string action_type = 3;
+  Metadata layer = 4;
+  Metadata last_action_result = 5;
+  uint64 start_time = 6;
+  uint64 duration = 7;
+  Metadata target = 8;
+  optional int32 recipe_id = 9;
+  bool client_cancel = 10;
+  int32 region = 11;
+}
+message ActionName { string name = 1; uint64 id = 2; }
+message Action {
+  uint64 entity_id = 1;
+  uint64 owner_entity_id = 2;
+  int32 action_id = 3;
+  Metadata cooldown = 4;
+  int32 region = 5;
+}
+message Listing {
+  uint64 entity_id = 1;
+  uint64 owner_entity_id = 2;
+  uint64 claim_entity_id = 3;
+  int32 item_id = 4;
+  int32 item_type = 5;
+  int32 price_threshold = 6;
+  int32 quantity = 7;
+  string timestamp = 8;
+  int32 stored_coins = 9;
+  int32 region = 10;
+}
+message InventoryChange { Inventory resolved_inventory = 1; }
+message InventoryAddition { Inventory resolved_inventory = 1; int64 player_owner_id = 2; }
+message Inventory {
+  int64 entity_id = 1;
+  int32 region = 2;
+  repeated Slot pockets = 3;
+  int32 inventory_index = 4;
+  int32 cargo_index = 5;
+  int64 owner_entity_id = 6;
+  int64 player_owner_entity_id = 7;
+  optional string nickname = 8;
+  Claim claim = 9;
+}
+message Claim {
+  int64 entity_id = 1;
+  int64 owner_player_entity_id = 2;
+  int64 owner_building_entity_id = 3;
+  string name = 4;
+  bool neutral = 5;
+  int32 region = 6;
+}
+message Slot { int64 volume = 1; Contents contents = 2; bool locked = 3; }
+message Contents {
+  int32 item_id = 1;
+  oneof item {
+    Item description = 2;
+    Cargo cargo = 3;
+  }
+  int32 quantity = 4;
+  string item_type = 5;
+  optional int32 durability = 6;
+}
+message Item {
+  int32 id = 1;
+  string name = 2;
+  string description = 3;
+  int32 volume = 4;
+  int32 durability = 5;
+  int32 convert_to_on_durability_zero = 6;
+  int32 secondary_knowledge_id = 7;
+  string model_asset_name = 8;
+  string icon_asset_name = 9;
+  int32 tier = 10;
+  string tag = 11;
+  string rarity = 12;
+  bool compendium_entry = 13;
+  int32 item_list_id = 14;
+}
+message Cargo {
+  int32 id = 1;
+  string name = 2;
+  string description = 3;
+  int32 volume = 4;
+  int32 secondary_knowledge_id = 5;
+  string model_asset_name = 6;
+  string icon_asset_name = 7;
+  string carried_model_asset_name = 8;
+  string pick_up_animation_start = 9;
+  string pick_up_animation_end = 10;
+  string drop_animation_start = 11;
+  string drop_animation_end = 12;
+  float pick_up_time = 13;
+  float place_time = 14;
+  string animator_state = 15;
+  float movement_modifier = 16;
+  bool blocks_path = 17;
+  repeated int32 on_destroy_yield_cargos = 18;
+  float despawn_time = 19;
+  int32 tier = 20;
+  string tag = 21;
+  string rarity = 22;
+  bool not_pickupable = 23;
+}
+message Tool { int32 item_id = 1; string name = 2; string icon_asset_name = 3; string rarity = 4; }
+message BoardRow {
+  string player_id = 1;
+  optional string player_name = 2;
+  bool signed_in = 3;
+  optional int64 experience = 4;
+  optional int32 level = 5;
+  optional int64 time_played = 6;
+  Tool tool = 7;
+}
+message Board {
+  sint32 board_id = 1;
+  string epoch = 2;
+  uint32 revision = 3;
+  repeated BoardRow rows = 4;
+}
+message BoardDelta {
+  sint32 board_id = 1;
+  string epoch = 2;
+  uint32 base_revision = 3;
+  uint32 revision = 4;
+  repeated BoardRow upserts = 5;
+  optional bytes order = 6;
+}
+message Rankings {
+  repeated Player players = 1;
+  repeated RankedBoard boards = 2;
+}
+message RankedBoard { string name = 1; repeated Rank rows = 2; }
+message Rank {
+  int64 player_id = 1;
+  optional string player_name = 2;
+  uint64 rank = 3;
+  optional int64 experience = 4;
+  optional int32 experience_per_hour = 5;
+  optional int64 level = 6;
+  optional uint64 time_played = 7;
+  Tool tool = 8;
+}

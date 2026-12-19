@@ -55,6 +55,7 @@ pub(crate) mod initial_batches;
 pub(crate) mod initial_sync;
 mod metric_handles;
 pub(super) mod outbound;
+pub(super) mod protobuf;
 mod claim_locations;
 mod leaderboard_staff;
 mod empire;
@@ -427,7 +428,7 @@ async fn connect_to_db_logic(
     placeables: &placeables::Workers,
     passive_craft_state_tx: &UnboundedSender<SpacetimeUpdateMessages<PassiveCraftState>>,
     shared: &shared_tables::Workers,
-    mobile_entity_state_tx: &UnboundedSender<SpacetimeUpdateMessages<MobileEntityState>>,
+    mobile_entity_state_tx: &UnboundedSender<crate::mobile_entity_state::bitcraft::MobileMessage>,
     player_state_tx: &UnboundedSender<SpacetimeUpdateMessages<PlayerState>>,
     player_username_state_tx: &UnboundedSender<SpacetimeUpdateMessages<PlayerUsernameState>>,
     experience_state_tx: &UnboundedSender<SpacetimeUpdateMessages<ExperienceState>>,
@@ -1702,6 +1703,13 @@ impl BroadcastTopics {
         Self::new([("player_presence".into(), Some(id))])
     }
 
+    pub(crate) fn level(id: i64, skill: &str) -> Self {
+        Self::new([
+            (format!("level:{skill}").into(), Some(id)),
+            ("level".into(), Some(id)),
+        ])
+    }
+
     pub(crate) fn experience(id: i64, skill: &str) -> Self {
         Self::new([
             (format!("experience:{skill}").into(), Some(id)),
@@ -1836,10 +1844,7 @@ impl OutboundWebSocketMessages {
                 user_id,
                 skill_name,
                 ..
-            } => Some(BroadcastTopics::new([
-                (format!("level:{skill_name}").into(), Some(*user_id)),
-                ("level".into(), Some(*user_id)),
-            ])),
+            } => Some(BroadcastTopics::level(*user_id, skill_name)),
             OutboundWebSocketMessages::PlayerMovedIntoClaim { user_id, .. } => Some(
                 BroadcastTopics::new([("player_moved_into_claim".into(), Some(*user_id))]),
             ),

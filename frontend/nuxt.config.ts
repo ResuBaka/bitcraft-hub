@@ -9,9 +9,18 @@ export default defineNuxtConfig({
       nuxtLink: { prefetchOn: { visibility: false, interaction: true } },
     },
   },
+  hooks: {
+    "build:manifest"(manifest) {
+      // SSR otherwise prefetches every async panel (charts, inventories, etc.)
+      // even when closed. Keep preloads for rendered components and link intent.
+      for (const chunk of Object.values(manifest)) chunk.prefetch = false;
+    },
+  },
   devServer: { host: 'localhost' },
   nitro: {
-    preset: "bun"
+    preset: "bun",
+    // The generated WebSocket codec uses native BigInt literals.
+    esbuild: { options: { supported: { bigint: true } } },
   },
   modules: [
     '@nuxt/ui',
@@ -77,6 +86,7 @@ export default defineNuxtConfig({
       api: {
         base: "",
         websocket: "",
+        websocketEncoding: "MessagePack",
       },
     },
   },

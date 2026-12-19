@@ -257,18 +257,68 @@ timing the live API, since recording adds decompression and disk writes.
 Files contain decompressed BSATN and can include authentication tokens. Keep
 them private. See `sdks/rust/BSATN_CAPTURE.md` in the SDK fork for the format.
 
+### Browser WebSocket encoding
+
+The main `/websocket` endpoint supports these application messages:
+
+| Query | Client commands | Server events |
+| --- | --- | --- |
+| `encoding=Json` (API default) | JSON text | JSON text |
+| `encoding=MessagePack` (frontend default) | JSON text | MessagePack binary |
+| `encoding=Protobuf` | Protobuf binary | Protobuf binary |
+
+To enable Protobuf, deploy the API first, then set
+`NUXT_PUBLIC_API_WEBSOCKET_ENCODING=Protobuf` on the Nuxt frontend and restart
+it. The store loads the codec before connecting and decodes each event
+synchronously. HTTP and the separate Atlas streams use their own formats.
+
+Each binary Protobuf message contains one `ClientFrame` or `ServerFrame`
+from [websocket.proto](rust/api-server/api/src/websocket/protobuf/websocket.proto).
+Use `binaryType = "arraybuffer"` in browsers. No additional length prefix is
+needed. The generated decoder uses `bigint` for 64-bit fields. Keep tag
+numbers stable, reserve removed tags, and update the Rust and TypeScript
+adapters when adding an event. Generated files are checked in. To regenerate
+after a schema edit, install `protoc`, run `bun install` in `frontend/`, then
+from the repository root:
+
+```sh
+(cd rust/api-server && cargo run --locked -p api --example generate_websocket --features tokio-worker-queues,spacetimedb-tokio-websockets-rustls)
+(cd frontend && bun run generate:websocket)
+```
+
+#### WebSocket compatibility and website updates
+
+The browser includes the generated package in its connection URL:
+`/websocket?encoding=Protobuf&protocol=bitcraft.websocket.v1`. An omitted
+protocol means v1. Adding optional fields or new event tags is compatible;
+older clients ignore unknown tags. Only change the package for a breaking
+wire or semantic change. Update `PROTOCOL` and the generated Rust filename
+in `websocket/protobuf/mod.rs` and regenerate both bindings together.
+
+On a mismatch the API closes the socket **before** sending any events, with
+code `4001` and the supported package as the reason. The website reconnects
+using MessagePack and restores its subscriptions. While on this fallback
+it checks the website's uncached `/websocket-version` route immediately and
+once per minute. Route this path to Nuxt, not the WebSocket proxy. As soon
+as a different website build supports the requested package (or defaults to
+MessagePack), the tab reloads its current URL once per target build. This
+also recovers tabs that can no longer download their original codec chunk.
+
+Compatible builds use Nuxt's normal update behavior on navigation. No
+per-message version, client registry, or synchronized deployment is needed.
+
 ### WebSocket traffic metrics
 
 The client-facing `/websocket` negotiates `permessage-deflate` with clients
-that offer it. Both JSON and MessagePack are supported, with no change to the
-application message format. Clients without compression support can still
+that offer it. Compression starts at 16 payload bytes for Protobuf and 32
+for JSON and MessagePack. Clients without compression support can still
 connect. Reverse proxies should use an HTTP/1.1 upgrade to the API for this
 route.
 
 The API's `/metrics` endpoint exposes `websocket_outbound_messages_total` and
 `websocket_outbound_payload_bytes_total` for the client-facing `/websocket`.
 Both are labeled by `message_type` (the protocol's `t` tag) and `encoding`
-(`json` or `messagepack`). Metrics count each successful write once per
+(`json`, `messagepack` or `protobuf`). Metrics count each successful write once per
 recipient, including direct replies. A series appears once a message of that
 type and encoding has been written. Byte counts cover the serialized application
 payload **before compression**, not WebSocket framing, control frames, TLS, or

@@ -1,6 +1,7 @@
 <template>
   <u-app>
     <AppHeader />
+    <RegionStatusBanner />
     <UMain>
       <slot />
     </UMain>

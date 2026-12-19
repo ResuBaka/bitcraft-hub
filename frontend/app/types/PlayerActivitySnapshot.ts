@@ -2,6 +2,7 @@ import type { ActivityMount } from "./ActivityMount";
 
 export type PlayerActivitySnapshot = {
   player_id: string;
+  region?: number;
   available: boolean;
   signed_in: boolean;
   walking: boolean | null;

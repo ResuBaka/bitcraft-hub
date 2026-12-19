@@ -947,12 +947,16 @@ mod initial_tests {
         include!("../../benches/xp-category-index/edges.rs");
     }
 
-    async fn subscribe_xp(state: &AppState) -> kanal::AsyncReceiver<OutboundWebSocketMessages> {
-        state.subscribe_test_client(&[
-            ("level", Some(1)), ("experience", Some(1)),
-            ("total_experience", Some(1)), ("total_adventure_experience", Some(1)),
-            ("total_profession_experience", Some(1)),
-        ]).await
+    async fn subscribe_xp(state: &AppState) -> kanal::AsyncReceiver<crate::QueuedMessage> {
+        state
+            .subscribe_test_client(&[
+                ("level", Some(1)),
+                ("experience", Some(1)),
+                ("total_experience", Some(1)),
+                ("total_adventure_experience", Some(1)),
+                ("total_profession_experience", Some(1)),
+            ])
+            .await
     }
 
     fn experience(player: u64, skills: &[(i32, i32)]) -> ExperienceState {

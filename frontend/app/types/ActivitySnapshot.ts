@@ -2,4 +2,4 @@
 import type { ActivityAction } from "./ActivityAction";
 import type { ActivityMount } from "./ActivityMount";
 
-export type ActivitySnapshot = { player_id: string, available: boolean, signed_in: boolean, walking: boolean | null, server_time_ms: bigint, actions: Array<ActivityAction> | null, mount: ActivityMount | null, };
+export type ActivitySnapshot = { region: number, player_id: string, available: boolean, signed_in: boolean, walking: boolean | null, server_time_ms: bigint, actions: Array<ActivityAction> | null, mount: ActivityMount | null, };

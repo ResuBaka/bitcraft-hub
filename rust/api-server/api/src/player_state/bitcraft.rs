@@ -1365,9 +1365,7 @@ mod tests {
         let clients = &worker.global_app_state.clients_state;
         let (tx, _rx) = kanal::bounded_async(10);
         let client = "presence".to_string();
-        clients
-            .add_client(client.clone(), tx, crate::WebsocketEncoding::MessagePack)
-            .await;
+        clients.add_client(client.clone(), tx).await;
         clients
             .add_topic_to_client(&client, "player_presence", Some(id as i64))
             .await;

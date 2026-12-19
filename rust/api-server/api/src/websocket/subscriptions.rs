@@ -3,31 +3,55 @@ use super::{BroadcastTopics, OutboundWebSocketMessages};
 use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use tokio::sync::mpsc::{UnboundedSender, error::SendError};
 
 #[derive(Default)]
 pub(crate) struct SubscriptionInterest {
-    any: AtomicBool,
+    active: AtomicU32,
     // None is an explicit global route, not a wildcard for entity subscriptions.
-    counts: RwLock<HashMap<String, HashMap<Option<i64>, usize>>>,
+    counts: RwLock<Memberships>,
+}
+
+#[derive(Default)]
+struct Memberships {
+    topics: HashMap<String, HashMap<Option<i64>, usize>>,
+    // Number of distinct topic names sharing this bit, independent of IDs.
+    names: [usize; 32],
+}
+
+// Only a negative filter. Aliases, IDs and collisions always go through
+// the authoritative map before forwarding any message.
+fn bucket(name: &str) -> usize {
+    match name {
+        "level" => 0,
+        "experience" => 1,
+        name if name.starts_with("level:") => 0,
+        name if name.starts_with("experience:") => 1,
+        _ => {
+            let first = name.as_bytes().first().copied().unwrap_or_default();
+            2 + (usize::from(first) * 7 + name.len()) % 30
+        }
+    }
 }
 
 impl SubscriptionInterest {
     // Call only for actual membership changes, under ClientsState's write lock.
     pub(crate) fn add(&self, topic: &str, id: Option<i64>) {
         let mut counts = self.counts.write();
-        *counts
-            .entry(topic.to_owned())
-            .or_default()
-            .entry(id)
-            .or_default() += 1;
-        self.any.store(true, Ordering::Release);
+        let ids = counts.topics.entry(topic.to_owned()).or_default();
+        let new_name = ids.is_empty();
+        *ids.entry(id).or_default() += 1;
+        if new_name {
+            let index = bucket(topic);
+            counts.names[index] += 1;
+            self.active.fetch_or(1 << index, Ordering::Release);
+        }
     }
 
     pub(crate) fn remove(&self, topic: &str, id: Option<i64>) {
         let mut counts = self.counts.write();
-        if let Some(ids) = counts.get_mut(topic) {
+        if let Some(ids) = counts.topics.get_mut(topic) {
             if let Some(count) = ids.get_mut(&id) {
                 *count -= 1;
                 if *count == 0 {
@@ -35,23 +59,33 @@ impl SubscriptionInterest {
                 }
             }
             if ids.is_empty() {
-                counts.remove(topic);
+                counts.topics.remove(topic);
+                let index = bucket(topic);
+                counts.names[index] -= 1;
+                if counts.names[index] == 0 {
+                    self.active.fetch_and(!(1 << index), Ordering::Release);
+                }
             }
         }
-        self.any.store(!counts.is_empty(), Ordering::Release);
     }
 
     pub(crate) fn has_any(&self) -> bool {
-        self.any.load(Ordering::Acquire)
+        self.active.load(Ordering::Acquire) != 0
     }
 
     pub(crate) fn matches(&self, topics: &BroadcastTopics) -> bool {
-        if !self.has_any() {
+        let mask = self.active.load(Ordering::Acquire);
+        if mask == 0
+            || !topics
+                .iter()
+                .any(|(topic, _)| mask & (1 << bucket(topic)) != 0)
+        {
             return false;
         }
         let counts = self.counts.read();
         topics.iter().any(|(topic, id)| {
             counts
+                .topics
                 .get(topic.as_ref())
                 .is_some_and(|ids| ids.contains_key(id))
         })
@@ -78,6 +112,11 @@ impl OutboundSender {
 
     pub(crate) fn has_subscribers(&self) -> bool {
         self.interest.has_any()
+    }
+
+    pub(crate) fn has_skill_subscribers(&self) -> bool {
+        let skills = (1 << bucket("level")) | (1 << bucket("experience"));
+        self.interest.active.load(Ordering::Acquire) & skills != 0
     }
 
     pub(crate) fn send(
@@ -115,16 +154,11 @@ impl OutboundSender {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ClientsState, WebsocketEncoding};
+    use crate::{ClientsState, QueuedMessage};
 
-    async fn client(
-        clients: &ClientsState,
-        id: &str,
-    ) -> kanal::AsyncReceiver<OutboundWebSocketMessages> {
+    async fn client(clients: &ClientsState, id: &str) -> kanal::AsyncReceiver<QueuedMessage> {
         let (tx, rx) = kanal::bounded_async(20);
-        clients
-            .add_client(id.to_owned(), tx, WebsocketEncoding::Json)
-            .await;
+        clients.add_client(id.to_owned(), tx).await;
         rx
     }
 
@@ -136,6 +170,25 @@ mod tests {
             skill_name: "Mining".into(),
             user_id: id,
         }
+    }
+
+    #[test]
+    fn shared_topic_bits_keep_other_names_and_still_check_ids() {
+        let interest = Arc::new(SubscriptionInterest::default());
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let sender = OutboundSender::new(tx, interest.clone());
+        interest.add("experience_history", Some(7));
+        assert!(!sender.has_skill_subscribers());
+        interest.add("experience:Mining", Some(7));
+        interest.add("experience:Cooking", Some(8));
+        interest.remove("experience:Mining", Some(7));
+        assert!(sender.has_skill_subscribers());
+        assert!(!interest.matches(&BroadcastTopics::experience(7, "Mining")));
+        assert!(!interest.matches(&BroadcastTopics::experience(7, "Cooking")));
+        assert!(interest.matches(&BroadcastTopics::experience(8, "Cooking")));
+        interest.remove("experience:Cooking", Some(8));
+        assert!(!sender.has_skill_subscribers());
+        assert!(interest.has_any());
     }
 
     #[tokio::test]
@@ -169,7 +222,7 @@ mod tests {
         assert!(clients.interest.matches(&routes));
         clients.remove_client(&b).await;
         assert!(!clients.interest.has_any());
-        assert!(clients.interest.counts.read().is_empty());
+        assert!(clients.interest.counts.read().topics.is_empty());
     }
 
     #[tokio::test]
@@ -192,6 +245,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn one_message_is_shared_across_clients_and_topic_aliases() {
+        let clients = ClientsState::new();
+        let a = client(&clients, "a").await;
+        let b = client(&clients, "b").await;
+        for id in ["a", "b"] {
+            clients
+                .add_topic_to_client(&id.into(), "experience", Some(7))
+                .await;
+        }
+        clients
+            .add_topic_to_client(&"b".into(), "experience:Mining", Some(7))
+            .await;
+
+        let message = experience(7);
+        clients
+            .broadcast_topics(message.topics().unwrap(), message)
+            .await;
+        let first = a.try_recv().unwrap().unwrap();
+        for _ in 0..2 {
+            let other = b.try_recv().unwrap().unwrap();
+            assert!(std::ptr::eq(first.raw(), other.raw()));
+        }
+        assert!(a.try_recv().unwrap().is_none());
+        assert!(b.try_recv().unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn lazy_send_skips_preparation_and_preserves_alias_delivery_and_unsubscribe() {
         let clients = ClientsState::new();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -206,24 +286,20 @@ mod tests {
             .add_topic_to_client(&id, "experience", Some(8))
             .await;
         // An unscoped subscription is not a wildcard for per-player messages.
-        clients
-            .add_topic_to_client(&id, "experience", None)
-            .await;
+        clients.add_topic_to_client(&id, "experience", None).await;
         sender
             .send_if_interested(routes(), || panic!("wrong player or scope"))
             .unwrap();
         assert!(rx.try_recv().is_err());
         for topic in ["experience:Mining", "experience"] {
-            clients
-                .add_topic_to_client(&id, topic, Some(7))
-                .await;
+            clients.add_topic_to_client(&id, topic, Some(7)).await;
         }
         sender
             .send_if_interested(routes(), || experience(7))
             .unwrap();
         let message = rx.try_recv().unwrap();
         clients
-            .broadcast_topics(message.topics().unwrap(), &message)
+            .broadcast_topics(message.topics().unwrap(), message)
             .await;
         // Preserve the existing duplicate delivery for overlapping aliases.
         assert!(client_rx.try_recv().unwrap().is_some());
@@ -238,7 +314,7 @@ mod tests {
         }
         let message = rx.try_recv().unwrap();
         clients
-            .broadcast_topics(message.topics().unwrap(), &message)
+            .broadcast_topics(message.topics().unwrap(), message)
             .await;
         assert!(client_rx.try_recv().unwrap().is_none());
         sender.send(experience(7)).unwrap();
@@ -277,9 +353,7 @@ mod tests {
             "inventory_insert_owner",
             "inventory_insert_player_owner",
         ] {
-            clients
-                .add_topic_to_client(&id, topic, Some(42))
-                .await;
+            clients.add_topic_to_client(&id, topic, Some(42)).await;
             assert!(
                 clients
                     .interest

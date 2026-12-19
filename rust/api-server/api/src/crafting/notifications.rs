@@ -278,13 +278,13 @@ mod tests {
                 let msg = notifications.try_recv().unwrap();
                 state
                     .clients_state
-                    .broadcast_topics(msg.topics().unwrap(), &msg)
+                    .broadcast_topics(msg.topics().unwrap(), msg)
                     .await;
                 assert!(matches!(
-                    client.try_recv().unwrap(),
-                    Some(OutboundWebSocketMessages::CraftProgressChanged {
+                    client.try_recv().unwrap().unwrap().raw(),
+                    OutboundWebSocketMessages::CraftProgressChanged {
                         claim_id: None, player_id, craft_id, progress: 3, lock_expiration,
-                    }) if player_id == "6" && craft_id == "17" && lock_expiration == "1970-01-01T00:00:01.000001+00:00"
+                    } if player_id == "6" && craft_id == "17" && lock_expiration == "1970-01-01T00:00:01.000001+00:00"
                 ));
             }
             assert!(notifications.try_recv().is_err());

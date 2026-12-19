@@ -1,13 +1,51 @@
 use crate::AppState;
 use crate::websocket::worker_channel::UnboundedReceiver;
-use crate::websocket::{BroadcastTopics, OutboundWebSocketMessages, WorkerReceiveMetrics};
+use crate::websocket::{
+    BroadcastTopics, OutboundWebSocketMessages, SpacetimeUpdateMessages, WorkerReceiveMetrics,
+};
 use entity::mobile_entity_state;
+use entity::shared::Region;
 use game_module::module_bindings::MobileEntityState;
+
+// Mobile snapshots are delivered as a single vector. Live updates only need the
+// new position, and removals only need the key. Keep these out of the queue's
+// full old/new envelope.
+pub(crate) enum MobileMessage {
+    Initial(Vec<MobileEntityState>, Region),
+    Position(MobileEntityState, Region),
+    Remove(u64),
+}
+
+impl From<SpacetimeUpdateMessages<MobileEntityState>> for MobileMessage {
+    fn from(message: SpacetimeUpdateMessages<MobileEntityState>) -> Self {
+        use SpacetimeUpdateMessages::*;
+        match message {
+            Initial {
+                data,
+                database_name,
+                batches,
+            } => {
+                debug_assert!(batches.is_none());
+                Self::Initial(data, database_name)
+            }
+            Insert {
+                new, database_name, ..
+            }
+            | Update {
+                new, database_name, ..
+            } => Self::Position(new, database_name),
+            Remove { delete, .. } => Self::Remove(delete.entity_id),
+        }
+    }
+}
 
 fn apply_location(state: &AppState, model: mobile_entity_state::Model) {
     state
         .mobile_entity_state
         .insert(model.entity_id, model.clone());
+    if !state.tx.has_subscribers() {
+        return;
+    }
     let _ = state
         .tx
         .send_if_interested(BroadcastTopics::player_location(model.entity_id), || {
@@ -26,7 +64,7 @@ fn apply_location(state: &AppState, model: mobile_entity_state::Model) {
 
 pub(crate) fn start_worker_mobile_entity_state(
     global_app_state: AppState,
-    mut rx: UnboundedReceiver<crate::websocket::SpacetimeUpdateMessages<MobileEntityState>>,
+    mut rx: UnboundedReceiver<MobileMessage>,
 ) {
     tracing::info!(
         worker = "mobile_entity_state",
@@ -42,7 +80,6 @@ pub(crate) fn start_worker_mobile_entity_state(
         );
         let mut buffer = Vec::new();
         loop {
-            buffer.shrink_to(500);
             let count = rx.recv_many(&mut buffer, 500).await;
             if count == 0 {
                 if global_app_state.shutdown.stop.is_cancelled() {
@@ -63,11 +100,7 @@ pub(crate) fn start_worker_mobile_entity_state(
             receive_metrics.record(count);
             for msg in buffer.drain(..) {
                 match msg {
-                    crate::websocket::SpacetimeUpdateMessages::Initial {
-                        data,
-                        database_name,
-                        ..
-                    } => {
+                    MobileMessage::Initial(data, database_name) => {
                         for entry in data {
                             let model: mobile_entity_state::Model =
                                 ::entity::mobile_entity_state::ModelBuilder::new(entry)
@@ -76,11 +109,7 @@ pub(crate) fn start_worker_mobile_entity_state(
                             apply_location(&global_app_state, model);
                         }
                     }
-                    crate::websocket::SpacetimeUpdateMessages::Insert {
-                        new,
-                        database_name,
-                        ..
-                    } => {
+                    MobileMessage::Position(new, database_name) => {
                         let model: mobile_entity_state::Model =
                             ::entity::mobile_entity_state::ModelBuilder::new(new)
                                 .with_region(database_name)
@@ -88,29 +117,15 @@ pub(crate) fn start_worker_mobile_entity_state(
 
                         apply_location(&global_app_state, model);
                     }
-                    crate::websocket::SpacetimeUpdateMessages::Update {
-                        new,
-                        database_name,
-                        ..
-                    } => {
-                        let model: mobile_entity_state::Model =
-                            ::entity::mobile_entity_state::ModelBuilder::new(new)
-                                .with_region(database_name)
-                                .build();
-
-                        apply_location(&global_app_state, model);
-                    }
-                    crate::websocket::SpacetimeUpdateMessages::Remove { delete, .. } => {
-                        global_app_state
-                            .mobile_entity_state
-                            .remove(&delete.entity_id);
+                    MobileMessage::Remove(id) => {
+                        global_app_state.mobile_entity_state.remove(&id);
                         let _ = global_app_state.tx.send_if_interested(
-                            BroadcastTopics::player_location(delete.entity_id),
+                            BroadcastTopics::player_location(id),
                             || {
                                 OutboundWebSocketMessages::PlayerLocation(
                                     crate::player_state::resolve_player_location(
                                         &global_app_state,
-                                        delete.entity_id,
+                                        id,
                                         None,
                                     ),
                                 )
@@ -185,11 +200,7 @@ mod tests {
         );
         state
             .clients_state
-            .add_topic_to_client(
-                &"test-subscriber".into(),
-                "player_location",
-                Some(7),
-            )
+            .add_topic_to_client(&"test-subscriber".into(), "player_location", Some(7))
             .await;
         apply_location(&state, model);
         assert!(matches!(
