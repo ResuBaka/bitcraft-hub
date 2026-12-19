@@ -7,7 +7,7 @@ import VectorLayer from "ol/layer/Vector.js";
 import VectorSource from "ol/source/Vector.js";
 import { Circle as CircleStyle, Fill, Stroke, Style, Text } from "ol/style.js";
 import type { AtlasFetch } from "./atlasBrowserCache";
-import type { AtlasMarkerScale } from "./atlasMarkerScale";
+import { ATLAS_LAYER_ORDER, ATLAS_LABEL_GROUP, type AtlasMarkerScale } from "./atlasMarkerScale";
 import {
   CLAIM_BORDER_MAX_RESOLUTION,
   CLAIM_BUILDING_KINDS,
@@ -17,6 +17,7 @@ import {
   claimBuildingBounds,
   claimDetailBounds,
   containsClaimBounds,
+  panRefreshBounds,
   type ClaimDetailBounds,
   type ClaimDetailOptions,
   type ClaimDetailsResponse,
@@ -26,7 +27,7 @@ import { smallHexCenter } from "./worldMap";
 
 export type ClaimDetailsStatus = "idle" | "zoom" | "loading" | "ready" | "error";
 type DetailQuery = ClaimDetailBounds & { borders: boolean; buildings: boolean; regions?: string };
-const VIEW_REFRESH_MS = 75;
+const VIEW_REFRESH_MS = 32;
 const REQUEST_INTERVAL_MS = 150;
 const FAILED_REQUEST_COOLDOWN_MS = 1_000;
 
@@ -71,6 +72,7 @@ export function createClaimDetailsOverlay(
           }),
           text: new Text({
             text: badge,
+            padding: compact ? [7, 7, 7, 7] : [5, 6, 5, 6],
             font: compact ? "700 8px system-ui, sans-serif" : "700 9px system-ui, sans-serif",
             fill: new Fill({ color }),
           }),
@@ -84,7 +86,8 @@ export function createClaimDetailsOverlay(
     updateWhileAnimating: true,
     updateWhileInteracting: true,
     maxResolution: CLAIM_BUILDING_MAX_RESOLUTION,
-    declutter: "claim-buildings",
+    declutter: ATLAS_LABEL_GROUP,
+    zIndex: ATLAS_LAYER_ORDER.services,
     style: (feature, resolution) => {
       const kind = feature.get("kind") as ClaimBuildingKind;
       if (!options[kind]) return;
@@ -93,7 +96,6 @@ export function createClaimDetailsOverlay(
     },
   });
   markerScale?.track(buildingLayer);
-  // Keep the primary claim badges above the detail layers.
   const index = map.getLayers().getLength() - 1;
   map.getLayers().insertAt(index, borderLayer);
   map.getLayers().insertAt(index + 1, buildingLayer);
@@ -175,10 +177,15 @@ export function createClaimDetailsOverlay(
       setStatus(enabled && regions !== "none" ? "zoom" : "idle");
       return;
     }
-    const borders = !!borderArea && !covers(cachedBorders, borderArea);
-    const buildings = !!buildingArea && !covers(cachedBuildings, buildingArea);
-    const visible = borders ? borderArea : buildingArea;
-    if ((!borders && !buildings) || !visible) {
+    const visible = borderArea ?? buildingArea!;
+    const margin = Math.min(getWidth(extent), getHeight(extent)) * 0.25;
+    const boundsForRequest = borderArea ? claimDetailBounds : claimBuildingBounds;
+    const bounds =
+      boundsForRequest(buffer(extent, margin), true) ?? boundsForRequest(extent, true) ?? visible;
+    const needed = panRefreshBounds(visible, bounds);
+    const borders = !!borderArea && !covers(cachedBorders, needed);
+    const buildings = !!buildingArea && !covers(cachedBuildings, needed);
+    if (!borders && !buildings) {
       wanted = undefined;
       clearTimeout(requestTimer);
       requestTimer = undefined;
@@ -191,18 +198,7 @@ export function createClaimDetailsOverlay(
       setStatus("error");
       return;
     }
-    // Prefetch past the visible edge to give the next request time to finish
-    // during a pan. Stay inside the server's existing bounds limits.
-    const margin = Math.min(getWidth(extent), getHeight(extent)) * 0.2;
-    const boundsForRequest = borders ? claimDetailBounds : claimBuildingBounds;
-    wanted = {
-      ...(boundsForRequest(buffer(extent, margin), true) ??
-        boundsForRequest(extent, true) ??
-        visible),
-      borders,
-      buildings,
-      regions,
-    };
+    wanted = { ...bounds, borders, buildings, regions };
     setStatus("loading");
     // Don't cancel a useful request on each camera event. While it runs, the
     // next request follows the latest viewport, not each intermediate position.

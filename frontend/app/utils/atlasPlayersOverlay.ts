@@ -5,7 +5,7 @@ import VectorLayer from "ol/layer/Vector.js";
 import VectorSource from "ol/source/Vector.js";
 import { Circle as CircleStyle, Fill, Stroke, Style, Text } from "ol/style.js";
 import { decodeAtlasPlayerUpdate, mobilePlayerCoordinate } from "./atlasPlayers";
-import type { AtlasMarkerScale } from "./atlasMarkerScale";
+import { ATLAS_LAYER_ORDER, type AtlasMarkerScale } from "./atlasMarkerScale";
 import { DEFAULT_TRACKED_PLAYER_COLOR } from "./atlasMonitor";
 
 export type AtlasPlayersStatus = "off" | "connecting" | "live" | "reconnecting";
@@ -65,6 +65,7 @@ export function createAtlasPlayersOverlay(
     updateWhileAnimating: true,
     updateWhileInteracting: true,
     declutter: "tracked-player-labels",
+    zIndex: ATLAS_LAYER_ORDER.players,
     style: (feature, resolution) => {
       const id = String(feature.getId());
       const highlighted = tracked.has(id);
@@ -90,7 +91,9 @@ export function createAtlasPlayersOverlay(
       }
       labelScale?.apply(label.style);
       const image = marker.getImage() as CircleStyle;
-      label.style.getText()?.setOffsetY(-(image.getRadius() + 1) * image.getScaleArray()[1] - 4);
+      label.style
+        .getText()
+        ?.setOffsetY(-(image.getRadius() + 1) * (image.getScaleArray()[1] ?? 1) - 4);
       return [marker, label.style];
     },
   });

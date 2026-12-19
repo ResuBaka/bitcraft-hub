@@ -19,12 +19,16 @@ import XYZ from "ol/source/XYZ.js";
 import { Circle as CircleStyle, Fill, Stroke, Style, Text } from "ol/style.js";
 import TileGrid from "ol/tilegrid/TileGrid.js";
 import AtlasLayerGroup from "~/components/Atlas/LayerGroup.vue";
-import AtlasMonitorPanel from "~/components/Atlas/MonitorPanel.vue";
-import AtlasNearbyResources from "~/components/Atlas/NearbyResources.vue";
-import AtlasResourceColorPicker from "~/components/Atlas/ResourceColorPicker.vue";
+
+import AtlasPointerReadout from "~/components/Atlas/PointerReadout.vue";
 import AtlasResourceKey from "~/components/Atlas/ResourceKey.vue";
 import { withAtlasBrowserCache, type AtlasFetch } from "~/utils/atlasBrowserCache";
-import { createAtlasMarkerScale, type AtlasMarkerScale } from "~/utils/atlasMarkerScale";
+import {
+  ATLAS_LAYER_ORDER,
+  ATLAS_LABEL_GROUP,
+  createAtlasMarkerScale,
+  type AtlasMarkerScale,
+} from "~/utils/atlasMarkerScale";
 import {
   atlasMeasurementLegs,
   estimateAtlasTravelTime,
@@ -44,6 +48,7 @@ import {
   setAtlasRegionsEnabled,
 } from "~/utils/atlasPreferences";
 import { createAtlasRoadsOverlay, type AtlasRoadsStatus } from "~/utils/atlasRoadsOverlay";
+import type { RoadTileDetails } from "~/utils/atlasRoads";
 import {
   atlasResourceColor,
   atlasResourceIconUrl,
@@ -54,7 +59,7 @@ import {
 } from "~/utils/atlasResources";
 import { createAtlasResourcesOverlay, type ResourcesStatus } from "~/utils/atlasResourcesOverlay";
 import { connectAtlasResourceUpdates } from "~/utils/atlasResourceUpdates";
-import { ATLAS_MAX_TILES_LOADING, enableAtlasZoomTileLoading } from "~/utils/atlasTileLoading";
+import { ATLAS_MAX_TILES_LOADING, enableAtlasTileLoading } from "~/utils/atlasTileLoading";
 import { atlasColorSaturation } from "~/utils/atlasSaturation";
 import { mapChatCoordinates, mapGameCoordinates } from "~/utils/gameCoordinates";
 import { MAP_BUILDING_GROUPS, MAP_BUILDING_STYLES } from "~/utils/mapBuildings";
@@ -167,6 +172,7 @@ function formatMeasurementDistance(meters: number) {
   return `${number.format(hexes)} ${hexes === 1 ? "big hex" : "big hexes"}`;
 }
 const layersButton = useTemplateRef<HTMLElement>("layersButton");
+const monitorOpened = ref(false);
 const monitorMenu = useTemplateRef<HTMLDetailsElement>("monitorMenu");
 const router = useRouter();
 const mapRoute = router.currentRoute.value.matched.at(-1);
@@ -215,6 +221,7 @@ const displaySizeControls = [
 ] as const;
 const terrainSaturation = computed(() => displayPreferences.terrainSaturation / 100);
 const pavingSaturation = computed(() => displayPreferences.pavingSaturation / 100);
+const pavingPalette = usePavingPalette();
 const iconFactor = computed(() => displayPreferences.iconSize / 100);
 const infoFactor = computed(() => displayPreferences.infoSize / 100);
 let markerScale: AtlasMarkerScale | undefined;
@@ -398,7 +405,9 @@ const terrainRegions = computed(
   () => atlas.value?.regions.filter((region) => region.chunks > 0).length ?? 0,
 );
 const number = new Intl.NumberFormat("en-US");
-const coordinates = ref("");
+const pointerReadout = shallowReactive<{ coordinates: string; paving?: RoadTileDetails }>({
+  coordinates: "",
+});
 let map: OlMap | undefined;
 let claimOverlay: Overlay | undefined;
 let cancel: AbortController | undefined;
@@ -412,7 +421,7 @@ let refreshClaimDetails: ((filtersChanged?: boolean, retry?: boolean) => void) |
 let refreshBuildings: (() => void) | undefined;
 let setPlayersVisible: ((visible: boolean, regions?: string) => void) | undefined;
 let playersOverlay: ReturnType<typeof createAtlasPlayersOverlay> | undefined;
-let refreshRoads: (() => void) | undefined;
+let refreshRoads: ((retry?: boolean) => void) | undefined;
 let refreshResources: (() => void) | undefined;
 let setResourceUpdateScope: ((scope: string) => void) | undefined;
 let setResourceIcons: ReturnType<typeof createAtlasResourcesOverlay>["setIcons"] | undefined;
@@ -670,7 +679,9 @@ function makeClaimLayer(scale: AtlasMarkerScale) {
   const layer = new VectorLayer({
     source: new VectorSource<Feature<Point>>({ wrapX: false }),
     visible: false,
-    declutter: "claims",
+    declutter: ATLAS_LABEL_GROUP,
+    zIndex: ATLAS_LAYER_ORDER.claims,
+    updateWhileAnimating: true,
     updateWhileInteracting: true,
     renderBuffer: 64,
     renderOrder: (a, b) => compareClaimMarkerPriority(a.get("claim"), b.get("claim")),
@@ -679,10 +690,12 @@ function makeClaimLayer(scale: AtlasMarkerScale) {
       if (disabledRegionIds.value.has(claim.region) || !isClaimTierVisible(claim.tier)) return;
       const selected = selectedClaim.value?.id === claim.id;
       const { radius, fontSize } = claimBadgeSize(resolution);
+      const spacing = resolution >= 48 ? 16 : resolution >= 16 ? 11 : 6;
       const key = `${claim.tier}/${selected}/${radius}`;
       let style = styles.get(key);
       if (!style) {
         style = new Style({
+          zIndex: selected ? 1 : 0,
           image: new CircleStyle({
             radius,
             fill: new Fill({ color: selected ? "#f0c78c" : "#45351f" }),
@@ -690,6 +703,7 @@ function makeClaimLayer(scale: AtlasMarkerScale) {
           }),
           text: new Text({
             text: String(claim.tier),
+            padding: [spacing, spacing, spacing, spacing],
             font: `700 ${fontSize}px system-ui, sans-serif`,
             fill: new Fill({ color: selected ? "#2f2215" : "#fff2dc" }),
           }),
@@ -823,7 +837,8 @@ async function load() {
   if (resourceCatalogStatus.value === "loading") resourceCatalogStatus.value = "idle";
   onlinePlayerCount.value = 0;
   observedTiers.value = [];
-  coordinates.value = "";
+  pointerReadout.coordinates = "";
+  pointerReadout.paving = undefined;
   currentHasTerrain.value = false;
   const request = new AbortController();
   cancel = request;
@@ -999,7 +1014,7 @@ async function load() {
     interactions: interactions({ altShiftDragRotate: false, pinchRotate: false }),
     maxTilesLoading: ATLAS_MAX_TILES_LOADING,
   });
-  if (terrain) enableAtlasZoomTileLoading(canvas, () => terrain.getVisible());
+  if (terrain) enableAtlasTileLoading(canvas, () => terrain.getVisible());
   map = canvas;
   if (raster && source) {
     const routeUrl = `${source}${raster.version}/route`;
@@ -1111,6 +1126,7 @@ async function load() {
     });
   }
   let resourceOverlay: ReturnType<typeof createAtlasResourcesOverlay> | undefined;
+  let roadsOverlay: ReturnType<typeof createAtlasRoadsOverlay> | undefined;
   if (terrain && raster && source) {
     const nearbySource = new VectorSource<Feature<Point | LineString>>({ wrapX: false });
     canvas.addLayer(new VectorLayer({ source: nearbySource, zIndex: 9 }));
@@ -1169,7 +1185,7 @@ async function load() {
       () => showTerrain.value,
       () => terrainSaturation.value,
     );
-    refreshRoads = createAtlasRoadsOverlay(
+    roadsOverlay = createAtlasRoadsOverlay(
       canvas,
       canvas.getLayers().getArray().indexOf(regions),
       request.signal,
@@ -1180,7 +1196,9 @@ async function load() {
       cachedMapQuery(`${source}roads`),
       () => regionScope.value,
       () => pavingSaturation.value,
+      () => pavingPalette.value,
     );
+    refreshRoads = roadsOverlay.refresh;
     resourceOverlay = createAtlasResourcesOverlay(
       canvas,
       canvas.getLayers().getArray().indexOf(regions),
@@ -1268,28 +1286,28 @@ async function load() {
   }
   if (!schematic) {
     const viewport = canvas.getViewport();
-    let pointer: PointerEvent | undefined;
+    let pointer: Pixel | undefined;
     const updatePointerCoordinates = () => {
       if (!pointer) return;
-      const [x, z] = canvas.getEventCoordinate(pointer) ?? [];
+      const [x, z] = canvas.getCoordinateFromPixel(pointer) ?? [];
       if (x === undefined || z === undefined) return;
+      pointerReadout.paving = roadsOverlay?.tileAt(x, z);
       const { north, east } = mapGameCoordinates(x, z);
-      coordinates.value = `N ${number.format(north)} · E ${number.format(east)}`;
+      pointerReadout.coordinates = `N ${number.format(north)} · E ${number.format(east)}`;
     };
-    viewport.addEventListener(
-      "pointermove",
-      (event) => {
-        if (event.pointerType === "touch") return;
-        pointer = event;
-        updatePointerCoordinates();
-      },
-      { passive: true, signal: request.signal },
-    );
+    canvas.on("pointermove", (event) => {
+      if ("pointerType" in event.originalEvent && event.originalEvent.pointerType === "touch")
+        return;
+      pointer = event.pixel;
+      // During a drag, postrender will already update the readout for this frame.
+      if (!event.dragging) updatePointerCoordinates();
+    });
     viewport.addEventListener(
       "pointerleave",
       () => {
         pointer = undefined;
-        coordinates.value = "";
+        pointerReadout.coordinates = "";
+        pointerReadout.paving = undefined;
       },
       { signal: request.signal },
     );
@@ -1467,7 +1485,7 @@ watch(terrainSaturation, () => {
     if (layer.getClassName() === "ol-layer atlas-terrain-layer") layer.changed();
   });
 });
-watch(pavingSaturation, () => {
+watch([pavingSaturation, pavingPalette], () => {
   map?.getLayers().forEach((layer) => {
     if (layer.getClassName() === "ol-layer atlas-paving-layer") layer.changed();
   });
@@ -1722,7 +1740,7 @@ onBeforeUnmount(() => {
         }}</span>
         <span v-if="selected && currentHasTerrain">{{ regionCoverage(selected) }}</span>
         <span v-if="selected && disabledRegionIds.has(selected.id)">Overlay data off</span>
-        <span v-if="coordinates">{{ coordinates }}</span>
+        <AtlasPointerReadout :pointer="pointerReadout" :show-roads="showRoads" />
       </div>
       <p v-else class="atlas-status" role="status">Loading the Overworld…</p>
       <Teleport v-if="claimPopoverHost && selectedClaim" :to="claimPopoverHost">
@@ -1795,7 +1813,7 @@ onBeforeUnmount(() => {
             </p>
             <p v-else-if="atlasRoadsStatus === 'error'">
               Couldn’t load paving.
-              <button type="button" @click="refreshRoads?.()">Retry</button>
+              <button type="button" @click="refreshRoads?.(true)">Retry</button>
             </p>
           </div>
           <div v-if="showPlayers" class="atlas-claim-status" aria-live="polite">
@@ -1902,7 +1920,7 @@ onBeforeUnmount(() => {
               </div>
             </fieldset>
             <p v-if="buildingsStatus === 'zoom'" class="atlas-note">
-              Zoom in to see buildings and their tiers.
+              Zoom in for building dots, then closer for tier labels.
             </p>
             <p v-else-if="buildingsStatus === 'loading'" class="atlas-note" role="status">
               Loading nearby buildings…
@@ -1992,7 +2010,8 @@ onBeforeUnmount(() => {
             </div>
             <p v-if="resourcesStatus === 'select'" class="atlas-note">Select resources to show.</p>
             <p v-else-if="resourcesStatus === 'clusters'" class="atlas-note">
-              Cluster counts include all selected types. Click a cluster to zoom in.
+              Shading shows resource density. Counts include all selected types. Click a marker to
+              zoom in.
             </p>
             <p v-else-if="resourcesStatus === 'partial'" class="atlas-note">
               Showing synced regions. Some regions are still loading.
@@ -2050,7 +2069,7 @@ onBeforeUnmount(() => {
             <span class="atlas-resource-legend-name"
               >{{ type.name }}<small v-if="type.tier > 0"> · T{{ type.tier }}</small></span
             >
-            <AtlasResourceColorPicker
+            <LazyAtlasResourceColorPicker
               :name="type.name"
               :color="resourceColor(type.id)"
               :custom="!!resourceColors[type.id]"
@@ -2077,11 +2096,13 @@ onBeforeUnmount(() => {
       <details
         v-if="currentHasTerrain"
         ref="monitorMenu"
+        @toggle="monitorOpened ||= !!monitorMenu?.open"
         name="atlas-menu"
         class="atlas-menu atlas-monitor-menu"
       >
         <summary class="atlas-menu-button">Monitor</summary>
-        <AtlasMonitorPanel
+        <LazyAtlasMonitorPanel
+          v-if="monitorOpened"
           class="atlas-panel"
           :base="config.public.api.base"
           :preferences="monitorPreferences"
@@ -2099,7 +2120,7 @@ onBeforeUnmount(() => {
           @retry="monitor.refreshRosters"
         >
           <template #nearby-resources>
-            <AtlasNearbyResources
+            <LazyAtlasNearbyResources
               v-model:lines="nearbyLines"
               v-model:line-target="nearbyLineTarget"
               v-model:type="nearbyType"
@@ -2115,7 +2136,7 @@ onBeforeUnmount(() => {
               @locate="locateAtlasPoint($event.point)"
             />
           </template>
-        </AtlasMonitorPanel>
+        </LazyAtlasMonitorPanel>
       </details>
       <details name="atlas-menu" class="atlas-menu atlas-region-menu">
         <summary class="atlas-menu-button">Regions</summary>
@@ -2176,7 +2197,9 @@ onBeforeUnmount(() => {
                   :step="range.step"
                   :aria-valuetext="`${displayPreferences[key]}%`"
                 />
-                <span class="atlas-display-value" aria-hidden="true">{{ displayPreferences[key] }}%</span>
+                <span class="atlas-display-value" aria-hidden="true"
+                  >{{ displayPreferences[key] }}%</span
+                >
               </div>
               <button
                 class="atlas-display-reset"
@@ -2188,12 +2211,15 @@ onBeforeUnmount(() => {
                 Reset
               </button>
             </div>
+            <NuxtLink to="/paving-preview" class="atlas-paving-palette-link">
+              Paving preview &amp; color editor →
+            </NuxtLink>
           </fieldset>
           <fieldset class="atlas-layer-options atlas-claim-options">
             <legend class="atlas-eyebrow">Resources</legend>
             <label><input v-model="showResourceIcons" type="checkbox" /> Show resource icons</label>
             <p class="atlas-settings-note">
-              Use colored dots when icons are off. Clusters still show counts.
+              Zoom in to see icons. Turn this off to keep colored dots at every detail level.
             </p>
           </fieldset>
           <fieldset class="atlas-layer-options atlas-claim-options">
@@ -2280,6 +2306,10 @@ onBeforeUnmount(() => {
   position: absolute;
   inset: 0;
   cursor: grab;
+}
+.atlas-map :deep(.atlas-paving-layer) {
+  /* Outline the combined silhouette without drawing seams between paving runs. */
+  filter: drop-shadow(0 0 1px rgb(9 17 26 / 80%));
 }
 .atlas-map:active {
   cursor: grabbing;
@@ -2411,6 +2441,10 @@ onBeforeUnmount(() => {
 }
 .atlas-coordinate span:first-child {
   color: #f0c78c;
+}
+.atlas-paving-palette-link {
+  color: #f0c78c;
+  text-decoration: underline;
 }
 .atlas-claim-popover {
   position: relative;

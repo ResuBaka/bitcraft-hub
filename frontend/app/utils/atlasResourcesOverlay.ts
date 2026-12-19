@@ -8,19 +8,20 @@ import type { Pixel } from "ol/pixel.js";
 import VectorSource from "ol/source/Vector.js";
 import { Circle as CircleStyle, Fill, Icon, Stroke, Style, Text } from "ol/style.js";
 import type { AtlasFetch } from "./atlasBrowserCache";
+import { resourceDensity } from "./atlasResourceDensity";
 import type { AtlasResourceChange } from "./atlasResourceUpdates";
-import type { AtlasMarkerScale } from "./atlasMarkerScale";
+import { ATLAS_LAYER_ORDER, ATLAS_LABEL_GROUP, type AtlasMarkerScale } from "./atlasMarkerScale";
 import {
   atlasResourceColor,
-  atlasResourceIconSize,
   atlasResourceRegions,
   atlasResourceTextColor,
+  groupResourceNodes,
   placeResourceClusters,
   resourceClusterBounds,
-  resourceClusterBoundsFit,
-  resourceClusterExtent,
   resourceClusterLevel,
+  resourceClusterRadius,
   resourceClusterWorldBounds,
+  resourceSpriteSize,
   RESOURCE_MAX_RESOLUTION,
   type AtlasResourceClustersResponse,
   type AtlasResourceColors,
@@ -30,14 +31,10 @@ import {
   claimBuildingBounds,
   claimDetailBounds,
   containsClaimBounds,
+  panRefreshBounds,
   type ClaimDetailBounds,
 } from "./claimMapDetails";
-import {
-  SMALL_HEX_ROW_HEIGHT,
-  SMALL_HEX_WIDTH,
-  smallHexCenter,
-  type WorldMapRegion,
-} from "./worldMap";
+import { SMALL_HEX_ROW_HEIGHT, SMALL_HEX_WIDTH, type WorldMapRegion } from "./worldMap";
 
 export type ResourcesStatus =
   | "off"
@@ -57,8 +54,17 @@ type Plan =
   | { mode: "detail"; query: DetailQuery; visible: ClaimDetailBounds }
   | { mode: "clusters"; query: ClusterQuery; visible: ClaimDetailBounds };
 type Cached = { plan: Plan; expires: number; status: ResourcesStatus };
-type ClusterExtent = ReturnType<typeof resourceClusterExtent>;
+type Cluster = ReturnType<typeof placeResourceClusters>[number];
 const compact = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
+
+function paintCluster(style: Style, color: string) {
+  const marker = style.getImage() as CircleStyle;
+  const dark = atlasResourceTextColor(color) === "#ffffff";
+  marker.setFill(new Fill({ color }));
+  marker.setStroke(new Stroke({ color: dark ? "#e4ebec" : "#102432", width: 1.4 }));
+  style.getText()?.setFill(new Fill({ color: dark ? "#ffffff" : color }));
+}
+
 function shadedResourceIcon(image: HTMLImageElement, scale: number) {
   // Lift dark sprites off the terrain without a hard outline or backplate.
   // Paint at 2× resolution to keep the shadow consistent at every zoom.
@@ -101,18 +107,18 @@ export function createAtlasResourcesOverlay(
   const clusterSource = new VectorSource<Feature<Point>>({ wrapX: false });
   type NodeStyles = {
     url?: string;
-    dot: Style;
+    dots: Map<number, Style>;
     icon?: { image: HTMLImageElement; size: number; styles: Map<number, Style> };
   };
   const styles = new Map<number, NodeStyles>();
   let icons: ReadonlyMap<number, string> = new Map();
   let colors: AtlasResourceColors = {};
-  const dotStyle = (color: string) =>
+  const dotStyle = (color: string, radius: number) =>
     new Style({
       image: new CircleStyle({
-        radius: 3,
+        radius,
         fill: new Fill({ color }),
-        stroke: new Stroke({ color: "#282131", width: 1.1 }),
+        stroke: new Stroke({ color: "#102432", width: 1 }),
       }),
     });
   let selected = new Set<number>();
@@ -131,7 +137,7 @@ export function createAtlasResourcesOverlay(
       if (!entry || entry.url !== url) {
         const next: NodeStyles = {
           url,
-          dot: dotStyle(atlasResourceColor(id, colors)),
+          dots: new Map(),
         };
         styles.set(id, next);
         entry = next;
@@ -147,9 +153,19 @@ export function createAtlasResourcesOverlay(
           image.src = url;
         }
       }
-      if (!entry.icon) return markerScale?.apply(entry.dot) ?? entry.dot;
+      // At the cluster handoff a small hex can be less than two pixels wide.
+      // Keep every node, but wait until the sprites can be distinguished.
+      if (!entry.icon || resolution >= 2.5) {
+        const radius = Math.max(2.5, Math.min(4, Math.round(7 / Math.sqrt(resolution)) / 2));
+        let dot = entry.dots.get(radius);
+        if (!dot) {
+          dot = dotStyle(atlasResourceColor(id, colors), radius);
+          entry.dots.set(radius, dot);
+        }
+        return markerScale?.apply(dot) ?? dot;
+      }
       const { image, size, styles: iconStyles } = entry.icon;
-      const pixels = atlasResourceIconSize(resolution);
+      const pixels = resourceSpriteSize(resolution, feature.get("spacing"));
       let style = iconStyles.get(pixels);
       if (!style) {
         style = new Style({
@@ -166,9 +182,11 @@ export function createAtlasResourcesOverlay(
     visible: false,
     updateWhileAnimating: true,
     updateWhileInteracting: true,
-    declutter: "resource-clusters",
+    declutter: ATLAS_LABEL_GROUP,
+    zIndex: ATLAS_LAYER_ORDER.clusters,
     renderOrder: (a, b) => Number(b.get("count")) - Number(a.get("count")),
   });
+  clusterLayer.on("prerender", (event) => clusterCache?.drawDensity(event, colors));
   markerScale?.track(layer);
   markerScale?.track(clusterLayer, () => {
     clusterSource.forEachFeature((feature) => {
@@ -188,7 +206,53 @@ export function createAtlasResourcesOverlay(
   let nextLiveRefreshAt = 0;
   let nextRequestAt = 0;
   let detailCache: Cached | undefined;
-  let clusterCache: Cached | undefined;
+  let clusterCache:
+    | (Cached & {
+        samples: AtlasResourceClustersResponse["clusters"];
+        level: number;
+        drawDensity: ReturnType<typeof resourceDensity>;
+        radius?: number;
+      })
+    | undefined;
+
+  function layoutClusters() {
+    const resolution = view.getResolution();
+    if (!clusterCache || resolution === undefined) return;
+    const { level, samples } = clusterCache;
+    const radius = resourceClusterRadius(level, resolution);
+    if (clusterCache.radius === radius) return;
+    clusterCache.radius = radius;
+    clusterSource.clear(true);
+    clusterSource.addFeatures(
+      placeResourceClusters(samples, level, radius).map((cluster) => {
+        const { center, count, id } = cluster;
+        const color = atlasResourceColor(id, colors);
+        const feature = new Feature({
+          geometry: new Point(center),
+          cluster,
+          count,
+          resourceId: id,
+        });
+        const style = new Style({
+          image: new CircleStyle({ radius: 3 + Math.min(2, Math.log10(count)) }),
+          text:
+            count === 1
+              ? undefined
+              : new Text({
+                  text: compact.format(count),
+                  textAlign: "left",
+                  offsetX: 9,
+                  padding: [5, 6, 5, 2],
+                  font: "700 12px system-ui, sans-serif",
+                  stroke: new Stroke({ color: "#0c202a", width: 3.5 }),
+                }),
+        });
+        paintCluster(style, color);
+        feature.setStyle(markerScale?.apply(style) ?? style);
+        return feature;
+      }),
+    );
+  }
 
   function retryWhenSynced() {
     if (syncTimer !== undefined) return;
@@ -205,12 +269,12 @@ export function createAtlasResourcesOverlay(
         timer = undefined;
         refresh();
       },
-      Math.max(75, nextRequestAt - Date.now()),
+      Math.max(32, nextRequestAt - Date.now()),
     );
   }
 
   function requestPlan(extent: number[], resolution: number, ids: string): Plan | undefined {
-    const margin = Math.min(getWidth(extent), getHeight(extent)) * 0.15;
+    const margin = Math.min(getWidth(extent), getHeight(extent)) * 0.2;
     const buffered = buffer(extent, margin);
     const detail = resolution < RESOURCE_MAX_RESOLUTION ? claimDetailBounds(extent) : undefined;
     if (detail) {
@@ -244,10 +308,13 @@ export function createAtlasResourcesOverlay(
     }
     const world = claimBuildingBounds(extent);
     if (!world) return;
-    const level = resourceClusterLevel(world, resolution);
+    // Include a full marker neighborhood offscreen, even on narrow displays.
+    // Choose the sampling level with that margin so it fits the API limit.
+    const padded = margin >= 100 * resolution ? buffered : buffer(extent, 100 * resolution);
+    const coverage = claimBuildingBounds(padded) ?? world;
+    const level = resourceClusterLevel(coverage, resolution);
     const visible = resourceClusterBounds(world, level);
-    const overscan = resourceClusterBounds(claimBuildingBounds(buffered) ?? world, level);
-    const bounds = resourceClusterBoundsFit(overscan) ? overscan : visible;
+    const bounds = resourceClusterBounds(coverage, level);
     const names = atlasResourceRegions(resourceClusterWorldBounds(bounds, level), enabledRegions);
     if (names.length) {
       return {
@@ -278,7 +345,10 @@ export function createAtlasResourcesOverlay(
       !!cache &&
       cache.expires > Date.now() &&
       compatible(cache.plan, plan) &&
-      containsClaimBounds(cache.plan.query, plan.visible) &&
+      // After a capped result, the successful close-up may deliberately
+      // contain only the visible area. Don't immediately ask for padding.
+      (containsClaimBounds(cache.plan.visible, plan.visible) ||
+        containsClaimBounds(cache.plan.query, panRefreshBounds(plan.visible, plan.query))) &&
       // A capped frame is only valid for its original viewport. A closer
       // zoom must fetch again even if it fits inside the previous bounds.
       (cache.status !== "truncated" ||
@@ -318,16 +388,22 @@ export function createAtlasResourcesOverlay(
     const cache = plan.mode === "detail" ? detailCache : clusterCache;
     const available = covers(cache, plan);
     const hasClusters = clusterCache?.plan.query.ids === idKey;
-    const hasDetails = detailCache?.plan.query.ids === idKey;
+    const details = detailCache?.plan.query.ids === idKey ? detailCache.plan : undefined;
     // Expiring or leaving the cached bounds triggers a fetch, not a switch
     // back to cluster badges after individual nodes are already on screen.
     const showDetails =
       plan.mode === "detail" &&
-      hasDetails &&
-      (layer.getVisible() || intersects(detailCache.plan.query, plan.visible));
+      !!details &&
+      (layer.getVisible() || intersects(details.query, plan.visible));
     layer.setVisible(showDetails);
     clusterLayer.setVisible(!showDetails && hasClusters);
-    if (pending && pending.plan.mode !== plan.mode) pending.controller.abort();
+    if (plan.mode === "clusters" && clusterCache?.level === plan.query.level) layoutClusters();
+    if (
+      pending &&
+      (!compatible(pending.plan, plan) || !intersects(pending.plan.query, plan.visible))
+    ) {
+      pending.controller.abort();
+    }
     if (available && cache) {
       setStatus(cache.status);
       if (cache.status === "partial") retryWhenSynced();
@@ -342,7 +418,7 @@ export function createAtlasResourcesOverlay(
     const request = { controller, plan, invalidated: false };
     pending = request;
     nextRequestAt = Date.now() + 250;
-    if (!hasClusters && !hasDetails) setStatus("loading");
+    if (!hasClusters && !details) setStatus("loading");
     let completed = false;
     const canPublish = () => {
       if (controller.signal.aborted || signal.aborted) return false;
@@ -366,22 +442,15 @@ export function createAtlasResourcesOverlay(
       if (plan.mode === "detail") {
         const publish = (data: AtlasResourcesResponse, fresh: boolean) => {
           if (!canPublish()) return;
-          const coordinates = new Map<number, number[][]>();
-          for (const [x, z, id] of data.nodes) {
-            if (!selected.has(id)) continue;
-            const point = smallHexCenter(x, z);
-            const points = coordinates.get(id);
-            if (points) points.push(point);
-            else coordinates.set(id, [point]);
-          }
+          const nodes = data.nodes.filter(([, , id]) => selected.has(id));
           // Swap in the populated frame instead of clearing the displayed one.
           layer.setSource(
             new VectorSource({
               wrapX: false,
               features: Array.from(
-                coordinates,
-                ([resourceId, points]) =>
-                  new Feature({ geometry: new MultiPoint(points), resourceId }),
+                groupResourceNodes(nodes),
+                ({ resourceId, spacing, points }) =>
+                  new Feature({ geometry: new MultiPoint(points), resourceId, spacing }),
               ),
             }),
           );
@@ -406,38 +475,15 @@ export function createAtlasResourcesOverlay(
         const publish = (data: AtlasResourceClustersResponse, fresh: boolean) => {
           if (!canPublish()) return;
           const { level } = plan.query;
-          clusterSource.clear(true);
-          clusterSource.addFeatures(
-            placeResourceClusters(data.clusters, level).map(({ center, extent, count, id }) => {
-              const color = atlasResourceColor(id, colors);
-              const feature = new Feature({
-                geometry: new Point(center),
-                extent,
-                count,
-                resourceId: id,
-              });
-              const style = new Style({
-                image: new CircleStyle({
-                  radius: Math.min(22, 11 + Math.log10(count) * 2),
-                  fill: new Fill({ color }),
-                  stroke: new Stroke({ color: "#282131", width: 2 }),
-                  // Keep the label and its badge together during decluttering.
-                }),
-                text: new Text({
-                  text: compact.format(count),
-                  font: "700 11px system-ui, sans-serif",
-                  fill: new Fill({ color: atlasResourceTextColor(color) }),
-                }),
-              });
-              feature.setStyle(markerScale?.apply(style) ?? style);
-              return feature;
-            }),
-          );
           clusterCache = {
+            drawDensity: resourceDensity(data.clusters, plan.query),
             plan,
+            level,
+            samples: data.clusters,
             expires: fresh && !request.invalidated ? Date.now() + 15_000 : 0,
             status: data.partial ? "partial" : data.clusters.length ? "clusters" : "empty",
           };
+          layoutClusters();
           if (!fresh) {
             setStatus(clusterCache.status);
             refresh();
@@ -525,17 +571,31 @@ export function createAtlasResourcesOverlay(
     if (current && affected(current)) scheduleLiveRefresh();
   }
 
-  function clusterAtPixel(pixel: Pixel): ClusterExtent | undefined {
+  function clusterAtPixel(pixel: Pixel): Cluster | undefined {
     if (!clusterLayer.getVisible()) return;
-    return map.forEachFeatureAtPixel(pixel, (feature) => feature.get("extent") as ClusterExtent, {
+    return map.forEachFeatureAtPixel(pixel, (feature) => feature.get("cluster") as Cluster, {
       layerFilter: (candidate) => candidate === clusterLayer,
       hitTolerance: 2,
     });
   }
 
-  function zoomToCluster(extent: ClusterExtent) {
+  function zoomToCluster({ center, extent }: Cluster) {
+    const resolution = view.getResolution();
+    const size = map.getSize();
+    if (!size || !resolution) return;
+    // Focus the marker, allowing room on both sides for an asymmetric patch.
+    // On small screens still move in by at least one zoom level.
+    const [x, z] = center;
+    const fit = Math.max(
+      (2 * Math.max(x - extent[0], extent[2] - x)) / Math.max(1, size[0]! - 72),
+      (2 * Math.max(z - extent[1], extent[3] - z)) / Math.max(1, size[1]! - 72),
+    );
     view.cancelAnimations();
-    view.fit(extent, { padding: [36, 36, 36, 36], duration: 275 });
+    view.animate({
+      center,
+      resolution: Math.max(resolution / 4, Math.min(resolution / 2, fit)),
+      duration: 320,
+    });
   }
 
   function setIcons(next: ReadonlyMap<number, string>) {
@@ -547,15 +607,12 @@ export function createAtlasResourcesOverlay(
     const previous = colors;
     colors = next;
     for (const [id, entry] of styles) {
-      if (next[id] !== previous[id]) entry.dot = dotStyle(atlasResourceColor(id, colors));
+      if (next[id] !== previous[id]) entry.dots.clear();
     }
     clusterSource.forEachFeature((feature) => {
       const id = feature.get("resourceId") as number;
       if (next[id] === previous[id]) return;
-      const color = atlasResourceColor(id, colors);
-      const style = feature.getStyle() as Style;
-      (style.getImage() as CircleStyle).setFill(new Fill({ color }));
-      style.getText()?.setFill(new Fill({ color: atlasResourceTextColor(color) }));
+      paintCluster(feature.getStyle() as Style, atlasResourceColor(id, colors));
     });
     layer.changed();
     clusterLayer.changed();

@@ -44,6 +44,9 @@ test("building overlay labels known tiers, filters groups, and hides at wide zoo
     const style = layer.getStyleFunction()!;
     const workshop = features.find((feature) => feature.get("building").group === "crafting")!;
     const storage = features.find((feature) => feature.get("building").group === "storage")!;
+    const compact = style(workshop, 2) as Style;
+    expect(compact.getImage()).toBeTruthy();
+    expect(compact.getText()).toBeFalsy();
     expect((style(workshop, 1) as Style).getText()?.getText()).toBe("C T5");
     expect((style(storage, 1) as Style).getText()?.getText()).toBe("S");
     groups = ["crafting"];

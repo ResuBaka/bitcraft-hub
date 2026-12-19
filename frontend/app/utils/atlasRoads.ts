@@ -1,4 +1,6 @@
-import { claimBuildingBounds } from "./claimMapDetails";
+import { claimBuildingBounds, type ClaimDetailBounds } from "./claimMapDetails";
+import { PAVING_TEXTURE_COLORS } from "./pavingColors";
+import { PAVING_TILE_DETAILS } from "./pavingPreviewCatalog";
 import {
   SMALL_HEX_ROW_HEIGHT,
   SMALL_HEX_WIDTH,
@@ -20,6 +22,63 @@ export interface AtlasRoadsResponse {
   scale?: number;
 }
 
+export interface RoadTileDetails {
+  name: string;
+  tier?: number;
+}
+
+export function createRoadTileLookup(data: AtlasRoadsResponse) {
+  const rows = new Map<number, RoadRun[]>();
+  const materials = new Map<number | undefined, RoadTileDetails>();
+  // Overview buckets can cover several materials and empty hexes.
+  if ((data.scale ?? 1) === 1) {
+    for (const run of data.runs) {
+      const [, , z, id] = run;
+      let row = rows.get(z);
+      if (!row) rows.set(z, (row = []));
+      row.push(run);
+      if (materials.has(id)) continue;
+      const entry = id === undefined ? undefined : PAVING_TILE_DETAILS.get(id);
+      const tier = id === undefined ? undefined : (data.tiers?.[id] ?? entry?.tier);
+      materials.set(id, {
+        name: entry?.name ?? (id === undefined ? "Paving" : `Paving #${id}`),
+        tier: tier !== undefined && tier > 0 ? tier : undefined,
+      });
+    }
+  }
+  for (const row of rows.values()) row.sort((a, b) => a[0] - b[0]);
+
+  return (worldX: number, worldZ: number): RoadTileDetails | undefined => {
+    const south = Math.floor(worldZ / SMALL_HEX_ROW_HEIGHT);
+    let x = 0;
+    let z = south;
+    let nearest = Infinity;
+    // The hex containing the pointer has the closest center. Check both
+    // neighboring staggered rows before testing whether that hex is paved.
+    for (const row of [south, south + 1]) {
+      const column = Math.round(worldX / SMALL_HEX_WIDTH - (row % 2) / 2);
+      const [centerX, centerZ] = smallHexCenter(column, row);
+      const distance = (worldX - centerX) ** 2 + (worldZ - centerZ) ** 2;
+      if (distance < nearest) {
+        nearest = distance;
+        x = column;
+        z = row;
+      }
+    }
+    const runs = rows.get(z);
+    if (!runs) return;
+    let start = 0;
+    let end = runs.length;
+    while (start < end) {
+      const mid = (start + end) >>> 1;
+      const [first, last, , id] = runs[mid]!;
+      if (x < first) end = mid;
+      else if (x > last) start = mid + 1;
+      else return materials.get(id);
+    }
+  };
+}
+
 const ROAD_TIER_COLORS = [
   "#868D98",
   "#C68B50", // Clay-orange paving
@@ -34,6 +93,8 @@ const ROAD_TIER_COLORS = [
 ] as const;
 
 export function roadTileColor(tileTypeId: number | undefined, tier?: number): string {
+  const textureColor = tileTypeId === undefined ? undefined : PAVING_TEXTURE_COLORS[tileTypeId];
+  if (textureColor) return textureColor;
   const tierColor = tier === undefined ? undefined : ROAD_TIER_COLORS[tier - 1];
   if (tierColor) return tierColor;
   if (tileTypeId === undefined) return "#d2b79a";
@@ -52,8 +113,70 @@ export function atlasRoadBounds(extent: number[], buffered = false) {
   }
 }
 
+export interface RoadTile extends ClaimDetailBounds {
+  key: string;
+  size: number;
+  visible: boolean;
+}
+
+// Tile boundaries must line up with the 64-cell render chunks, including at
+// coarser API scales. Aim for roughly one tile per 950 CSS pixels, with a
+// floor on the size for very large viewports to bound request fan-out.
+export function roadTileSize(bounds: ClaimDetailBounds, resolution: number) {
+  const width = bounds.maxX - bounds.minX + 1;
+  const height = bounds.maxZ - bounds.minZ + 1;
+  const level = Math.round(Math.log2(180 * resolution));
+  const minLevel = Math.ceil(Math.log2(Math.max(width, height) / 3));
+  return 2 ** Math.min(11, Math.max(6, minLevel, level));
+}
+
+export function roadTilesForView(bounds: ClaimDetailBounds, size: number): RoadTile[] {
+  const width = bounds.maxX - bounds.minX + 1;
+  const height = bounds.maxZ - bounds.minZ + 1;
+  const cx = (bounds.minX + bounds.maxX) / 2;
+  const cz = (bounds.minZ + bounds.maxZ) / 2;
+  const padX = Math.min(size, width * 0.4);
+  const padZ = Math.min(size, height * 0.4);
+  const start = (min: number) => Math.max(0, Math.floor(min / size) * size);
+  const tiles: RoadTile[] = [];
+  for (let x = start(bounds.minX - padX); x <= Math.min(96_000, bounds.maxX + padX); x += size) {
+    for (let z = start(bounds.minZ - padZ); z <= Math.min(96_000, bounds.maxZ + padZ); z += size) {
+      const maxX = Math.min(96_000, x + size - 1);
+      const maxZ = Math.min(96_000, z + size - 1);
+      tiles.push({
+        key: `${size}/${x}/${z}`,
+        size,
+        minX: x,
+        minZ: z,
+        maxX,
+        maxZ,
+        visible: x <= bounds.maxX && maxX >= bounds.minX && z <= bounds.maxZ && maxZ >= bounds.minZ,
+      });
+    }
+  }
+  const distance = (tile: RoadTile) =>
+    (tile.minX + size / 2 - cx) ** 2 + (tile.minZ + size / 2 - cz) ** 2;
+  return tiles.sort((a, b) => Number(b.visible) - Number(a.visible) || distance(a) - distance(b));
+}
+
+export function roadTileQuery(tile: RoadTile, regions?: string) {
+  // Two neighboring pixels at even the coarsest possible overview scale.
+  // Only the tile interior is drawn, so edge filtering has real neighbors.
+  const pad = Math.max(2, tile.size / 32);
+  return {
+    minX: Math.max(0, tile.minX - pad),
+    minZ: Math.max(0, tile.minZ - pad),
+    maxX: Math.min(96_000, tile.maxX + pad),
+    maxZ: Math.min(96_000, tile.maxZ + pad),
+    overview: true,
+    regions,
+  };
+}
+
 export function roadRunRing([firstX, lastX, z]: RoadRun): number[][] {
-  const [cx, cz] = smallHexCenter(firstX, z);
+  // A chunk's southern halo includes row -1. It is still staggered east.
+  const cx = (firstX + (z & 1) / 2) * SMALL_HEX_WIDTH;
+  const cz = z * SMALL_HEX_ROW_HEIGHT;
   const radius = 10 / 3;
   const shoulder = radius / 2;
   const inner = SMALL_HEX_WIDTH / 2;

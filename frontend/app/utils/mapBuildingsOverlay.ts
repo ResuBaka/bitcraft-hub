@@ -4,9 +4,14 @@ import { buffer, getHeight, getWidth } from "ol/extent.js";
 import Point from "ol/geom/Point.js";
 import VectorLayer from "ol/layer/Vector.js";
 import VectorSource from "ol/source/Vector.js";
-import { Fill, Stroke, Style, Text } from "ol/style.js";
-import type { AtlasMarkerScale } from "./atlasMarkerScale";
-import { claimDetailBounds, containsClaimBounds, type ClaimDetailBounds } from "./claimMapDetails";
+import { Circle as CircleStyle, Fill, Stroke, Style, Text } from "ol/style.js";
+import { ATLAS_LABEL_GROUP, type AtlasMarkerScale } from "./atlasMarkerScale";
+import {
+  claimDetailBounds,
+  containsClaimBounds,
+  panRefreshBounds,
+  type ClaimDetailBounds,
+} from "./claimMapDetails";
 import {
   MAP_BUILDING_MAX_RESOLUTION,
   MAP_BUILDING_STYLES,
@@ -37,34 +42,49 @@ export function createMapBuildingsOverlay(
     source,
     visible: false,
     maxResolution: MAP_BUILDING_MAX_RESOLUTION,
-    declutter: "claim-buildings",
+    declutter: ATLAS_LABEL_GROUP,
     updateWhileAnimating: true,
     updateWhileInteracting: true,
     renderOrder: (a, b) => (b.get("building").tier ?? 0) - (a.get("building").tier ?? 0),
-    style: (feature) => {
+    style: (feature, resolution) => {
       const { group, tier } = feature.get("building") as MapBuilding;
       if (!groups.has(group)) return;
       const { badge, color } = MAP_BUILDING_STYLES[group];
-      const key = tier === undefined ? badge : `${badge} T${tier}`;
+      // Give dense settlements a footprint before there is room for lettering.
+      const compact = resolution >= 1.25;
+      const label = tier === undefined ? badge : `${badge} T${tier}`;
+      // Give tier labels a collision buffer until the paving is large
+      // enough to accommodate individual badges.
+      const outlined = resolution >= 0.32;
+      const fontSize = outlined ? 10 : 11;
+      const key = compact ? `${badge}:dot` : `${label}:${fontSize}`;
       let style = styles.get(key);
       if (!style) {
-        style = new Style({
-          text: new Text({
-            text: key,
-            font: "700 9px system-ui, sans-serif",
-            padding: [2, 3, 2, 3],
-            fill: new Fill({ color }),
-            backgroundFill: new Fill({ color: "#152b37" }),
-            backgroundStroke: new Stroke({ color, width: 1 }),
-          }),
-        });
+        style = compact
+          ? new Style({
+              image: new CircleStyle({
+                radius: 2.5,
+                fill: new Fill({ color }),
+                stroke: new Stroke({ color: "#102531", width: 1.25 }),
+              }),
+            })
+          : new Style({
+              text: new Text({
+                text: label,
+                font: `700 ${fontSize}px system-ui, sans-serif`,
+                padding: outlined ? [9, 10, 9, 10] : [2, 3, 2, 3],
+                fill: new Fill({ color }),
+                stroke: outlined ? new Stroke({ color: "#0d202c", width: 3.5 }) : undefined,
+                backgroundFill: outlined ? undefined : new Fill({ color: "#152b37" }),
+                backgroundStroke: outlined ? undefined : new Stroke({ color, width: 1 }),
+              }),
+            });
         styles.set(key, style);
       }
       return markerScale?.apply(style) ?? style;
     },
   });
   markerScale?.track(layer);
-  // Prefer tier badges to overlapping service markers at close zoom.
   map.getLayers().insertAt(map.getLayers().getLength() - 1, layer);
   const view = map.getView();
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -79,7 +99,7 @@ export function createMapBuildingsOverlay(
           timer = undefined;
           refresh();
         },
-        Math.max(75, nextRequestAt - Date.now()),
+        Math.max(32, nextRequestAt - Date.now()),
       );
     }
   }
@@ -116,11 +136,14 @@ export function createMapBuildingsOverlay(
       setStatus(groupKey && regions !== "none" ? "zoom" : "idle");
       return;
     }
+    const margin = Math.min(getWidth(extent), getHeight(extent)) * 0.25;
+    const bounds =
+      claimDetailBounds(buffer(extent, margin), true) ?? claimDetailBounds(extent, true) ?? visible;
     if (
       cached &&
       cached.query.groups === groupKey &&
       cached.expires > Date.now() &&
-      containsClaimBounds(cached.query, visible)
+      containsClaimBounds(cached.query, panRefreshBounds(visible, bounds))
     ) {
       setStatus(cached.truncated ? "truncated" : "ready");
       return;
@@ -130,11 +153,8 @@ export function createMapBuildingsOverlay(
       schedule();
       return;
     }
-    const margin = Math.min(getWidth(extent), getHeight(extent)) * 0.2;
     const query = {
-      ...(claimDetailBounds(buffer(extent, margin), true) ??
-        claimDetailBounds(extent, true) ??
-        visible),
+      ...bounds,
       groups: groupKey,
       regions,
     };

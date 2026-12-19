@@ -1,25 +1,20 @@
-import Feature from "ol/Feature.js";
 import type OlMap from "ol/Map.js";
-import { buffer, getCenter, getHeight, getWidth } from "ol/extent.js";
-import MultiLineString from "ol/geom/MultiLineString.js";
-import { atlasColorSaturation } from "./atlasSaturation";
-import MultiPolygon from "ol/geom/MultiPolygon.js";
-import { fromExtent, type default as Polygon } from "ol/geom/Polygon.js";
 import VectorLayer from "ol/layer/Vector.js";
 import VectorSource from "ol/source/Vector.js";
-import { Fill, Stroke, Style } from "ol/style.js";
 import type { AtlasFetch } from "./atlasBrowserCache";
+import { roadTileFeatures } from "./atlasRoadOverview";
 import {
   atlasRoadBounds,
+  createRoadTileLookup,
   ROAD_MAX_RESOLUTION,
-  roadHexBorders,
-  roadOverviewRunRing,
-  roadRunRing,
-  roadTileColor,
+  roadTileQuery,
+  roadTileSize,
+  roadTilesForView,
   type AtlasRoadsResponse,
+  type RoadTile,
 } from "./atlasRoads";
-import { containsClaimBounds, type ClaimDetailBounds } from "./claimMapDetails";
 import { SMALL_HEX_ROW_HEIGHT, SMALL_HEX_WIDTH } from "./worldMap";
+import { EMPTY_PAVING_PALETTE, type PavingPalette } from "./pavingPalette";
 
 export type AtlasRoadsStatus =
   | "off"
@@ -29,17 +24,34 @@ export type AtlasRoadsStatus =
   | "overview"
   | "truncated"
   | "error";
-type RoadQuery = ClaimDetailBounds & {
-  regions?: string;
-  centerX: number;
-  centerZ: number;
-  overview: boolean;
-  visibleMinX?: number;
-  visibleMinZ?: number;
-  visibleMaxX?: number;
-  visibleMaxZ?: number;
-};
 const REFRESH_MS = 15_000;
+const MAX_REQUESTS = 3;
+const CACHE_SIZE = 32;
+
+type Entry = {
+  data: AtlasRoadsResponse;
+  features: ReturnType<typeof roadTileFeatures>;
+  lookup?: ReturnType<typeof createRoadTileLookup>;
+  until: number;
+  status: "ready" | "overview" | "truncated";
+};
+
+// The API emits runs in row order. Revalidation and browser-cache previews
+// often yield identical paving; retain the compiled paths and GPU textures.
+function samePaving(a: AtlasRoadsResponse, b: AtlasRoadsResponse) {
+  if (a.scale !== b.scale || a.truncated !== b.truncated || a.runs.length !== b.runs.length)
+    return false;
+  return a.runs.every(([first, last, row, type], i) => {
+    const run = b.runs[i]!;
+    return (
+      run[0] === first &&
+      run[1] === last &&
+      run[2] === row &&
+      run[3] === type &&
+      (type === undefined || a.tiers?.[type] === b.tiers?.[type])
+    );
+  });
+}
 
 export function createAtlasRoadsOverlay(
   map: OlMap,
@@ -47,230 +59,218 @@ export function createAtlasRoadsOverlay(
   signal: AbortSignal,
   enabled: () => boolean,
   setStatus: (status: AtlasRoadsStatus) => void,
-  fetchRoads: AtlasFetch<RoadQuery, AtlasRoadsResponse>,
+  fetchRoads: AtlasFetch<ReturnType<typeof roadTileQuery>, AtlasRoadsResponse>,
   regionScope: () => string | undefined = () => undefined,
   saturation: () => number = () => 1,
+  palette: () => PavingPalette = () => EMPTY_PAVING_PALETTE,
 ) {
-  const source = new VectorSource<Feature<MultiPolygon | Polygon>>({ wrapX: false });
-  const style = (color: string, width: number) =>
-    new Style({ fill: new Fill({ color }), stroke: new Stroke({ color, width }) });
-  const styles = new Map<string, { near: Style; far: Style; overview: Style }>();
-  let styleSaturation = 1;
+  const source = new VectorSource({ wrapX: false });
   const layer = new VectorLayer({
     className: "ol-layer atlas-paving-layer",
     source,
     visible: false,
     maxResolution: ROAD_MAX_RESOLUTION,
-    // Reuse render instructions across short pans instead of rebuilding the
-    // paving geometry after every few pixels of movement.
-    renderBuffer: 128,
+    renderBuffer: 32,
     updateWhileAnimating: true,
     updateWhileInteracting: true,
-    style: (feature, resolution) => {
-      const base = feature.get("color") as string;
-      const factor = saturation();
-      if (factor !== styleSaturation) {
-        styleSaturation = factor;
-        styles.clear();
-      }
-      let palette = styles.get(base);
-      if (!palette) {
-        const color = factor === 1 ? base : atlasColorSaturation(base, factor);
-        palette = {
-          near: style(color, 0.65),
-          far: style(color, 1.5),
-          overview: style(color, 0.5),
-        };
-        styles.set(base, palette);
-      }
-      if (feature.get("overview")) return palette.overview;
-      return resolution < 2 ? palette.near : palette.far;
-    },
   });
   map.getLayers().insertAt(layerIndex, layer);
   const view = map.getView();
+  const cache = new Map<string, Entry>();
+  const mounted = new Map<string, Entry>();
+  const pending = new Map<string, AbortController>();
+  const failed = new Map<string, number>();
+  let regions: string | undefined;
+  let wanted: RoadTile[] = [];
+  let mountedSize = 0;
   let queued: ReturnType<typeof setTimeout> | undefined;
-  let expiryTimer: ReturnType<typeof setTimeout> | undefined;
-  let pending: AbortController | undefined;
-  let nextRequestAt = 0;
-  let currentRegions: string | undefined;
-  let cache:
-    | {
-        bounds: ClaimDetailBounds;
-        visible: ClaimDetailBounds;
-        centerX: number;
-        centerZ: number;
-        until: number;
-        status: "ready" | "overview" | "truncated";
-      }
-    | undefined;
+  let expiry: ReturnType<typeof setTimeout> | undefined;
 
   function schedule() {
     if (signal.aborted || !enabled() || queued !== undefined) return;
-    queued = setTimeout(
-      () => {
-        queued = undefined;
-        refresh();
-      },
-      Math.max(75, nextRequestAt - Date.now()),
-    );
+    queued = setTimeout(refresh, 16);
   }
 
-  function refresh() {
+  function display() {
+    const visible = wanted.filter((tile) => tile.visible);
+    const size = visible[0]!.size;
+    const complete = visible.every((tile) => cache.has(tile.key));
+    const error = visible.some((tile) => failed.has(tile.key));
+    if (error) setStatus("error");
+    else if (!complete) setStatus("loading");
+    else if (visible.some((tile) => cache.get(tile.key)?.status === "truncated"))
+      setStatus("truncated");
+    else if (visible.some((tile) => cache.get(tile.key)?.status === "overview"))
+      setStatus("overview");
+    else setStatus("ready");
+
+    // Keep the previous level intact while the replacement zoom loads. Within
+    // a level, only add or replace the sections that actually changed.
+    if (mounted.size && mountedSize !== size && !complete && !error) return;
+    mountedSize = size;
+    const keys = new Set(wanted.map((tile) => tile.key));
+    for (const [key, entry] of mounted) {
+      if (keys.has(key) && entry === cache.get(key)) continue;
+      source.removeFeatures(entry.features);
+      mounted.delete(key);
+    }
+    for (const { key } of wanted) {
+      const entry = cache.get(key);
+      if (!entry || mounted.has(key)) continue;
+      mounted.set(key, entry);
+      source.addFeatures(entry.features);
+    }
+  }
+
+  function request(tile: RoadTile) {
+    const { key } = tile;
+    const controller = new AbortController();
+    pending.set(key, controller);
+    const publish = (data: AtlasRoadsResponse, fresh: boolean) => {
+      if (controller.signal.aborted) return;
+      const previous = cache.get(key);
+      if (previous && !fresh) return;
+      if (previous && samePaving(previous.data, data)) {
+        previous.until = Date.now() + REFRESH_MS;
+        display();
+        return;
+      }
+      const scale = data.scale ?? 1;
+      cache.set(key, {
+        data,
+        features: roadTileFeatures(data, tile, saturation, palette),
+        lookup: scale === 1 ? createRoadTileLookup(data) : undefined,
+        until: fresh ? Date.now() + REFRESH_MS : 0,
+        status: data.truncated ? "truncated" : scale > 1 ? "overview" : "ready",
+      });
+      display();
+    };
+    void fetchRoads(
+      roadTileQuery(tile, regions),
+      controller.signal,
+      cache.has(key) ? undefined : (cached) => publish(cached, false),
+    )
+      .then((data) => publish(data, true))
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          failed.set(key, Date.now() + REFRESH_MS);
+          display();
+        }
+      })
+      .finally(() => {
+        if (controller.signal.aborted) return;
+        pending.delete(key);
+        pump();
+      });
+  }
+
+  function pump() {
+    clearTimeout(expiry);
+    const now = Date.now();
+    let next = Infinity;
+    for (const tile of wanted) {
+      if (pending.has(tile.key)) continue;
+      // Warm neighboring tiles once. Refresh them only when they become visible.
+      if (!tile.visible && (cache.has(tile.key) || failed.has(tile.key))) continue;
+      const until = failed.get(tile.key) ?? cache.get(tile.key)?.until ?? 0;
+      if (until > now) {
+        next = Math.min(next, until);
+        continue;
+      }
+      // Keep a slot for a new visible tile during rapid pans.
+      if (pending.size >= (tile.visible ? MAX_REQUESTS : MAX_REQUESTS - 1)) break;
+      failed.delete(tile.key);
+      request(tile);
+    }
+    if (next < Infinity) expiry = setTimeout(refresh, next - now);
+  }
+
+  function cancelRequests() {
+    clearTimeout(expiry);
+    for (const controller of pending.values()) controller.abort();
+    pending.clear();
+    failed.clear();
+  }
+
+  function refresh(retry = false) {
+    if (retry) failed.clear();
+    clearTimeout(queued);
+    queued = undefined;
     if (signal.aborted) return;
-    const regions = regionScope();
-    if (regions !== currentRegions) {
-      currentRegions = regions;
-      pending?.abort();
-      cache = undefined;
+    const scope = regionScope();
+    if (scope !== regions) {
+      regions = scope;
+      cancelRequests();
+      mounted.clear();
+      cache.clear();
       source.clear(true);
     }
     const resolution = view.getResolution();
     const size = map.getSize();
     const active = enabled();
-    const extent =
+    const visible =
       active &&
       regions !== "none" &&
       size &&
       resolution !== undefined &&
       resolution < ROAD_MAX_RESOLUTION
-        ? view.calculateExtent(size)
+        ? atlasRoadBounds(view.calculateExtent(size))
         : undefined;
-    const visible = extent && atlasRoadBounds(extent);
     layer.setVisible(!!visible);
-    clearTimeout(expiryTimer);
-    if (!extent || !visible) {
-      pending?.abort();
+    if (!visible || resolution === undefined) {
+      cancelRequests();
+      wanted = [];
       setStatus(!active ? "off" : regions === "none" ? "ready" : "zoom");
       return;
     }
-    const [x, z] = getCenter(extent);
-    const centerX = Math.max(
-      visible.minX,
-      Math.min(visible.maxX, Math.round(x! / SMALL_HEX_WIDTH)),
-    );
-    const centerZ = Math.max(
-      visible.minZ,
-      Math.min(visible.maxZ, Math.round(z! / SMALL_HEX_ROW_HEIGHT)),
-    );
-    if (
-      cache &&
-      cache.until > Date.now() &&
-      containsClaimBounds(cache.bounds, visible) &&
-      // A capped result was picked for its own center and zoom. A closer view
-      // needs a fresh result even if it lies inside the previous bounds.
-      (cache.status === "ready" ||
-        (cache.centerX === centerX &&
-          cache.centerZ === centerZ &&
-          containsClaimBounds(cache.visible, visible) &&
-          containsClaimBounds(visible, cache.visible)))
-    ) {
-      setStatus(cache.status);
-      expiryTimer = setTimeout(refresh, cache.until - Date.now());
-      return;
-    }
-    if (pending) return;
-    if (nextRequestAt > Date.now()) {
-      schedule();
-      return;
-    }
-    const margin = Math.min(getHeight(extent), getWidth(extent)) * 0.2;
-    const padded =
-      cache && cache.status !== "ready" ? undefined : atlasRoadBounds(buffer(extent, margin), true);
-    const overscan = padded && !containsClaimBounds(visible, padded) ? padded : undefined;
-    const request = new AbortController();
-    pending = request;
-    nextRequestAt = Date.now() + 180;
-    if (!cache) setStatus("loading");
-    void (async () => {
-      let bounds = overscan ?? visible;
-      const query = overscan
-        ? {
-            ...overscan,
-            regions,
-            centerX,
-            centerZ,
-            overview: true,
-            visibleMinX: visible.minX,
-            visibleMinZ: visible.minZ,
-            visibleMaxX: visible.maxX,
-            visibleMaxZ: visible.maxZ,
-          }
-        : { ...visible, regions, centerX, centerZ, overview: true };
-      const publish = (data: AtlasRoadsResponse, covered: ClaimDetailBounds, fresh: boolean) => {
-        if (request.signal.aborted || signal.aborted) return;
-        const scale = data.scale ?? 1;
-        const overview = scale > 1;
-        const polygonsByColor = new Map<string, number[][][][]>();
-        for (const run of data.runs) {
-          const tileTypeId = run[3];
-          const color = roadTileColor(
-            tileTypeId,
-            tileTypeId === undefined ? undefined : data.tiers?.[tileTypeId],
-          );
-          const polygon = [overview ? roadOverviewRunRing(run, scale) : roadRunRing(run)];
-          const polygons = polygonsByColor.get(color);
-          if (polygons) polygons.push(polygon);
-          else polygonsByColor.set(color, [polygon]);
-        }
-        source.clear(true);
-        source.addFeatures(
-          Array.from(
-            polygonsByColor,
-            ([color, polygons]) =>
-              new Feature({ geometry: new MultiPolygon(polygons), color, overview }),
-          ),
-        );
-        if (!overview && polygonsByColor.size) {
-          // Use the fill extent for spatial indexing, but only expand exact
-          // runs into edges if the current zoom actually needs them.
-          const borders = new Feature(fromExtent(source.getExtent()));
-          let geometry: MultiLineString | undefined;
-          const borderStyle = new Style({
-            geometry: () => (geometry ??= new MultiLineString(roadHexBorders(data.runs))),
-            stroke: new Stroke({ color: "rgba(0, 0, 0, 0.28)", width: 0.65 }),
-            zIndex: 1,
-          });
-          borders.setStyle((_feature, resolution) => (resolution < 2 ? borderStyle : undefined));
-          source.addFeature(borders);
-        }
-        cache = {
-          bounds: covered,
-          visible,
-          centerX,
-          centerZ,
-          until: fresh ? Date.now() + REFRESH_MS : 0,
-          status: data.truncated ? "truncated" : overview ? "overview" : "ready",
-        };
-        setStatus(cache.status);
-      };
-      let data = await fetchRoads(query, request.signal, (cached) => {
-        if (cache && containsClaimBounds(cache.bounds, visible)) return;
-        if (cached.truncated && overscan && !cached.visibleOnly) return;
-        publish(cached, cached.visibleOnly ? visible : bounds, false);
+    let tileSize = roadTileSize(visible, resolution);
+    // Exact paths are resolution-independent. Zoom through an already
+    // detailed settlement without downloading the same paving in smaller pieces.
+    if (mountedSize > tileSize) {
+      const now = Date.now();
+      const covered = roadTilesForView(visible, mountedSize).every(({ key }) => {
+        const entry = cache.get(key);
+        return entry?.status === "ready" && entry.until > now;
       });
-      if (data.visibleOnly) {
-        bounds = visible;
-      } else if (data.truncated && overscan && !request.signal.aborted) {
-        // Compatibility with API builds that don't handle the fallback.
-        bounds = visible;
-        data = await fetchRoads(
-          { ...bounds, regions, centerX, centerZ, overview: true },
-          request.signal,
-        );
+      if (covered) tileSize = mountedSize;
+    }
+    wanted = roadTilesForView(visible, tileSize);
+    // Avoid loading the surrounding ring at each intermediate zoom level.
+    const target = view.getState().nextResolution;
+    if (view.getAnimating() && Number.isFinite(target) && target !== resolution)
+      wanted = wanted.filter((tile) => tile.visible);
+    const keys = new Set(wanted.map((tile) => tile.key));
+    for (const [key, controller] of pending) {
+      if (keys.has(key)) continue;
+      controller.abort();
+      pending.delete(key);
+    }
+    for (const key of failed.keys()) if (!keys.has(key)) failed.delete(key);
+    // Touch active tiles before evicting old ones. Reversing a drag can reuse
+    // their features and textures immediately, without a cache-storage read.
+    let reserved = 0;
+    for (const key of keys) {
+      const entry = cache.get(key);
+      if (!entry) {
+        reserved++;
+        continue;
       }
-      publish(data, bounds, true);
-    })()
-      .catch(() => {
-        if (request.signal.aborted || signal.aborted) return;
-        setStatus("error");
-        nextRequestAt = Date.now() + 1_000;
-        expiryTimer = setTimeout(refresh, REFRESH_MS);
-      })
-      .finally(() => {
-        pending = undefined;
-        if (request.signal.aborted || (cache && cache.until > Date.now())) schedule();
-      });
+      cache.delete(key);
+      cache.set(key, entry);
+    }
+    for (const key of cache.keys()) {
+      if (cache.size + reserved <= CACHE_SIZE || keys.has(key)) break;
+      cache.delete(key);
+    }
+    display();
+    pump();
+  }
+
+  function tileAt(x: number, z: number) {
+    if (!layer.getVisible() || !mountedSize) return;
+    const west = Math.floor((x / SMALL_HEX_WIDTH + 0.25) / mountedSize) * mountedSize;
+    const south = Math.floor((z / SMALL_HEX_ROW_HEIGHT + 0.5) / mountedSize) * mountedSize;
+    return mounted.get(`${mountedSize}/${west}/${south}`)?.lookup?.(x, z);
   }
 
   view.on("change:center", schedule);
@@ -280,13 +280,12 @@ export function createAtlasRoadsOverlay(
     "abort",
     () => {
       clearTimeout(queued);
-      clearTimeout(expiryTimer);
-      pending?.abort();
+      cancelRequests();
       view.un("change:center", schedule);
       view.un("change:resolution", schedule);
       map.un("change:size", schedule);
     },
     { once: true },
   );
-  return refresh;
+  return { refresh, tileAt };
 }

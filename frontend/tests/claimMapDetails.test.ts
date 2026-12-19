@@ -4,6 +4,7 @@ import {
   claimBuildingBounds,
   claimDetailBounds,
   containsClaimBounds,
+  panRefreshBounds,
 } from "../app/utils/claimMapDetails";
 
 describe("claim details overlay", () => {
@@ -22,6 +23,18 @@ describe("claim details overlay", () => {
     expect(containsClaimBounds(claimDetailBounds(extent, true)!, visible)).toBe(true);
     expect(claimDetailBounds([0, 0, 100_000, 100_000])).toBeUndefined();
     expect(claimDetailBounds([-400, -400, -300, -300])).toBeUndefined();
+  });
+
+  test("a pan reloads before reaching the edge and never asks for unavailable padding", () => {
+    const visible = { minX: 0, maxX: 100, minZ: 50, maxZ: 150 };
+    const fetched = { minX: 0, maxX: 125, minZ: 25, maxZ: 175 };
+    expect(containsClaimBounds(fetched, panRefreshBounds(visible, fetched))).toBe(true);
+    const moved = { ...visible, minX: 20, maxX: 120 };
+    expect(containsClaimBounds(fetched, moved)).toBe(true);
+    expect(containsClaimBounds(fetched, panRefreshBounds(moved, { ...fetched, maxX: 145 }))).toBe(
+      false,
+    );
+    expect(panRefreshBounds(moved, moved)).toEqual(moved);
   });
 
   test("building-only lookups accept regional views that are too large for borders", () => {

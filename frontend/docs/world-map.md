@@ -15,7 +15,8 @@ Enable **Claims** to see the tier at each claim flag; click a marker to open a
 popover with the claim name, member and tile counts, and a link to its page. Markers come from
 the API on demand and do not require rebuilding terrain tiles.
 Badges shrink as you zoom out without moving off their flags. Higher tiers
-stay visible first when badges overlap.
+stay visible first when badges overlap. Resource counts, claim tiers, services,
+and building labels share space, in that priority order.
 
 The browser saves the map position, zoom, visible layers, filters, and selected
 region or claim. Right-click the map to copy a link centered on the clicked
@@ -63,7 +64,8 @@ for the visible area while panning or zooming; tier filters apply at every zoom.
 These choices are also saved in the URL.
 
 The separate **Buildings** layer shows overworld buildings at close zoom.
-Markers include the highest positive level in the building's game description
+Buildings first appear as dots colored by group. Zoom in for labels with
+the highest positive level in the building's game description
 (`T5`, for example); unlevelled buildings have no tier label. Its flyout can
 toggle crafting, refining, trading, housing, storage, and other buildings.
 These filters are shareable and do not change the Claims layer's service options.
@@ -86,19 +88,23 @@ Enable **Paving / roads** and zoom in to see the Overworld's standalone paved
 hexes. Paving uses Tier 1–10 colors based on the game's paving descriptions,
 with clay-orange, olive, and blue-gray tones matched to in-game paving.
 If a tile's tier is unavailable, it keeps a stable color based on
-its type ID. The overlay refreshes without rebuilding terrain.
-When a dense view exceeds the exact-tile limit, the atlas shows simplified
-paving across the whole viewport. Zooming in requests individual tiles again.
+its type ID. The atlas loads visible paving first, then nearby sections ahead
+of a pan. It reuses recent sections when you go back and refreshes visible
+ones in the background. Dense sections that exceed the exact-tile limit
+use a simplified overview with smoothed road edges.
+Zooming in requests individual tiles again. Hex outlines appear once the tiles
+are large enough to distinguish and get stronger as you zoom closer.
 The game table does not distinguish standalone blueprint paving from pavement
 laid by a player.
 
 Use **Resources** to search node types by name, category, or tier and select
-up to eight at a time. Wide views use precomputed resource clusters from
-PostgreSQL. Counts include all selected types within each cluster, and the
-badge uses the most common selected type's color. Badges sit at the average
-position of their nodes, and nearby badges of the same color merge across
-bucket boundaries. Click a cluster to zoom into that area; at close zoom the
-map shows individual nodes with their in-game icons. The resource picker and
+up to eight at a time. At wide zoom levels, soft shading shows where resources
+are concentrated. Nearby samples with the same dominant resource form a patch.
+Its color represents that resource, and its count includes all selected types.
+A single node appears as a dot without a number. Click a marker to zoom toward
+it, or scroll in to see a patch split into smaller groups. Individual nodes
+first appear as colored dots, then as in-game icons. Icons in dense patches
+stay smaller until there is room to show them at full size. The resource picker and
 the legend below **Layers** use the same sprites. Sprites are
 served from `NUXT_PUBLIC_ICON_DOMAIN`, like the rest of the site. A colored
 dot is used if a sprite is unavailable. Dense views
@@ -111,7 +117,7 @@ previous overlay stays visible while the refresh loads. If the WebSocket is
 unavailable, the map checks for updates periodically.
 Use the swatch next to a selected resource to set or reset its hex color.
 Use **×** or **Clear all** in the legend to remove resource selections.
-Colors apply to dots and cluster badges and are saved only in this browser.
+Colors apply to dots, clusters, and shading and are saved only in this browser.
 Use the star next to a resource in the Layers picker to save it to **Monitor →
 Favorites**. Use **Show** there to enable the resource overlay and select it.
 Saving a favorite alone does not select the resource or change the shared link.
@@ -170,9 +176,11 @@ Terrain tiles and the map backdrop share the same ocean color. The generator
 feathers water where terrain coverage ends, without fading land or borders
 between regions that both have terrain.
 
-The atlas palette approximates the revealed in-game map: muted olive greens,
-earthy browns, and slate-blue water, with subtle relief shading. It does not
-apply fog of war. Palette changes take effect when the terrain cache is rebuilt.
+The atlas palette approximates the revealed in-game map, with muted olive
+greens, earthy browns, and slate-blue water. Snowy Peaks brighten to a warm
+off-white, and Misty Tundra grades from muted mauve in the lowlands to pale
+frost on high ridges. Both use elevation and slope shading. The atlas does
+not apply fog of war. Palette changes take effect when the terrain cache is rebuilt.
 
 The regular API (`serve`) exposes `/world-map/index.json`,
 `/world-map/{version}/{z}/{x}/{y}.webp`, and `/world-map/claims` for the separate

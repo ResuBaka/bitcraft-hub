@@ -1,9 +1,15 @@
 import type Style from "ol/style/Style.js";
 
-type Scale = number | [number, number];
+// Labels on different layers still compete for the same screen space.
+export const ATLAS_LABEL_GROUP = "atlas-labels";
+// OpenLayers reserves space from the top layer down. Keep actionable markers
+// above passive building labels, but below the nearby and measurement paths.
+export const ATLAS_LAYER_ORDER = { services: 1, claims: 2, clusters: 3, players: 4 } as const;
+
+type Scale = number | number[];
 
 function scaled(value: Scale, factor: number): Scale {
-  return typeof value === "number" ? value * factor : [value[0] * factor, value[1] * factor];
+  return typeof value === "number" ? value * factor : value.map((axis) => axis * factor);
 }
 
 // Apply screen-space scaling to marker styles, never to coordinates, strokes

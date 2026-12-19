@@ -161,6 +161,64 @@ test("close-up resource nodes stay visible while a pan fetches the next area", a
   }
 });
 
+test("a fractional zoom splits cached samples and clicking focuses the displayed deposit", async () => {
+  const view = new View({ center: smallHexCenter(72, 72), resolution: 7 });
+  const layers = new Collection<VectorLayer>();
+  const map = Object.assign(new Observable(), {
+    getLayers: () => layers,
+    getView: () => view,
+    getSize: () => [120, 120],
+  }) as unknown as OlMap;
+  const controller = new AbortController();
+  const ready = Promise.withResolvers<void>();
+  let requests = 0;
+  const { refresh, zoomToCluster } = createAtlasResourcesOverlay(
+    map,
+    0,
+    [{ id: 7, x: 0, z: 0, width: 20, height: 20, chunks: 1 }],
+    controller.signal,
+    () => ({ enabled: true, ids: [12] }),
+    (status) => {
+      if (status === "clusters") ready.resolve();
+    },
+    async () => ({ nodes: [], truncated: false }),
+    async () => {
+      requests++;
+      return {
+        clusters: [
+          [0, 1, 10, 12],
+          [2, 1, 1, 12],
+        ],
+        partial: false,
+      };
+    },
+  );
+  try {
+    refresh();
+    await ready.promise;
+    const source = layers.item(1).getSource()!;
+    const patches = source.getFeatures();
+    expect(patches).toHaveLength(1);
+    expect(patches[0]!.get("count")).toBe(11);
+    view.setResolution(5);
+    refresh();
+    expect(source.getFeatures()).toHaveLength(2);
+    expect(requests).toBe(1);
+    const single = source.getFeatures().find((f) => f.get("count") === 1)!;
+    expect((single.getStyle() as Style).getText()).toBeNull();
+
+    let target: { center?: number[]; resolution?: number } | undefined;
+    view.animate = (options) => {
+      if (typeof options !== "function") target = options;
+    };
+    zoomToCluster(patches[0]!.get("cluster"));
+    expect(target?.center).toEqual(patches[0]!.getGeometry().getCoordinates());
+    expect(target?.resolution).toBeLessThan(5);
+  } finally {
+    controller.abort();
+  }
+});
+
 test("zooming into a capped view refetches the smaller area around the camera", async () => {
   const view = new View({ center: smallHexCenter(152, 138), resolution: 3 });
   const layers = new Collection<VectorLayer>();

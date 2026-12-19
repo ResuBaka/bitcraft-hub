@@ -83,6 +83,21 @@ export function claimBuildingBounds(extent: number[], buffered = false) {
   return detailBounds(extent, buffered, false);
 }
 
+// Keep part of the fetched margin in reserve while the next request runs.
+// A capped query or a world edge may have no spare cells on one side.
+export function panRefreshBounds(
+  visible: ClaimDetailBounds,
+  fetched: ClaimDetailBounds,
+): ClaimDetailBounds {
+  const pad = Math.ceil(Math.min(visible.maxX - visible.minX, visible.maxZ - visible.minZ) * 0.1);
+  return {
+    minX: Math.max(fetched.minX, visible.minX - pad),
+    minZ: Math.max(fetched.minZ, visible.minZ - pad),
+    maxX: Math.min(fetched.maxX, visible.maxX + pad),
+    maxZ: Math.min(fetched.maxZ, visible.maxZ + pad),
+  };
+}
+
 export function containsClaimBounds(outer: ClaimDetailBounds, inner: ClaimDetailBounds) {
   return (
     outer.minX <= inner.minX &&
