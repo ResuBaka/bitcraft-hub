@@ -788,7 +788,7 @@ async fn connect_to_db_logic(
         // "select location_state.* from location_state JOIN building_state ps ON building_state.entity_id = building_state.entity_id", // This currently takes to much cpu to run
         // "select location_state.* from location_state JOIN deployable_state ps ON deployable_state.entity_id = deployable_state.entity_id", // This currently takes to much cpu to run
         "traveler_task_state",
-        // "trade_order_state",
+        "trade_order_state",
         "buy_order_state",
         "market_trade_event",
         "sell_order_state",

@@ -7,6 +7,9 @@ use sea_orm::{FromJsonQueryResult, FromQueryResult, JsonValue};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+mod db_row;
+pub use db_row::InventoryDbRow;
+
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Serialize, Deserialize, TS)]
 #[sea_orm(table_name = "inventory")]
 pub struct Model {
@@ -213,6 +216,8 @@ impl ModelBuilder {
 #[derive(Debug, FromQueryResult, Serialize, Deserialize)]
 pub struct InventorySummary {
     pub total_quantity: i64,
+    // None: normal inventory; true: portable Trader Stand; false: barter building.
+    pub trader_stand: Option<bool>,
     pub item_id: i32, // Adjust type (i64/String) based on your actual data
     pub item_type: ItemType,
     pub region: crate::shared::Region,

@@ -1,4 +1,5 @@
 use crate::AppState;
+use crate::catalog::Descriptions;
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
@@ -36,11 +37,14 @@ fn format_template(template: &str, values: &[Option<String>]) -> String {
     result
 }
 
-pub(crate) fn recipe_name(state: &AppState, recipe: &entity::crafting_recipe::Model) -> String {
+pub(crate) fn recipe_name(
+    descriptions: &Descriptions,
+    recipe: &entity::crafting_recipe::Model,
+) -> String {
     use entity::inventory::ItemType;
     let resolve = |id, kind: &ItemType| match kind {
-        ItemType::Item => state.item_desc.get(&id).map(|item| item.name.clone()),
-        ItemType::Cargo => state.cargo_desc.get(&id).map(|cargo| cargo.name.clone()),
+        ItemType::Item => descriptions.items.get(&id).map(|item| item.name.clone()),
+        ItemType::Cargo => descriptions.cargo.get(&id).map(|cargo| cargo.name.clone()),
     };
     let mut values = vec![
         recipe
@@ -158,21 +162,24 @@ struct CraftIcon {
     tier: Option<i32>,
 }
 
-fn recipe_outputs(state: &AppState, recipe: &entity::crafting_recipe::Model) -> Vec<CraftIcon> {
+fn recipe_outputs(
+    descriptions: &Descriptions,
+    recipe: &entity::crafting_recipe::Model,
+) -> Vec<CraftIcon> {
     use entity::inventory::ItemType;
     recipe
         .crafted_item_stacks
         .iter()
         .map(|item| {
             let resolved = match item.item_type {
-                ItemType::Item => state.item_desc.get(&item.item_id).map(|item| {
+                ItemType::Item => descriptions.items.get(&item.item_id).map(|item| {
                     (
                         item.name.clone(),
                         item.icon_asset_name.clone(),
                         Some(item.tier),
                     )
                 }),
-                ItemType::Cargo => state.cargo_desc.get(&item.item_id).map(|item| {
+                ItemType::Cargo => descriptions.cargo.get(&item.item_id).map(|item| {
                     (
                         item.name.clone(),
                         item.icon_asset_name.clone(),
@@ -275,6 +282,7 @@ pub(crate) async fn activity(
         .into_iter()
         .map(|p| (p.entity_id, p.username))
         .collect();
+    let descriptions = state.catalog.snapshot();
     Ok(axum_codec::Codec(
         events
             .into_iter()
@@ -289,7 +297,7 @@ pub(crate) async fn activity(
                     state
                         .crafting_recipe_desc
                         .get(&id)
-                        .map(|r| recipe_name(&state, &r))
+                        .map(|r| recipe_name(&descriptions, &r))
                 }),
                 recipe_id: e.recipe_id,
                 event_type: if e.event_type == 1 {
@@ -616,6 +624,7 @@ async fn assemble(
         })
         .collect();
     let fallback = ("Unknown building".to_string(), vec![], vec![], None, 0);
+    let descriptions = state.catalog.snapshot();
     let mut result = Vec::with_capacity(active.len() + passive.len());
     for p in active {
         let known_building = building_info.contains_key(&p.building_entity_id);
@@ -667,10 +676,10 @@ async fn assemble(
                 .get(&building.4)
                 .is_some_and(|members| members.contains(&p.owner_entity_id)),
             recipe_id: p.recipe_id,
-            recipe_name: recipe.as_ref().map(|r| recipe_name(state, r)),
+            recipe_name: recipe.as_ref().map(|r| recipe_name(&descriptions, r)),
             outputs: recipe
                 .as_ref()
-                .map(|r| recipe_outputs(state, r))
+                .map(|r| recipe_outputs(&descriptions, r))
                 .unwrap_or_default(),
             kind: "Active",
             status,
@@ -706,10 +715,10 @@ async fn assemble(
                 .get(&building.4)
                 .is_some_and(|members| members.contains(&p.owner_entity_id)),
             recipe_id: p.recipe_id,
-            recipe_name: recipe.as_ref().map(|r| recipe_name(state, r)),
+            recipe_name: recipe.as_ref().map(|r| recipe_name(&descriptions, r)),
             outputs: recipe
                 .as_ref()
-                .map(|r| recipe_outputs(state, r))
+                .map(|r| recipe_outputs(&descriptions, r))
                 .unwrap_or_default(),
             kind: "Passive",
             status: match p.status {

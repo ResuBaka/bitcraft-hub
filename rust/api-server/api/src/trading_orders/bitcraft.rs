@@ -3,8 +3,6 @@ use crate::websocket::batched_worker::BatchTimer;
 use crate::websocket::worker_channel::UnboundedReceiver;
 use crate::websocket::{SpacetimeUpdateMessages, WorkerReceiveMetrics};
 use game_module::module_bindings::TradeOrderState;
-use rayon::iter::IntoParallelIterator;
-use rayon::iter::ParallelIterator;
 use sea_orm::{EntityTrait, sea_query};
 use std::time::Duration;
 
@@ -41,10 +39,7 @@ pub(crate) fn start_worker_trade_order_state(
                         receive_metrics.record(1);
                         match msg {
                             SpacetimeUpdateMessages::Initial { data, database_name, .. } => {
-                                data.into_par_iter().for_each(|value| {
-                                    let model: ::entity::trade_order::Model = ::entity::trade_order::ModelBuilder::new(value).with_region(database_name).build();
-                                    global_app_state.trade_order_state.upsert_sync(model.entity_id, model);
-                                });
+                                global_app_state.trade_order_state.replace_region(database_name, data).await;
 
                                 // let mut local_messages = vec![];
                                 // let mut trade_order = ::entity::trade_order::Entity::find()
@@ -91,9 +86,7 @@ pub(crate) fn start_worker_trade_order_state(
                                 // }
                             }
                             SpacetimeUpdateMessages::Insert { new, database_name, .. } => {
-                                let model: ::entity::trade_order::Model = ::entity::trade_order::ModelBuilder::new(new).with_region(database_name).build();
-
-                                global_app_state.trade_order_state.upsert_async(model.entity_id, model).await;
+                                global_app_state.trade_order_state.upsert(database_name, new).await;
 
                                 // if ids.contains(&model.entity_id) {
                                 //     if let Some(index) = messages.iter().position(|value: &::entity::trade_order::ActiveModel| value.entity_id.as_ref() == &model.entity_id) {
@@ -108,9 +101,7 @@ pub(crate) fn start_worker_trade_order_state(
                                 // }
                             }
                             SpacetimeUpdateMessages::Update { new, database_name,  .. } => {
-                                let model: ::entity::trade_order::Model = ::entity::trade_order::ModelBuilder::new(new).with_region(database_name).build();
-
-                                global_app_state.trade_order_state.upsert_async(model.entity_id, model).await;
+                                global_app_state.trade_order_state.upsert(database_name, new).await;
                                 // if ids.contains(&model.entity_id) {
                                 //     if let Some(index) = messages.iter().position(|value| value.entity_id.as_ref() == &model.entity_id) {
                                 //         messages.remove(index);
@@ -126,9 +117,8 @@ pub(crate) fn start_worker_trade_order_state(
                                 //     break;
                                 // }
                             }
-                            SpacetimeUpdateMessages::Remove { delete, database_name, .. } => {
-                                let model: ::entity::trade_order::Model = ::entity::trade_order::ModelBuilder::new(delete).with_region(database_name).build();
-                                global_app_state.trade_order_state.remove_async(&model.entity_id).await;
+                            SpacetimeUpdateMessages::Remove { delete, .. } => {
+                                global_app_state.trade_order_state.remove(delete.entity_id).await;
 
                                 // let id = model.entity_id;
                                 //

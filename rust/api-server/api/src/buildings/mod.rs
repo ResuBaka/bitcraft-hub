@@ -54,7 +54,7 @@ pub(crate) async fn find_building_descriptions(
         .expect("Cannot find posts in page");
 
     let building_ids = posts.0.iter().map(|x| x.id).collect::<Vec<i64>>();
-    let building_states = QueryCore::find_building_state_by_desc_ids(&state.conn, building_ids)
+    let counts = QueryCore::building_counts_by_desc(&state.conn, building_ids)
         .await
         .expect("Cannot find building states");
 
@@ -79,10 +79,7 @@ pub(crate) async fn find_building_descriptions(
             has_action: x.has_action,
             show_in_compendium: x.show_in_compendium,
             is_ruins: x.is_ruins,
-            count: building_states
-                .iter()
-                .filter(|building_state| building_state.building_description_id as i64 == (x.id))
-                .count() as i32,
+            count: counts.get(&x.id).copied().unwrap_or_default(),
         })
         .collect::<Vec<building_desc::ApiResponse>>();
 
@@ -146,61 +143,26 @@ pub(crate) async fn find_building_states(
     let search = params.claim_entity_id;
     let with_inventory = params.with_inventory.unwrap_or(false);
     let skip_static_buildings = params.skip_static_buildings.unwrap_or(false);
-    let mut buildings_with_inventory_ids = None;
-    let mut buildings_without_static_buildings_ids: Option<Vec<_>> = None;
-
-    if skip_static_buildings {
-        buildings_without_static_buildings_ids = Some(
-            state
-                .building_desc
-                .iter()
-                .filter(|building_desc| building_desc.can_be_interactive_with())
-                .map(|building_desc| building_desc.clone().id)
-                .collect::<Vec<_>>(),
-        );
-    }
-
-    if with_inventory {
-        let buildings_with_inventory = state
+    let description_ids = (with_inventory || skip_static_buildings).then(|| {
+        state
             .building_desc
             .iter()
-            .filter(|building_desc| {
-                building_desc
-                    .functions
-                    .iter()
-                    .any(|function| function.cargo_slots > 0 || function.storage_slots > 0)
+            .filter(|desc| !skip_static_buildings || desc.can_be_interactive_with())
+            .filter(|desc| {
+                !with_inventory
+                    || desc
+                        .functions
+                        .iter()
+                        .any(|f| f.cargo_slots > 0 || f.storage_slots > 0)
             })
-            .map(|building_desc| building_desc.clone().id)
-            .collect::<Vec<_>>();
+            .map(|desc| desc.id)
+            .collect()
+    });
 
-        buildings_with_inventory_ids = Some(
-            if let Some(local_buildings_without_static_buildings_ids) =
-                &buildings_without_static_buildings_ids
-            {
-                buildings_with_inventory
-                    .into_iter()
-                    .filter(|id| local_buildings_without_static_buildings_ids.contains(id))
-                    .collect()
-            } else {
-                buildings_with_inventory
-            },
-        );
-    }
-
-    let posts = QueryCore::find_building_states(
-        &state.conn,
-        page,
-        per_page,
-        search,
-        match (with_inventory, skip_static_buildings) {
-            (true, true) => buildings_with_inventory_ids,
-            (true, false) => buildings_with_inventory_ids,
-            (false, true) => buildings_without_static_buildings_ids,
-            (false, false) => None,
-        },
-    )
-    .await
-    .expect("Cannot find posts in page");
+    let posts =
+        QueryCore::find_building_states(&state.conn, page, per_page, search, description_ids)
+            .await
+            .expect("Cannot find posts in page");
 
     Ok(axum_codec::Codec(BuildingStatesResponse {
         buildings: posts

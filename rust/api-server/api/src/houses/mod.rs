@@ -427,21 +427,21 @@ pub(crate) async fn find_house_inventories(
         let building_ids = get_building_entity_ids_in_dimension(&state, &house, dim_id).await?;
 
         // 4. Query inventories
-        let inventory_models = ::entity::inventory::Entity::find()
-            .filter(::entity::inventory::Column::OwnerEntityId.is_in(building_ids))
-            .all(&state.conn)
-            .await
-            .map_err(|e| {
-                tracing::error!("Database error querying Inventory: {}", e);
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Database error querying Inventory",
-                )
-            })?;
+        let inventory_models =
+            service::Query::get_inventorys_by_owner_entity_ids(&state.conn, building_ids)
+                .await
+                .map_err(|e| {
+                    tracing::error!("Database error querying Inventory: {}", e);
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Database error querying Inventory",
+                    )
+                })?;
 
         // 5. Resolve the inventories
+        let descriptions = state.catalog.snapshot();
         for inventory in inventory_models {
-            let pockets = resolve_inventory_pockets(&state, &inventory.pockets);
+            let pockets = resolve_inventory_pockets(&descriptions, &inventory.pockets);
             let nickname = get_building_nickname(&state, inventory.owner_entity_id).await;
 
             inventories.push(::entity::inventory::ResolvedInventory {
@@ -496,23 +496,23 @@ async fn get_building_entity_ids_in_dimension(
     // dimension_id is only unique within a region
     let region = house.region_index as entity::shared::Region;
 
-    let locations = ::entity::location_state::Entity::find()
-        .filter(::entity::location_state::Column::Dimension.eq(dim_id))
-        .filter(::entity::location_state::Column::Region.eq(region))
-        .all(&state.conn)
-        .await
-        .map_err(|e| {
-            tracing::error!("Database error querying LocationState: {}", e);
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Database error querying LocationState",
-            )
-        })?;
-
-    let dimension_entity_ids: Vec<i64> = locations.into_iter().map(|loc| loc.entity_id).collect();
-
-    let buildings = ::entity::building_state::Entity::find()
-        .filter(::entity::building_state::Column::EntityId.is_in(dimension_entity_ids))
+    use entity::{building_state as building, location_state as location};
+    use sea_orm::{QuerySelect, QueryTrait};
+    let mut locations = location::Entity::find()
+        .select_only()
+        .column(location::Column::EntityId)
+        .filter(location::Column::Dimension.eq(dim_id))
+        .filter(location::Column::Region.eq(region));
+    if dim_id != 1 {
+        // A generic prepared plan cannot infer the partial-index predicate
+        // from the dimension bind alone.
+        locations = locations.filter(sea_orm::sea_query::Expr::cust("dimension <> 1"));
+    }
+    building::Entity::find()
+        .select_only()
+        .column(building::Column::EntityId)
+        .filter(building::Column::EntityId.in_subquery(locations.into_query()))
+        .into_tuple::<i64>()
         .all(&state.conn)
         .await
         .map_err(|e| {
@@ -521,18 +521,16 @@ async fn get_building_entity_ids_in_dimension(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Database error querying BuildingState",
             )
-        })?;
-
-    Ok(buildings.into_iter().map(|b| b.entity_id).collect())
+        })
 }
 
 fn resolve_inventory_pockets(
-    state: &AppState,
+    descriptions: &crate::catalog::Descriptions,
     pockets: &[::entity::inventory::Pocket],
 ) -> Vec<::entity::inventory::ItemSlotResolved> {
     pockets
         .iter()
-        .map(|pocket| crate::inventory::resolve_pocket(pocket, &state.item_desc, &state.cargo_desc))
+        .map(|pocket| crate::inventory::resolve_pocket(pocket, descriptions))
         .collect()
 }
 

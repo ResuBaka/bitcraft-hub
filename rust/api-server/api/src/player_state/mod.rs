@@ -11,11 +11,11 @@ use axum::http::{StatusCode, header};
 use entity::player_state::TeleportLocation;
 use entity::vault_state_collectibles::VaultStateCollectibleWithDesc;
 use entity::{mobile_entity_state, player_state, player_username_state};
-use tracing::error;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect};
 use serde::{Deserialize, Serialize};
 use service::Query as QueryCore;
 use std::collections::HashMap;
+use tracing::error;
 use ts_rs::TS;
 
 pub(crate) fn get_routes() -> AppRouter {
@@ -160,15 +160,16 @@ async fn activity_recipe(
     let mut details = ActivityRecipe {
         kind, id, name: None, tier: None, stamina_requirement: None, max_health: None,
     };
+    let descriptions = state.catalog.snapshot();
     match details.kind.as_str() {
         "craft" => {
             if let Some(recipe) = state.crafting_recipe_desc.get(&id) {
                 use entity::inventory::ItemType;
-                details.name = Some(crate::crafting::claim::recipe_name(&state, &recipe));
+                details.name = Some(crate::crafting::claim::recipe_name(&descriptions, &recipe));
                 details.stamina_requirement = Some(recipe.stamina_requirement);
                 details.tier = recipe.crafted_item_stacks.first().and_then(|output| match output.item_type {
-                    ItemType::Item => state.item_desc.get(&output.item_id).map(|item| item.tier),
-                    ItemType::Cargo => state.cargo_desc.get(&output.item_id).map(|cargo| cargo.tier),
+                    ItemType::Item => descriptions.items.get(&output.item_id).map(|item| item.tier),
+                    ItemType::Cargo => descriptions.cargo.get(&output.item_id).map(|cargo| cargo.tier),
                 });
             }
         }
@@ -177,7 +178,7 @@ async fn activity_recipe(
                 .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Could not load extraction recipe"))? {
                 details.stamina_requirement = Some(recipe.stamina_requirement);
                 if let Some(id) = recipe.cargo_id.filter(|id| *id != 0) {
-                    if let Some(cargo) = state.cargo_desc.get(&id) {
+                    if let Some(cargo) = descriptions.cargo.get(&id) {
                         details.name = Some(cargo.name.clone());
                         details.tier = Some(cargo.tier);
                     }
@@ -256,21 +257,14 @@ pub async fn list_players(
     let search = params.search;
     let online = params.online;
 
-    let (player, player_usernames, num_pages) =
+    let (players, num_pages) =
         QueryCore::find_players(&state.conn, page, posts_per_page, search, online)
             .await
             .expect("Cannot find player_state in page");
 
-    let merged_player = player
+    let merged_player = players
         .into_iter()
-        .map(|player| {
-            let player_username = player_usernames
-                .iter()
-                .find(|player_username| player_username.entity_id == player.entity_id)
-                .map_or("".into(), |player_username| {
-                    player_username.username.clone()
-                });
-
+        .map(|(player, username)| {
             player_state::PlayerStateMerged {
                 entity_id: player.entity_id as u64,
                 time_played: player.time_played,
@@ -280,7 +274,7 @@ pub async fn list_players(
                 signed_in: player.signed_in,
                 traveler_tasks_expiration: player.traveler_tasks_expiration,
                 teleport_location: player.teleport_location,
-                username: player_username,
+                username: username.map(|row| row.username).unwrap_or_default(),
             }
         })
         .collect::<Vec<player_state::PlayerStateMerged>>();
@@ -433,9 +427,8 @@ pub async fn find_player_by_id(
         .player_action_state
         .get(&(id as u64))
         .map(|player_action_state| player_action_state.value().clone());
-    let player_action_state = state
-        .player_action_state
-        .get(&(id as u64))
+    let player_action_state = player_action_state2
+        .as_ref()
         .map(|player_action_state| player_action_state.action_type.get_action_name());
 
     //TODO FIX IT SO that it works with the correct type
@@ -479,7 +472,7 @@ pub async fn find_player_by_id(
         time_signed_in: player.time_signed_in,
         sign_in_timestamp: player.sign_in_timestamp,
         signed_in: player.signed_in,
-        teleport_location: player.teleport_location.clone(),
+        teleport_location: player.teleport_location,
         traveler_tasks_expiration: player.traveler_tasks_expiration,
         traveler_tasks,
         username: player_username,
@@ -492,6 +485,52 @@ pub async fn find_player_by_id(
         player_action_state2,
         current_action_state,
     }))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn player_directory_fetches_names_with_the_page_and_preserves_filters() {
+    use sea_orm::{DbBackend, MockDatabase, Value};
+    use std::collections::BTreeMap;
+
+    let player = player_state::Model {
+        entity_id: 7,
+        teleport_location: TeleportLocation {
+            location: player_state::OffsetCoordinatesSmallMessage { x: 1, z: 1, dimension: 1 },
+            location_type: player_state::TeleportLocationType::BirthLocation,
+        },
+        time_played: 0,
+        session_start_timestamp: 0,
+        time_signed_in: 0,
+        sign_in_timestamp: 0,
+        signed_in: false,
+        traveler_tasks_expiration: 0,
+        region: 1,
+    };
+    for online in [None, Some(false)] {
+        let username = online.map(|_| player_username_state::Model {
+            entity_id: 7,
+            username: "Alice".into(),
+            region: 1,
+        });
+        let db = MockDatabase::new(DbBackend::Postgres)
+            .append_query_results([[BTreeMap::from([("num_items", Value::from(1_i64))])]])
+            .append_query_results([[(player.clone(), username)]])
+            .into_connection();
+        let state = AppState::new(db, tokio::sync::mpsc::unbounded_channel().0, Default::default());
+        let params = ListPlayersParams {
+            page: None, per_page: None, search: online.map(|_| "Ali".into()), online,
+        };
+        let response = list_players(State(state.clone()), Query(params)).await.unwrap().0;
+        assert_eq!(response.players[0].username, if online.is_some() { "Alice" } else { "" });
+        let log = state.conn.into_transaction_log();
+        assert_eq!(log.len(), 2);
+        let sql = &log[1].statements()[0].sql;
+        assert!(sql.contains("LEFT JOIN \"player_username_state\""), "{sql}");
+        assert_eq!(sql.contains("IS NOT NULL"), online.is_some());
+        assert_eq!(sql.contains("similarity("), online.is_some());
+        assert!(!sql.contains(" IN (SELECT"));
+    }
 }
 
 #[cfg(test)]

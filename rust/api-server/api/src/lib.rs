@@ -3,6 +3,8 @@
 mod auction_listing_state;
 mod buildings;
 mod cargo_desc;
+mod catalog;
+mod catalog_http;
 mod claim_planner;
 mod claim_tech_desc;
 mod claim_tech_state;
@@ -1226,10 +1228,6 @@ fn create_app(config: &Config, state: AppState, prometheus: PrometheusHandle) ->
         //     axum_codec::routing::get(locations::list_locations).into(),
         // )
         .route("/items", axum_codec::routing::get(items::list_items).into())
-        .route(
-            "/items/world",
-            axum_codec::routing::get(items::list_world_items).into(),
-        )
         .merge(player_state::get_routes())
         .merge(claims::get_routes())
         .merge(claim_planner::routes(state.clone(), config.world_map.directory.clone()).with_state(state.conn.clone()))
@@ -1239,7 +1237,6 @@ fn create_app(config: &Config, state: AppState, prometheus: PrometheusHandle) ->
         .merge(empires::get_routes())
         .merge(buildings::get_routes())
         .merge(inventory::get_routes())
-        .merge(recipes::get_routes())
         .merge(items_and_cargo::get_routes())
         .merge(extraction_recipe_desc::get_routes())
         .merge(leaderboard::get_routes())
@@ -1340,6 +1337,8 @@ fn create_app(config: &Config, state: AppState, prometheus: PrometheusHandle) ->
                 }
             }),
         )
+        .layer(CompressionLayer::new())
+        .merge(catalog_http::routes(&state))
         .layer(
             CorsLayer::new()
                 .allow_origin(
@@ -1353,7 +1352,6 @@ fn create_app(config: &Config, state: AppState, prometheus: PrometheusHandle) ->
                 .allow_headers([axum::http::header::CONTENT_TYPE, axum::http::header::AUTHORIZATION, axum::http::HeaderName::from_static("x-plan-edit-code")])
                 .allow_methods(Any),
         )
-        .layer(CompressionLayer::new())
         .route_layer(middleware::from_fn(track_metrics))
         .with_state(state)
 }
@@ -1405,22 +1403,24 @@ fn record_app_state_metrics(app_state: &AppState) {
         .set(app_state.crafting_recipe_desc.len() as f64);
     metrics::gauge!("app_state_cache_size", &[("cache", "claim_tech_desc")])
         .set(app_state.claim_tech_desc.len() as f64);
+    let descriptions = app_state.catalog.snapshot();
+    let metadata = descriptions.metadata();
     metrics::gauge!("app_state_cache_size", &[("cache", "item_tags")])
-        .set(app_state.item_tags.len() as f64);
+        .set(metadata.item_tags.len() as f64);
     metrics::gauge!("app_state_cache_size", &[("cache", "item_tiers")])
-        .set(app_state.item_tiers.len() as f64);
+        .set(metadata.item_tiers.len() as f64);
     metrics::gauge!("app_state_cache_size", &[("cache", "item_desc")])
-        .set(app_state.item_desc.len() as f64);
+        .set(descriptions.items.len() as f64);
     metrics::gauge!("app_state_cache_size", &[("cache", "item_list_desc")])
         .set(app_state.item_list_desc.len() as f64);
     metrics::gauge!("app_state_cache_size", &[("cache", "skill_desc")])
         .set(app_state.skill_desc.read().len() as f64);
     metrics::gauge!("app_state_cache_size", &[("cache", "cargo_desc")])
-        .set(app_state.cargo_desc.len() as f64);
+        .set(descriptions.cargo.len() as f64);
     metrics::gauge!("app_state_cache_size", &[("cache", "cargo_tags")])
-        .set(app_state.cargo_tags.len() as f64);
+        .set(metadata.cargo_tags.len() as f64);
     metrics::gauge!("app_state_cache_size", &[("cache", "cargo_tiers")])
-        .set(app_state.cargo_tiers.len() as f64);
+        .set(metadata.cargo_tiers.len() as f64);
     metrics::gauge!("app_state_cache_size", &[("cache", "building_desc")])
         .set(app_state.building_desc.len() as f64);
     metrics::gauge!(
@@ -1486,17 +1486,12 @@ struct AppState {
     player_action_state: Arc<dashmap::DashMap<u64, entity::player_action_state::Model>>,
     crafting_recipe_desc: Arc<dashmap::DashMap<i32, entity::crafting_recipe::Model>>,
     claim_tech_desc: Arc<dashmap::DashMap<i32, entity::claim_tech_desc::Model>>,
-    item_tags: Arc<dashmap::DashSet<String>>,
-    item_tiers: Arc<dashmap::DashSet<i64>>,
-    item_desc: Arc<dashmap::DashMap<i32, entity::item_desc::Model>>,
+    catalog: Arc<catalog::Catalog>,
     item_list_desc: Arc<dashmap::DashMap<i32, entity::item_list_desc::Model>>,
     // Small, rarely edited definition table. XP handlers read one coherent set per player.
     skill_desc: Arc<parking_lot::RwLock<skill_descriptions::SkillDefinitions>>,
-    cargo_desc: Arc<dashmap::DashMap<i32, entity::cargo_desc::Model>>,
-    cargo_tags: Arc<dashmap::DashSet<String>>,
     building_desc: Arc<dashmap::DashMap<i64, entity::building_desc::Model>>,
     building_nickname_state: Arc<dashmap::DashMap<i64, entity::building_nickname_state::Model>>,
-    cargo_tiers: Arc<dashmap::DashSet<i64>>,
     action_state:
         Arc<dashmap::DashMap<u64, Arc<dashmap::DashMap<u64, entity::action_state::Model>>>>,
     location_state: Arc<dashmap::DashMap<i64, entity::location::Model>>,
@@ -1505,7 +1500,7 @@ struct AppState {
     connected_user_map: Arc<dashmap::DashMap<String, i64>>,
     traveler_task_desc: Arc<dashmap::DashMap<i32, entity::traveler_task_desc::Model>>,
     user_state: Arc<dashmap::DashMap<Identity, u64>>,
-    trade_order_state: Arc<scc::HashMap<i64, entity::trade_order::Model>>,
+    trade_order_state: Arc<trading_orders::TradeOrderCache>,
     deployable_state: Arc<dashmap::DashMap<i64, entity::deployable_state::Model>>,
     buy_order_state: Arc<auction_listing_state::OrderMap>,
     sell_order_state: Arc<auction_listing_state::OrderMap>,
@@ -1578,14 +1573,9 @@ impl AppState {
             player_action_state: Arc::new(dashmap::DashMap::new()),
             crafting_recipe_desc: Arc::new(dashmap::DashMap::new()),
             claim_tech_desc: Arc::new(dashmap::DashMap::new()),
-            item_tags: Arc::new(dashmap::DashSet::new()),
-            item_tiers: Arc::new(dashmap::DashSet::new()),
-            item_desc: Arc::new(dashmap::DashMap::new()),
+            catalog: Arc::default(),
             item_list_desc: Arc::new(dashmap::DashMap::new()),
             skill_desc: Arc::default(),
-            cargo_tags: Arc::new(dashmap::DashSet::new()),
-            cargo_tiers: Arc::new(dashmap::DashSet::new()),
-            cargo_desc: Arc::new(dashmap::DashMap::new()),
             building_desc: Arc::new(dashmap::DashMap::new()),
             building_nickname_state: Arc::new(dashmap::DashMap::new()),
             action_state: Arc::new(dashmap::DashMap::new()),
@@ -1593,7 +1583,7 @@ impl AppState {
             // inventory_state: Arc::new(dashmap::DashMap::new()),
             connected_user_map: Arc::new(dashmap::DashMap::new()),
             traveler_task_desc: Arc::new(dashmap::DashMap::new()),
-            trade_order_state: Arc::new(scc::HashMap::new()),
+            trade_order_state: Arc::default(),
             buy_order_state: Arc::new(auction_listing_state::OrderMap::new()),
             sell_order_state: Arc::new(auction_listing_state::OrderMap::new()),
             user_state: Arc::new(dashmap::DashMap::new()),
@@ -1623,12 +1613,33 @@ impl AppState {
             memory.snapshot("ranking_capacity_reserved");
             eprintln!("startup_ranking_capacity player_hint={player_count}");
         }
-        tokio::try_join!(
-            stream_into(::entity::item_desc::Entity::find(), &self.conn, |value| {
-                self.item_desc.insert(value.id, value);
-            }),
+        // Deserializing recipe and item JSON can monopolize the task polling
+        // the other startup streams. Run those two CPU-heavy loads separately.
+        // Cancelling startup also cancels both readers.
+        use tokio_util::task::AbortOnDropHandle;
+        let conn = self.conn.clone();
+        let items = AbortOnDropHandle::new(tokio::spawn(async move {
+            let mut rows = catalog::Rows::new();
+            stream_into(::entity::item_desc::Entity::find(), &conn, |value| {
+                rows.insert(value.id, Arc::new(value));
+            })
+            .await?;
+            Ok::<_, anyhow::Error>(rows)
+        }));
+        let conn = self.conn.clone();
+        let recipes = self.crafting_recipe_desc.clone();
+        let recipes = AbortOnDropHandle::new(tokio::spawn(async move {
+            stream_into(::entity::crafting_recipe::Entity::find(), &conn, |value| {
+                recipes.insert(value.id, value);
+            })
+            .await
+        }));
+        let mut cargo = catalog::Rows::new();
+        let (items, ..) = tokio::try_join!(
+            async { items.await? },
+            async { recipes.await? },
             stream_into(::entity::cargo_desc::Entity::find(), &self.conn, |value| {
-                self.cargo_desc.insert(value.id, value);
+                cargo.insert(value.id, Arc::new(value));
             }),
             stream_into(
                 ::entity::claim_local_state::Entity::find(),
@@ -1670,13 +1681,6 @@ impl AppState {
                 }
             ),
             stream_into(
-                ::entity::crafting_recipe::Entity::find(),
-                &self.conn,
-                |value| {
-                    self.crafting_recipe_desc.insert(value.id, value);
-                }
-            ),
-            stream_into(
                 ::entity::item_list_desc::Entity::find(),
                 &self.conn,
                 |value| {
@@ -1698,12 +1702,15 @@ impl AppState {
             ),
         )?;
 
+        self.catalog.replace(items, cargo);
+
         if let Some(memory) = memory {
+            let descriptions = self.catalog.snapshot();
             memory.snapshot("parallel_cache_loads_complete");
             eprintln!(
                 "startup_cache_counts items={} cargo={} claims={} skills={} buildings={} building_nicknames={} recipes={} item_lists={} players={}",
-                self.item_desc.len(),
-                self.cargo_desc.len(),
+                descriptions.items.len(),
+                descriptions.cargo.len(),
                 self.claim_local_state.len(),
                 self.skill_desc.read().len(),
                 self.building_desc.len(),

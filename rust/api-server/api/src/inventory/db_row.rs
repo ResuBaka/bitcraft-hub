@@ -1,85 +1,88 @@
-use entity::inventory::{Model, Pocket};
-use sea_orm::{DbErr, FromQueryResult, QueryResult, TryGetableFromJson};
-use serde::Deserialize;
+use entity::inventory::Model;
 
-// SeaORM's Vec<T: TryGetableFromJson> decoder materializes serde_json::Value
-// before decoding each element. A single JSON value containing the entire
-// typed vector instead uses SQLx's Json<Self> decoder directly on PostgreSQL.
-#[derive(Deserialize)]
-#[serde(transparent)]
-struct PocketsJson(Vec<Pocket>);
-
-impl TryGetableFromJson for PocketsJson {}
-
-/// Read-only projection for snapshot comparison. SQL, stored JSON, entity write
-/// encoding, and the public model all stay unchanged.
-pub(super) struct InventoryDbRow(pub Model);
-
-impl FromQueryResult for InventoryDbRow {
-    fn from_query_result(row: &QueryResult, pre: &str) -> Result<Self, DbErr> {
-        Ok(Self(Model {
-            entity_id: row.try_get(pre, "entity_id")?,
-            pockets: row.try_get::<PocketsJson>(pre, "pockets")?.0,
-            inventory_index: row.try_get(pre, "inventory_index")?,
-            cargo_index: row.try_get(pre, "cargo_index")?,
-            owner_entity_id: row.try_get(pre, "owner_entity_id")?,
-            player_owner_entity_id: row.try_get(pre, "player_owner_entity_id")?,
-            region: row.try_get(pre, "region")?,
-        }))
-    }
+pub(super) fn mock_row(model: &Model) -> std::collections::BTreeMap<String, sea_orm::Value> {
+    [
+        ("entity_id".to_owned(), model.entity_id.into()),
+        (
+            "pockets".to_owned(),
+            serde_json::to_value(&model.pockets).unwrap().into(),
+        ),
+        ("inventory_index".to_owned(), model.inventory_index.into()),
+        ("cargo_index".to_owned(), model.cargo_index.into()),
+        ("owner_entity_id".to_owned(), model.owner_entity_id.into()),
+        (
+            "player_owner_entity_id".to_owned(),
+            model.player_owner_entity_id.into(),
+        ),
+        ("region".to_owned(), model.region.into()),
+    ]
+    .into()
 }
 
-#[cfg(test)]
 mod tests {
     use super::*;
-    use sea_orm::{ConnectionTrait, Database, DbBackend, Statement};
+    use entity::inventory::InventoryDbRow;
+    use sea_orm::{ConnectionTrait, Database, DbBackend, FromQueryResult, MockDatabase, Statement};
+    use service::Query;
 
     const FIXTURE: &str = r#"[
-        {"volume":20,"contents":null,"locked":false},
+        {"volume":0,"contents":null,"locked":false,"extra":42},
         {"volume":30,"contents":{"item_id":7,"quantity":5,"item_type":"Item","durability":100},"locked":true},
-        {"volume":40,"contents":{"item_id":8,"quantity":2,"item_type":"Cargo","durability":null},"locked":false}
+        {"volume":40,"contents":{"item_id":8,"quantity":2,"item_type":"Cargo"},"locked":false}
     ]"#;
 
-    fn legacy_decode(json: &str) -> Result<Vec<Pocket>, sea_orm::TryGetError> {
-        let value = serde_json::from_str::<serde_json::Value>(json)
-            .map_err(|error| DbErr::Json(error.to_string()))?;
-        // Use SeaORM's actual old element-by-element conversion, including its
-        // output-vector growth policy, rather than approximating the decoder.
-        <Pocket as TryGetableFromJson>::from_json_vec(value)
-    }
+    #[tokio::test]
+    async fn service_reads_preserve_rows_and_propagate_decode_errors() {
+        let full = Model {
+            entity_id: 123,
+            pockets: serde_json::from_str(FIXTURE).unwrap(),
+            inventory_index: 2,
+            cargo_index: 3,
+            owner_entity_id: 456,
+            player_owner_entity_id: 789,
+            region: 4,
+        };
+        let empty = Model {
+            entity_id: 122,
+            pockets: vec![],
+            ..full.clone()
+        };
+        let mut invalid = mock_row(&empty);
+        invalid.insert("pockets".into(), serde_json::json!([{}]).into());
+        let db = MockDatabase::new(DbBackend::Postgres)
+            .append_query_results([
+                vec![mock_row(&full), mock_row(&empty)],
+                vec![mock_row(&empty)],
+                vec![mock_row(&full)],
+                vec![],
+                vec![mock_row(&full), invalid.clone()],
+                vec![invalid],
+            ])
+            .into_connection();
 
-    #[test]
-    fn direct_decode_matches_legacy_and_preserves_stored_json() {
-        for json in ["[]", FIXTURE] {
-            let direct: PocketsJson = serde_json::from_str(json).unwrap();
-            assert_eq!(direct.0, legacy_decode(json).unwrap());
-            assert_eq!(
-                serde_json::to_value(&direct.0).unwrap(),
-                serde_json::from_str::<serde_json::Value>(json).unwrap()
-            );
-        }
-        // Unknown fields remain ignored, as in the entity's serde definitions.
-        let json = r#"[{"volume":1,"contents":null,"locked":true,"extra":{"nested":[1,2]}}]"#;
         assert_eq!(
-            serde_json::from_str::<PocketsJson>(json).unwrap().0,
-            legacy_decode(json).unwrap()
+            Query::get_inventorys_by_owner_entity_ids(&db, vec![456])
+                .await
+                .unwrap(),
+            [full.clone(), empty.clone()]
         );
-    }
-
-    #[test]
-    fn malformed_pockets_remain_errors() {
-        for json in [
-            "null",
-            "{}",
-            "[null]",
-            "[{}]",
-            r#"[{"volume":2147483648,"contents":null,"locked":false}]"#,
-            r#"[{"volume":1,"contents":{"item_id":1,"quantity":2,"item_type":"Invalid"},"locked":false}]"#,
-            r#"[{"volume":1,"contents":null,"locked":"false"}]"#,
-        ] {
-            assert!(legacy_decode(json).is_err(), "{json}");
-            assert!(serde_json::from_str::<PocketsJson>(json).is_err(), "{json}");
-        }
+        assert_eq!(
+            Query::find_inventory_by_player_owner_entity_id(&db, 789)
+                .await
+                .unwrap(),
+            [empty]
+        );
+        assert_eq!(
+            Query::find_inventory_by_id(&db, 123).await.unwrap(),
+            Some(full)
+        );
+        assert_eq!(Query::find_inventory_by_id(&db, 999).await.unwrap(), None);
+        assert!(
+            Query::get_inventorys_by_owner_entity_ids(&db, vec![456])
+                .await
+                .is_err()
+        );
+        assert!(Query::find_inventory_by_id(&db, 122).await.is_err());
     }
 
     #[tokio::test]
@@ -88,54 +91,30 @@ mod tests {
         let db = Database::connect(std::env::var("INVENTORY_TEST_DATABASE_URL").unwrap())
             .await
             .unwrap();
-        for json in ["[]", FIXTURE, "null", "{}", "[{}]"] {
+        for (json, valid) in [
+            (Some("[]"), true),
+            (Some(FIXTURE), true),
+            (Some("null"), false),
+            (Some("{}"), false),
+            (Some("[{}]"), false),
+            (None, false), // SQL NULL
+        ] {
+            let pockets =
+                json.map(|value| serde_json::from_str::<serde_json::Value>(value).unwrap());
             let row = db.query_one_raw(Statement::from_sql_and_values(
                 DbBackend::Postgres,
                 "SELECT 123::bigint AS entity_id, $1::jsonb AS pockets, 2::integer AS inventory_index, 3::integer AS cargo_index, 456::bigint AS owner_entity_id, 789::bigint AS player_owner_entity_id, 4::smallint AS region",
-                [serde_json::from_str::<serde_json::Value>(json).unwrap().into()],
+                [pockets.into()],
             )).await.unwrap().unwrap();
             let legacy = Model::from_query_result(&row, "");
             let direct = InventoryDbRow::from_query_result(&row, "");
-            match (legacy, direct) {
-                (Ok(legacy), Ok(direct)) => assert_eq!(legacy, direct.0),
-                (Err(_), Err(_)) => {}
-                _ => panic!("decoder mismatch for {json}"),
+            assert_eq!(legacy.is_ok(), valid, "{json:?}");
+            assert_eq!(direct.is_ok(), valid, "{json:?}");
+            if valid {
+                assert_eq!(legacy.unwrap(), direct.unwrap().0);
+                assert!(InventoryDbRow::from_query_result(&row, "missing_").is_err());
             }
         }
-        // SQL NULL and missing columns must also fail, not yield an empty snapshot.
-        let row = db
-            .query_one_raw(Statement::from_string(
-                DbBackend::Postgres,
-                "SELECT 123::bigint AS entity_id, NULL::jsonb AS pockets".to_owned(),
-            ))
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(InventoryDbRow::from_query_result(&row, "").is_err());
-        assert!(InventoryDbRow::from_query_result(&row, "missing_").is_err());
         db.close().await.unwrap();
-    }
-
-    fn profile_decode(decode: impl Fn(&str) -> Vec<Pocket>) {
-        let fixture = legacy_decode(FIXTURE).unwrap();
-        let pockets = fixture.iter().cycle().take(96).cloned().collect::<Vec<_>>();
-        let json = serde_json::to_string(&pockets).unwrap();
-        for _ in 0..10_000 {
-            let decoded = decode(std::hint::black_box(&json));
-            assert_eq!(decoded, pockets);
-            std::hint::black_box(decoded);
-        }
-    }
-
-    #[test]
-    #[ignore = "allocation profiling workload: run this test alone under Heaptrack"]
-    fn profile_legacy_json_decoding() {
-        profile_decode(|json| legacy_decode(json).unwrap());
-    }
-
-    #[test]
-    #[ignore = "allocation profiling workload: run this test alone under Heaptrack"]
-    fn profile_direct_json_decoding() {
-        profile_decode(|json| serde_json::from_str::<PocketsJson>(json).unwrap().0);
     }
 }

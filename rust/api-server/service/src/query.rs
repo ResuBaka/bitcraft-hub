@@ -126,61 +126,29 @@ impl Query {
         online: Option<bool>,
     ) -> Result<
         (
-            Vec<player_state::Model>,
-            Vec<player_username_state::Model>,
+            Vec<(player_state::Model, Option<player_username_state::Model>)>,
             ItemsAndPagesNumber,
         ),
         DbErr,
     > {
-        // Setup paginator
-        let mut query = PlayerState::find()
-            .join_rev(
-                JoinType::LeftJoin,
-                player_username_state::Entity::belongs_to(player_state::Entity)
-                    .from(player_username_state::Column::EntityId)
-                    .to(player_state::Column::EntityId)
-                    .into(),
-            );
+        let mut query = PlayerState::find();
         if let Some(value) = search {
             query = player_name_search(query, &value);
         }
         let paginator = query
+            .find_also_related(PlayerUsernameState)
             .order_by_asc(player_username_state::Column::Username)
             .order_by_asc(player_state::Column::EntityId)
             .apply_if(online, |query, value| {
-                query.filter(
-                    player_username_state::Column::EntityId.in_subquery(
-                        PlayerState::find()
-                            .select_only()
-                            .column(player_state::Column::EntityId)
-                            .filter(player_state::Column::SignedIn.eq(value))
-                            .into_query(),
-                    ),
-                )
+                // The previous IN subquery also excluded players without a username row.
+                query.filter(player_state::Column::SignedIn.eq(value))
+                    .filter(player_username_state::Column::EntityId.is_not_null())
             })
             .paginate(db, per_page);
 
         let num_pages = paginator.num_items_and_pages().await?;
 
-        // Fetch paginated posts
-        let (player_states, num_pages) = paginator
-            .fetch_page(page - 1)
-            .await
-            .map(|p| (p, num_pages))?;
-
-        let player_usernames = PlayerUsernameState::find()
-            .filter(
-                player_username_state::Column::EntityId.is_in(
-                    player_states
-                        .iter()
-                        .map(|p| p.entity_id)
-                        .collect::<Vec<i64>>(),
-                ),
-            )
-            .all(db)
-            .await?;
-
-        Ok((player_states, player_usernames, num_pages))
+        Ok((paginator.fetch_page(page - 1).await?, num_pages))
     }
 
     // /// If ok, returns (post models, num pages).
@@ -2073,14 +2041,24 @@ impl Query {
             .await
     }
 
-    pub async fn find_building_state_by_desc_ids(
+    pub async fn building_counts_by_desc(
         db: &DbConn,
         ids: Vec<i64>,
-    ) -> Result<Vec<building_state::Model>, DbErr> {
-        building_state::Entity::find()
-            .filter(building_state::Column::BuildingDescriptionId.is_in(ids))
+    ) -> Result<std::collections::HashMap<i64, i32>, DbErr> {
+        use building_state::Column::{BuildingDescriptionId, EntityId};
+        if ids.is_empty() {
+            return Ok(Default::default());
+        }
+        let rows = building_state::Entity::find()
+            .select_only()
+            .column(BuildingDescriptionId)
+            .column_as(EntityId.count(), "building_count")
+            .filter(BuildingDescriptionId.is_in(ids))
+            .group_by(BuildingDescriptionId)
+            .into_tuple::<(i32, i64)>()
             .all(db)
-            .await
+            .await?;
+        Ok(rows.into_iter().map(|(id, count)| (i64::from(id), count as i32)).collect())
     }
 
     pub async fn find_building_states(
@@ -2110,7 +2088,22 @@ impl Query {
         db: &DbConn,
         id: i64,
     ) -> Result<Option<inventory::Model>, DbErr> {
-        inventory::Entity::find_by_id(id).one(db).await
+        let row = inventory::Entity::find_by_id(id)
+            .into_model::<inventory::InventoryDbRow>()
+            .one(db)
+            .await?;
+        Ok(row.map(|row| row.0))
+    }
+
+    async fn load_inventories(
+        db: &DbConn,
+        query: Select<inventory::Entity>,
+    ) -> Result<Vec<inventory::Model>, DbErr> {
+        let rows = query
+            .into_model::<inventory::InventoryDbRow>()
+            .all(db)
+            .await?;
+        Ok(rows.into_iter().map(|row| row.0).collect())
     }
 
     pub async fn find_claim_tech_state_by_id(
@@ -2138,10 +2131,10 @@ impl Query {
         db: &DbConn,
         ids: Vec<i64>,
     ) -> Result<Vec<inventory::Model>, DbErr> {
-        inventory::Entity::find()
+        let query = inventory::Entity::find()
             .filter(inventory::Column::OwnerEntityId.is_in(ids))
-            .order_by_asc(inventory::Column::EntityId)
-            .all(db).await
+            .order_by_asc(inventory::Column::EntityId);
+        Self::load_inventories(db, query).await
     }
 
     pub async fn find_inventory_by_owner_entity_ids_and_index(
@@ -2149,11 +2142,11 @@ impl Query {
         ids: Vec<i64>,
         index: i64,
     ) -> Result<Vec<inventory::Model>, DbErr> {
-        inventory::Entity::find()
+        let query = inventory::Entity::find()
             .filter(inventory::Column::OwnerEntityId.is_in(ids))
             .filter(inventory::Column::InventoryIndex.eq(index))
-            .order_by_asc(inventory::Column::EntityId)
-            .all(db).await
+            .order_by_asc(inventory::Column::EntityId);
+        Self::load_inventories(db, query).await
     }
 
     pub async fn find_inventory_entity_ids_by_owner_entity_ids(
@@ -2174,20 +2167,18 @@ impl Query {
         db: &DbConn,
         id: i64,
     ) -> Result<Vec<inventory::Model>, DbErr> {
-        inventory::Entity::find()
+        let query = inventory::Entity::find()
             .filter(inventory::Column::PlayerOwnerEntityId.eq(id))
-            .order_by_asc(inventory::Column::EntityId)
-            .all(db).await
+            .order_by_asc(inventory::Column::EntityId);
+        Self::load_inventories(db, query).await
     }
 
     pub async fn get_inventorys_by_owner_entity_id(
         db: &DbConn,
         id: i64,
     ) -> Result<Vec<inventory::Model>, DbErr> {
-        inventory::Entity::find()
-            .filter(inventory::Column::OwnerEntityId.eq(id))
-            .all(db)
-            .await
+        let query = inventory::Entity::find().filter(inventory::Column::OwnerEntityId.eq(id));
+        Self::load_inventories(db, query).await
     }
 
     pub async fn find_inventory_changes_by_entity_ids(
@@ -2246,20 +2237,16 @@ impl Query {
         db: &DbConn,
         id: i64,
     ) -> Result<Vec<inventory::Model>, DbErr> {
-        inventory::Entity::find()
-            .filter(inventory::Column::PlayerOwnerEntityId.eq(id))
-            .all(db)
-            .await
+        let query = inventory::Entity::find().filter(inventory::Column::PlayerOwnerEntityId.eq(id));
+        Self::load_inventories(db, query).await
     }
 
     pub async fn get_inventorys_by_owner_entity_ids(
         db: &DbConn,
         id: Vec<i64>,
     ) -> Result<Vec<inventory::Model>, DbErr> {
-        inventory::Entity::find()
-            .filter(inventory::Column::OwnerEntityId.is_in(id))
-            .all(db)
-            .await
+        let query = inventory::Entity::find().filter(inventory::Column::OwnerEntityId.is_in(id));
+        Self::load_inventories(db, query).await
     }
 
     pub async fn find_deployable_entity_by_owner_entity_id(

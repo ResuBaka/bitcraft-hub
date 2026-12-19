@@ -1,8 +1,7 @@
 use crate::AppState;
+use crate::catalog::{Rows, reuse};
 use crate::websocket::batched_worker::BatchTimer;
-use crate::websocket::initial_sync::{
-    flush_before_snapshot, reconcile_cached, update_cache_if_changed,
-};
+use crate::websocket::initial_sync::{flush_before_snapshot, reconcile_global};
 use crate::websocket::worker_channel::UnboundedReceiver;
 use crate::websocket::{SpacetimeUpdateMessages, WorkerReceiveMetrics};
 use entity::cargo_desc;
@@ -66,28 +65,20 @@ pub(crate) fn start_worker_cargo_desc(
                                     tracing::error!(%error, "Could not flush cargo_desc before snapshot");
                                     continue;
                                 }
-                                if let Err(error) = reconcile_cached::<cargo_desc::Entity, _>(
+                                let current = global_app_state.catalog.snapshot();
+                                let mut next = Rows::with_capacity(data.len());
+                                match reconcile_global::<cargo_desc::Entity, _, _, _, _, _>(
                                     &global_app_state.conn, &on_conflict, batch_size,
                                     data.into_iter().map(Into::into), |model| model.id, filter,
-                                    &global_app_state.cargo_desc, sea_orm::Condition::all(), |_| true,
+                                    |model, _| { next.insert(model.id, reuse(&current.cargo, model.id, model)); },
                                 ).await {
-                                    tracing::error!(%error, "Could not reconcile cargo_desc snapshot");
+                                    Ok(()) => global_app_state.catalog.replace_cargo(next),
+                                    Err(error) => tracing::error!(%error, "Could not reconcile cargo_desc snapshot"),
                                 }
                             }
-                            SpacetimeUpdateMessages::Insert { new, .. } => {
+                            SpacetimeUpdateMessages::Insert { new, .. } | SpacetimeUpdateMessages::Update { new, .. } => {
                                 let model: ::entity::cargo_desc::Model = new.into();
-                                update_cache_if_changed(&global_app_state.cargo_desc, model.id, &model);
-                                if let Some(index) = messages_delete.iter().position(|value| *value == model.id) {
-                                    messages_delete.remove(index);
-                                }
-                                messages.push(model.into_active_model());
-                                if messages.len() >= batch_size {
-                                    break;
-                                }
-                            }
-                            SpacetimeUpdateMessages::Update { new, .. } => {
-                                let model: ::entity::cargo_desc::Model = new.into();
-                                update_cache_if_changed(&global_app_state.cargo_desc, model.id, &model);
+                                global_app_state.catalog.upsert_cargo(model.clone());
                                 if let Some(index) = messages_delete.iter().position(|value| *value == model.id) {
                                     messages_delete.remove(index);
                                 }
@@ -99,7 +90,7 @@ pub(crate) fn start_worker_cargo_desc(
                             SpacetimeUpdateMessages::Remove { delete,.. } => {
                                 let model: ::entity::cargo_desc::Model = delete.into();
                                 let id = model.id;
-                                global_app_state.cargo_desc.remove(&id);
+                                global_app_state.catalog.remove_cargo(id);
                                 if let Some(index) = messages.iter().position(|value| value.id.as_ref() == &model.id) {
                                     messages.remove(index);
                                 }

@@ -1,5 +1,5 @@
 use crate::AppState;
-use crate::inventory::{InventoryDescriptionCache, resolve_pockets_for_sync};
+use crate::inventory::resolve_pockets_for_sync;
 use crate::websocket::batched_worker::BatchedWorker;
 use crate::websocket::{OutboundWebSocketMessages, SpacetimeUpdateMessages};
 // use chrono::DateTime;
@@ -11,9 +11,9 @@ use crate::websocket::worker_channel::{UnboundedReceiver, UnboundedSender};
 use futures::TryStreamExt;
 use game_module::module_bindings::InventoryState;
 use migration::{OnConflict, sea_query};
-use sea_orm::QueryFilter;
-use sea_orm::{ColumnTrait, EntityTrait, QuerySelect};
-use std::collections::{hash_map::Entry, HashMap, HashSet};
+use sea_orm::{ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QuerySelect};
+use sea_orm::{QueryFilter, TransactionTrait};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::time::Duration;
 use tokio::sync::mpsc::{Sender, channel};
 
@@ -36,10 +36,7 @@ impl crate::websocket::ListenerRow<InventoryState> for Option<InventoryState> {
 enum InventoryDbOperation {
     Upsert(Vec<::entity::inventory::Model>),
     UpsertChangelog(Vec<::entity::inventory_changelog::ActiveModel>),
-    DeleteForRegion {
-        ids: Vec<i64>,
-        region: Region,
-    },
+    DeleteForRegion { ids: Vec<i64>, region: Region },
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -59,7 +56,6 @@ pub(crate) struct InventoryStateWorker {
     messages_changed: Vec<::entity::inventory_changelog::ActiveModel>,
     messages_delete: HashMap<Region, Vec<i64>>,
     delete_positions: HashMap<(Region, i64), usize>,
-    description_cache: InventoryDescriptionCache,
 }
 
 impl InventoryStateWorker {
@@ -85,7 +81,6 @@ impl InventoryStateWorker {
             messages_changed: Vec::new(),
             messages_delete: HashMap::new(),
             delete_positions: HashMap::new(),
-            description_cache: InventoryDescriptionCache::default(),
         }
     }
 
@@ -155,21 +150,22 @@ impl InventoryStateWorker {
             SpacetimeUpdateMessages::Insert {
                 new, database_name, ..
             } => {
-                self.handle_insert(new.expect("inventory insert row"), database_name).await;
+                self.handle_insert(new.expect("inventory insert row"), database_name)
+                    .await;
             }
             SpacetimeUpdateMessages::Update {
-                new,
-                database_name,
-                ..
+                new, database_name, ..
             } => {
-                self.handle_update(new.expect("inventory update row"), database_name).await;
+                self.handle_update(new.expect("inventory update row"), database_name)
+                    .await;
             }
             SpacetimeUpdateMessages::Remove {
                 delete,
                 database_name,
                 ..
             } => {
-                self.handle_remove(delete.expect("inventory remove row"), database_name).await;
+                self.handle_remove(delete.expect("inventory remove row"), database_name)
+                    .await;
             }
         }
     }
@@ -214,10 +210,17 @@ impl InventoryStateWorker {
             .map_ok(|r| r.into().expect("inventory initial row"));
         futures::pin_mut!(incoming);
         // Snapshot-local scratch space grows with the batch, not snapshot length.
-        let batch_size = self.batch_size.max(1);
+        // Compare up to four groups concurrently. Each query streams its
+        // pockets and releases its connection before any writes begin.
+        let batch_size = if self.batch_size >= 1_000 {
+            self.batch_size.saturating_mul(4).min(12_000)
+        } else {
+            self.batch_size.max(1)
+        };
         let mut batch = Vec::new();
         let mut existing_ids = Vec::new();
-        let mut existing = HashMap::new();
+        let mut positions = HashMap::new();
+        let mut unchanged = HashSet::new();
         let mut changes = Vec::new();
         loop {
             if let Err(error) =
@@ -231,35 +234,54 @@ impl InventoryStateWorker {
             }
 
             existing_ids.clear();
-            existing_ids.extend(
-                batch
-                    .iter()
-                    .map(|model| model.entity_id)
-                    .filter(|id| known_ids.contains(id)),
-            );
+            positions.clear();
+            for (index, model) in batch.iter().enumerate() {
+                if known_ids.contains(&model.entity_id) {
+                    existing_ids.push(model.entity_id);
+                    positions.entry(model.entity_id).or_insert(index);
+                }
+            }
             if !existing_ids.is_empty() {
-                let comparison = async {
+                let compare = |ids: &[i64]| {
+                    use sea_orm::{DbBackend, QueryTrait, StreamTrait};
                     let query = ::entity::inventory::Entity::find()
                         .filter(::entity::inventory::Column::Region.eq(database_name))
                         .filter(crate::websocket::initial_sync::bigint_keys_filter(
                             ::entity::inventory::Column::EntityId,
-                            &existing_ids,
+                            ids,
                         ))
-                        .into_model::<super::db_row::InventoryDbRow>();
-                    let mut rows = query.stream(&self.global_app_state.conn).await?;
-                    while let Some(row) = rows.try_next().await? {
-                        existing.insert(row.0.entity_id, row.0);
+                        .build(DbBackend::Postgres);
+                    let batch = &batch;
+                    let positions = &positions;
+                    let db = &self.global_app_state.conn;
+                    async move {
+                        let mut matched = Vec::new();
+                        let mut rows = db.stream_raw(query).await?;
+                        while let Some(row) = rows.try_next().await? {
+                            let id: i64 = row.try_get("", "entity_id")?;
+                            let Some(&index) = positions.get(&id) else {
+                                return Err(DbErr::Custom(
+                                    "unexpected inventory comparison key".into(),
+                                ));
+                            };
+                            if super::snapshot_compare::matches(&row, &batch[index])? {
+                                matched.push(id);
+                            }
+                        }
+                        Ok::<_, sea_orm::DbErr>(matched)
                     }
-                    Ok::<_, sea_orm::DbErr>(())
-                }
-                .await;
-                if let Err(error) = comparison {
-                    // A partial/decode failure must not produce writes or deletes.
-                    tracing::error!(%error, region = database_name, "Could not compare inventory batch; stopping initial reconciliation");
-                    return;
+                };
+                let reads = existing_ids.chunks(self.batch_size.max(1)).map(compare);
+                match futures::future::try_join_all(reads).await {
+                    Ok(groups) => unchanged.extend(groups.into_iter().flatten()),
+                    Err(error) => {
+                        // A partial/decode failure must not produce writes or deletes.
+                        tracing::error!(%error, region = database_name, "Could not compare inventory batch; stopping initial reconciliation");
+                        return;
+                    }
                 }
             }
-            compare_initial_batch(&mut batch, &mut existing, &mut known_ids, &mut changes);
+            compare_initial_batch(&mut batch, &mut unchanged, &mut known_ids, &mut changes);
             if let Err(error) = super::snapshot_write::write_changes(
                 &self.global_app_state.conn,
                 &mut changes,
@@ -307,14 +329,15 @@ impl InventoryStateWorker {
             nickname = Some(deployable_state.nickname.clone());
         }
 
-        if self.global_app_state.tx.is_interested(&crate::websocket::BroadcastTopics::inventory_insert(
-            model.entity_id, model.owner_entity_id, player_owner_id,
-        )) && let Some(pockets) = resolve_pockets_for_sync(
-            &model.pockets,
-            &self.global_app_state.item_desc,
-            &self.global_app_state.cargo_desc,
-            &mut self.description_cache,
-        ) {
+        if self.global_app_state.tx.is_interested(
+            &crate::websocket::BroadcastTopics::inventory_insert(
+                model.entity_id,
+                model.owner_entity_id,
+                player_owner_id,
+            ),
+        ) && let Some(pockets) =
+            resolve_pockets_for_sync(&model.pockets, &self.global_app_state.catalog.snapshot())
+        {
             let _ = self
                 .global_app_state
                 .tx
@@ -337,11 +360,7 @@ impl InventoryStateWorker {
         self.pending_upsert(model);
     }
 
-    async fn handle_update(
-        &mut self,
-        new: InventoryState,
-        database_name: Region,
-    ) {
+    async fn handle_update(&mut self, new: InventoryState, database_name: Region) {
         // let caller_identity = None;
         // let mut timestamp = None;
 
@@ -350,13 +369,11 @@ impl InventoryStateWorker {
             .with_region(database_name)
             .build();
 
-        if self.global_app_state.tx.is_interested(&crate::websocket::BroadcastTopics::inventory_update(model.entity_id))
-            && let Some(pockets) = resolve_pockets_for_sync(
-            &model.pockets,
-            &self.global_app_state.item_desc,
-            &self.global_app_state.cargo_desc,
-            &mut self.description_cache,
-        ) {
+        if self.global_app_state.tx.is_interested(
+            &crate::websocket::BroadcastTopics::inventory_update(model.entity_id),
+        ) && let Some(pockets) =
+            resolve_pockets_for_sync(&model.pockets, &self.global_app_state.catalog.snapshot())
+        {
             let _ = self
                 .global_app_state
                 .tx
@@ -454,23 +471,17 @@ impl InventoryStateWorker {
         }
     }
 
-    async fn handle_remove(
-        &mut self,
-        delete: InventoryState,
-        database_name: Region,
-    ) {
+    async fn handle_remove(&mut self, delete: InventoryState, database_name: Region) {
         let model: ::entity::inventory::Model = ::entity::inventory::ModelBuilder::new(delete)
             .with_region(database_name)
             .build();
         let id = model.entity_id;
 
-        if self.global_app_state.tx.is_interested(&crate::websocket::BroadcastTopics::inventory_remove(model.entity_id))
-            && let Some(pockets) = resolve_pockets_for_sync(
-            &model.pockets,
-            &self.global_app_state.item_desc,
-            &self.global_app_state.cargo_desc,
-            &mut self.description_cache,
-        ) {
+        if self.global_app_state.tx.is_interested(
+            &crate::websocket::BroadcastTopics::inventory_remove(model.entity_id),
+        ) && let Some(pockets) =
+            resolve_pockets_for_sync(&model.pockets, &self.global_app_state.catalog.snapshot())
+        {
             let _ = self
                 .global_app_state
                 .tx
@@ -628,19 +639,17 @@ where
 
 fn compare_initial_batch(
     incoming: &mut Vec<::entity::inventory::Model>,
-    existing: &mut HashMap<i64, ::entity::inventory::Model>,
+    unchanged: &mut HashSet<i64>,
     known_ids: &mut HashSet<i64>,
     changes: &mut Vec<::entity::inventory::Model>,
 ) {
     for model in incoming.drain(..) {
         known_ids.remove(&model.entity_id);
-        if existing.remove(&model.entity_id).as_ref() != Some(&model) {
+        if !unchanged.remove(&model.entity_id) {
             changes.push(model);
         }
     }
-    // Release all existing pocket payloads before awaiting the INSERT, retaining
-    // only the lookup map's bounded backing allocation for the next batch.
-    existing.clear();
+    unchanged.clear();
 }
 
 fn start_inventory_state_db_worker(
@@ -668,13 +677,23 @@ fn start_inventory_state_db_worker(
     .to_owned();
 
     global_app_state.shutdown.clone().spawn_worker(async move {
-        while let Some(operation) = rx.recv().await {
+        let mut pending = None;
+        loop {
+            let operation = match pending.take() {
+                Some(op) => op,
+                None => match rx.recv().await {
+                    Some(op) => op,
+                    None => break,
+                },
+            };
             match operation {
                 InventoryDbOperation::Upsert(messages) => {
-                    if let Err(error) = super::snapshot_write::write_live(
+                    if let Err(error) = write_ready_inventory(
                         &global_app_state.conn,
                         messages,
                         write_bytes,
+                        &mut rx,
+                        &mut pending,
                     )
                     .await
                     {
@@ -691,7 +710,7 @@ fn start_inventory_state_db_worker(
                     .await;
                 }
                 InventoryDbOperation::DeleteForRegion { ids, region } => {
-                    delete_multiple_inventory_for_region(&global_app_state, ids, region).await;
+                    delete_multiple_inventory(&global_app_state.conn, &ids, region).await;
                 }
             }
         }
@@ -700,27 +719,105 @@ fn start_inventory_state_db_worker(
     tx
 }
 
-async fn delete_multiple_inventory_for_region(
-    global_app_state: &AppState,
-    ids: Vec<i64>,
-    region: entity::shared::Region,
-) {
-    for chunk_ids in ids.chunks(1000) {
-        let chunk_ids = chunk_ids.to_vec();
-        if let Err(error) = ::entity::inventory::Entity::delete_many()
-            .filter(::entity::inventory::Column::EntityId.is_in(chunk_ids.clone()))
-            .filter(::entity::inventory::Column::Region.eq(region))
-            .exec(&global_app_state.conn)
-            .await
+async fn write_ready_inventory(
+    db: &DatabaseConnection,
+    messages: Vec<entity::inventory::Model>,
+    limit: std::num::NonZeroUsize,
+    rx: &mut tokio::sync::mpsc::Receiver<InventoryDbOperation>,
+    pending: &mut Option<InventoryDbOperation>,
+) -> Result<(), DbErr> {
+    use sea_orm::ConnectionTrait;
+    let txn = db.begin().await?;
+    let start = tokio::time::Instant::now();
+    super::snapshot_write::write_live(&txn, messages, limit).await?;
+    for _ in 1..5 {
+        if start.elapsed() >= Duration::from_millis(100) {
+            break;
+        }
+        let Ok(next) = rx.try_recv() else { break };
+        if let InventoryDbOperation::DeleteForRegion { ids, region } = &next
+            && ids.len() <= 1000
+            && !db.is_mock_connection()
         {
-            let chunk_ids_str: Vec<String> = chunk_ids.iter().map(|id| id.to_string()).collect();
-            tracing::error!(
-                Inventory = chunk_ids_str.join(","),
-                error = error.to_string(),
-                "Could not delete Inventory"
-            );
+            let savepoint = txn.begin().await?;
+            let result = entity::inventory::Entity::delete_many()
+                .filter(entity::inventory::Column::Region.eq(*region))
+                .filter(crate::websocket::initial_sync::bigint_keys_filter(
+                    entity::inventory::Column::EntityId,
+                    ids,
+                ))
+                .exec(&savepoint)
+                .await;
+            if result.is_err() {
+                // Retry separately, with the original deadlock splitting policy.
+                savepoint.rollback().await?;
+                *pending = Some(next);
+                break;
+            }
+            savepoint.commit().await?;
+            continue;
+        }
+        let InventoryDbOperation::Upsert(messages) = next else {
+            *pending = Some(next);
+            break;
+        };
+        let savepoint = txn.begin().await?;
+        if let Err(error) = super::snapshot_write::write_live(&savepoint, messages, limit).await {
+            savepoint.rollback().await?;
+            tracing::error!(%error, "Could not write live inventory flush");
+            break;
+        }
+        savepoint.commit().await?;
+    }
+    txn.commit().await
+}
+
+async fn delete_multiple_inventory(conn: &DatabaseConnection, ids: &[i64], region: Region) {
+    use entity::inventory::{Column, Entity};
+
+    const RETRY_DELAYS_MS: [u64; 3] = [50, 100, 200];
+    let mut pending = Vec::new();
+    for chunk in ids.chunks(1000) {
+        pending.push((chunk, 0));
+        while let Some((batch, depth)) = pending.pop() {
+            let delete = Entity::delete_many()
+                .filter(Column::Region.eq(region))
+                .filter(Column::EntityId.is_in(batch.iter().copied()));
+            let Err(error) = delete.exec(conn).await else {
+                continue;
+            };
+
+            if is_postgres_deadlock(&error)
+                && let Some(&delay_ms) = RETRY_DELAYS_MS.get(depth)
+            {
+                let retry_size = batch.len().div_ceil(2);
+                tracing::warn!(
+                    ?region,
+                    count = batch.len(),
+                    retry_size,
+                    delay_ms,
+                    "Retrying deadlocked inventory delete"
+                );
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                // The stack processes the left half first. A singleton retries on its own.
+                let (left, right) = batch.split_at(retry_size);
+                if !right.is_empty() {
+                    pending.push((right, depth + 1));
+                }
+                pending.push((left, depth + 1));
+            } else {
+                tracing::error!(
+                    %error, ?region, count = batch.len(), first_id = batch[0],
+                    "Could not delete inventory batch"
+                );
+            }
         }
     }
+}
+
+fn is_postgres_deadlock(error: &DbErr) -> bool {
+    matches!(error, DbErr::Exec(sea_orm::RuntimeErr::SqlxError(source))
+        if source.as_database_error().and_then(|e| e.code()).as_deref() == Some("40P01"))
 }
 
 async fn insert_multiple_inventory_changelog(
@@ -747,20 +844,80 @@ async fn insert_multiple_inventory_changelog(
 #[cfg(test)]
 mod initial_reconciliation_tests {
     use super::*;
+    use crate::inventory::db_row::mock_row;
     use entity::inventory::{ItemStack, ItemType, Model, Pocket};
     use sea_orm::{DatabaseConnection, DbBackend, DbErr, MockDatabase, MockExecResult};
+
+    #[tokio::test]
+    #[ignore = "requires INVENTORY_LIVE_TEST_URL (PostgreSQL); uses session-local objects"]
+    async fn inventory_delete_splits_only_deadlocked_batches_and_preserves_region() {
+        use sea_orm::{ConnectOptions, ConnectionTrait, Database, Statement};
+
+        let mut opts = ConnectOptions::new(std::env::var("INVENTORY_LIVE_TEST_URL").unwrap());
+        opts.max_connections(1);
+        let db = Database::connect(opts).await.unwrap();
+        // Sequence increments survive statement rollback, so each failure is observable.
+        db.execute_unprepared(
+            "CREATE TEMP TABLE inventory (entity_id bigint PRIMARY KEY, region smallint);
+             CREATE TEMP SEQUENCE attempts;
+             CREATE FUNCTION pg_temp.fail_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 IF nextval('pg_temp.attempts') <= TG_ARGV[1]::int
+                    OR (SELECT count(*) FROM deleted) > 1 THEN
+                     RAISE EXCEPTION 'injected delete failure' USING ERRCODE = TG_ARGV[0];
+                 END IF;
+                 RETURN NULL;
+             END $$",
+        )
+        .await
+        .unwrap();
+
+        for (ids, code, failures, attempts, remaining) in [
+            // Multi-row deletes always deadlock; only smaller statements can succeed.
+            (&[1_i64, 2, 3, 4, 5][..], "40P01", 0, 7_i64, vec![5_i64]),
+            (&[1][..], "40P01", 1, 2, vec![2, 3, 4, 5]),
+            (&[1][..], "40P01", 5, 4, vec![1, 2, 3, 4, 5]),
+            // Exhausting the left half still lets the right half commit.
+            (&[1, 2][..], "40P01", 4, 5, vec![1, 3, 4, 5]),
+            (&[1, 2][..], "23503", 1, 1, vec![1, 2, 3, 4, 5]),
+        ] {
+            db.execute_unprepared(&format!(
+                "TRUNCATE pg_temp.inventory;
+                 INSERT INTO pg_temp.inventory VALUES (1, 7), (2, 7), (3, 7), (4, 7), (5, 8);
+                 ALTER SEQUENCE pg_temp.attempts RESTART WITH 1;
+                 CREATE OR REPLACE TRIGGER fail_delete AFTER DELETE ON pg_temp.inventory
+                 REFERENCING OLD TABLE AS deleted
+                 FOR EACH STATEMENT EXECUTE FUNCTION pg_temp.fail_delete('{code}', '{failures}')"
+            ))
+            .await
+            .unwrap();
+            delete_multiple_inventory(&db, ids, 7).await;
+
+            let result = db.query_one_raw(Statement::from_string(DbBackend::Postgres,
+                "SELECT last_value, ARRAY(SELECT entity_id FROM pg_temp.inventory ORDER BY entity_id) AS remaining
+                 FROM pg_temp.attempts"))
+                .await.unwrap().unwrap();
+            assert_eq!(result.try_get::<i64>("", "last_value").unwrap(), attempts);
+            assert_eq!(
+                result.try_get::<Vec<i64>>("", "remaining").unwrap(),
+                remaining
+            );
+        }
+    }
 
     fn reconcile_initial_batch(
         mut incoming: Vec<Model>,
         existing: Vec<Model>,
         known_ids: &mut HashSet<i64>,
     ) -> Vec<Model> {
-        let mut existing = existing
-            .into_iter()
-            .map(|model| (model.entity_id, model))
+        let mut saved: HashMap<_, _> = existing.into_iter().map(|m| (m.entity_id, m)).collect();
+        let mut unchanged = incoming
+            .iter()
+            .filter(|m| saved.remove(&m.entity_id).as_ref() == Some(*m))
+            .map(|m| m.entity_id)
             .collect();
         let mut changes = Vec::new();
-        compare_initial_batch(&mut incoming, &mut existing, known_ids, &mut changes);
+        compare_initial_batch(&mut incoming, &mut unchanged, known_ids, &mut changes);
         changes
     }
 
@@ -783,6 +940,45 @@ mod initial_reconciliation_tests {
             player_owner_entity_id: 20,
             region: 1,
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires INVENTORY_LIVE_TEST_URL; uses a session-local table"]
+    async fn grouped_inventory_preserves_valid_flushes_and_delete_order() {
+        use sea_orm::{ConnectOptions, ConnectionTrait, Database};
+        let mut opts = ConnectOptions::new(std::env::var("INVENTORY_LIVE_TEST_URL").unwrap());
+        opts.max_connections(1);
+        let db = Database::connect(opts).await.unwrap();
+        db.execute_unprepared(
+            "CREATE TEMP TABLE inventory (entity_id bigint PRIMARY KEY,
+            pockets jsonb NOT NULL, inventory_index integer NOT NULL CHECK (inventory_index >= 0),
+            cargo_index integer NOT NULL, owner_entity_id bigint NOT NULL,
+            player_owner_entity_id bigint NOT NULL, region smallint NOT NULL)",
+        )
+        .await
+        .unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let state = AppState::new(db.clone(), tx, Default::default());
+        let worker = start_inventory_state_db_worker(state.clone(), std::num::NonZeroUsize::MIN);
+        let mut invalid = inventory(4);
+        invalid.inventory_index = -1;
+        for operation in [
+            InventoryDbOperation::Upsert(vec![inventory(1), inventory(2)]),
+            InventoryDbOperation::Upsert(vec![inventory(3), invalid]),
+            InventoryDbOperation::Upsert(vec![inventory(5)]),
+            InventoryDbOperation::DeleteForRegion {
+                ids: vec![2, 5],
+                region: 1,
+            },
+            InventoryDbOperation::Upsert(vec![inventory(2)]),
+        ] {
+            worker.send(operation).await.unwrap();
+        }
+        drop(worker);
+        state.shutdown.drain().await;
+        let mut rows = entity::inventory::Entity::find().all(&db).await.unwrap();
+        rows.sort_by_key(|row| row.entity_id);
+        assert_eq!(rows, [inventory(1), inventory(2)]);
     }
 
     fn raw_inventory(id: u64) -> InventoryState {
@@ -808,25 +1004,6 @@ mod initial_reconciliation_tests {
 
     fn key_row(id: i64) -> std::collections::BTreeMap<String, sea_orm::Value> {
         [("0".to_owned(), id.into())].into()
-    }
-
-    fn db_row(model: &Model) -> std::collections::BTreeMap<String, sea_orm::Value> {
-        [
-            ("entity_id".to_owned(), model.entity_id.into()),
-            (
-                "pockets".to_owned(),
-                serde_json::to_value(&model.pockets).unwrap().into(),
-            ),
-            ("inventory_index".to_owned(), model.inventory_index.into()),
-            ("cargo_index".to_owned(), model.cargo_index.into()),
-            ("owner_entity_id".to_owned(), model.owner_entity_id.into()),
-            (
-                "player_owner_entity_id".to_owned(),
-                model.player_owner_entity_id.into(),
-            ),
-            ("region".to_owned(), model.region.into()),
-        ]
-        .into()
     }
 
     fn test_worker(state: AppState, batch_size: usize, delay: Duration) -> InventoryStateWorker {
@@ -868,9 +1045,12 @@ mod initial_reconciliation_tests {
             let pockets = input.iter().map(|r| r.pockets.as_ptr()).collect::<Vec<_>>();
             let snapshot: Vec<Option<InventoryState>> = ListenerRow::snapshot(input);
             assert_eq!(snapshot.as_ptr().cast::<()>(), outer);
-            assert!(snapshot.iter().zip(pockets).all(|(r, ptr)| {
-                r.as_ref().unwrap().pockets.as_ptr() == ptr
-            }));
+            assert!(
+                snapshot
+                    .iter()
+                    .zip(pockets)
+                    .all(|(r, ptr)| { r.as_ref().unwrap().pockets.as_ptr() == ptr })
+            );
             let sender = worker.tx();
             initial_batches::send_initial("inventory_state", &sender, snapshot, 14, batch_rows);
             let old = raw_inventory(1);
@@ -891,13 +1071,15 @@ mod initial_reconciliation_tests {
             tokio::time::timeout(Duration::from_secs(3), shutdown.drain())
                 .await
                 .unwrap();
-            assert!(sender
-                .send(InventoryMessage::Remove {
-                    delete: ListenerRow::live(&updated),
-                    event: None,
-                    database_name: 14,
-                })
-                .is_err());
+            assert!(
+                sender
+                    .send(InventoryMessage::Remove {
+                        delete: ListenerRow::live(&updated),
+                        event: None,
+                        database_name: 14,
+                    })
+                    .is_err()
+            );
             assert!(matches!(
                 writes.try_recv().unwrap(),
                 InventoryDbOperation::DeleteForRegion { ids, region } if ids == [9] && region == 14
@@ -907,11 +1089,33 @@ mod initial_reconciliation_tests {
             };
             assert_eq!(
                 rows,
-                [::entity::inventory::ModelBuilder::new(updated).with_region(14).build()]
+                [::entity::inventory::ModelBuilder::new(updated)
+                    .with_region(14)
+                    .build()]
             );
             assert!(writes.try_recv().is_err());
-            assert_eq!(db.into_transaction_log().len(), 2, "snapshot read then batch insert");
+            assert_eq!(
+                db.into_transaction_log().len(),
+                2,
+                "snapshot read then batch insert"
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn failed_second_inventory_read_prevents_all_snapshot_changes() {
+        let db = MockDatabase::new(DbBackend::Postgres)
+            .append_query_results([(1..=1002).map(key_row).collect::<Vec<_>>()])
+            .append_query_results([vec![mock_row(&inventory(1))]])
+            .append_query_errors([DbErr::Custom("second group unavailable".into())])
+            .into_connection();
+        let (mut worker, mut deletes) = snapshot_worker(db.clone(), 1000);
+        let rows = (1..=1001).map(raw_inventory).collect();
+        worker.handle_initial(rows, 1, None).await;
+        assert!(deletes.try_recv().is_err());
+        let log = db.into_transaction_log();
+        assert_eq!(log.len(), 3);
+        assert!(!format!("{log:?}").contains("INSERT INTO"));
     }
 
     #[tokio::test]
@@ -919,7 +1123,7 @@ mod initial_reconciliation_tests {
         let unchanged = inventory(1);
         let db = MockDatabase::new(DbBackend::Postgres)
             .append_query_results([vec![key_row(1), key_row(2), key_row(9)]])
-            .append_query_results([vec![db_row(&unchanged), db_row(&inventory(2))]])
+            .append_query_results([vec![mock_row(&unchanged), mock_row(&inventory(2))]])
             .append_exec_results([MockExecResult::default(), MockExecResult::default()])
             .into_connection();
         let (mut worker, mut deletes) = snapshot_worker(db.clone(), 2);
@@ -960,14 +1164,14 @@ mod initial_reconciliation_tests {
 
     #[tokio::test]
     async fn partial_typed_json_decode_failure_never_writes_or_queues_deletes() {
-        let mut invalid = db_row(&inventory(2));
+        let mut invalid = mock_row(&inventory(2));
         invalid.insert(
             "pockets".to_owned(),
             serde_json::json!({"invalid": true}).into(),
         );
         let db = MockDatabase::new(DbBackend::Postgres)
             .append_query_results([vec![key_row(1), key_row(2), key_row(9)]])
-            .append_query_results([vec![db_row(&inventory(1)), invalid]])
+            .append_query_results([vec![mock_row(&inventory(1)), invalid]])
             .into_connection();
         let (mut worker, mut deletes) = snapshot_worker(db.clone(), 2);
         worker
@@ -987,14 +1191,16 @@ mod initial_reconciliation_tests {
         let (mut worker, mut deletes) = snapshot_worker(db.clone(), 3);
         worker.snapshot_write_bytes = std::num::NonZeroUsize::MIN;
         worker
-            .handle_initial(vec![raw_inventory(1), raw_inventory(2), raw_inventory(3)], 1, None)
+            .handle_initial(
+                vec![raw_inventory(1), raw_inventory(2), raw_inventory(3)],
+                1,
+                None,
+            )
             .await;
         assert!(deletes.try_recv().is_err());
-        assert_eq!(
-            db.into_transaction_log().len(),
-            3,
-            "keys, one accepted sub-batch, and the failed sub-batch"
-        );
+        let log = db.into_transaction_log();
+        assert_eq!(log.len(), 2, "keys and one atomic comparison batch");
+        assert_eq!(log[1].statements().last().unwrap().sql, "ROLLBACK");
     }
 
     #[tokio::test]
@@ -1016,7 +1222,7 @@ mod initial_reconciliation_tests {
     #[test]
     fn comparison_drains_and_clears_rows_but_reuses_scratch_allocations() {
         let mut incoming = Vec::with_capacity(2);
-        let mut existing = HashMap::with_capacity(2);
+        let mut existing = HashSet::with_capacity(2);
         let mut changes = Vec::with_capacity(2);
         let mut known_ids = HashSet::from([1, 2, 3, 4, 9]);
         let input_storage = incoming.as_ptr();
@@ -1024,9 +1230,9 @@ mod initial_reconciliation_tests {
         let map_capacity = existing.capacity();
         for first_id in [1, 3] {
             incoming.extend([inventory(first_id), inventory(first_id + 1)]);
-            existing.insert(first_id, inventory(first_id));
-            // This unrelated full row must also be released before writes.
-            existing.insert(99, inventory(99));
+            existing.insert(first_id);
+            // Scratch keys must not survive the batch.
+            existing.insert(99);
             compare_initial_batch(&mut incoming, &mut existing, &mut known_ids, &mut changes);
             assert!(incoming.is_empty() && existing.is_empty());
             assert_eq!(changes, [inventory(first_id + 1)]);
@@ -1127,7 +1333,8 @@ mod initial_reconciliation_tests {
         worker.flush_deletes().await;
         assert_eq!(worker.messages_delete.capacity(), 0);
         assert!(worker.delete_positions.is_empty());
-        let InventoryDbOperation::DeleteForRegion { ids, region: 7 } = db_rx.recv().await.unwrap() else {
+        let InventoryDbOperation::DeleteForRegion { ids, region: 7 } = db_rx.recv().await.unwrap()
+        else {
             panic!("expected deletes")
         };
         assert_eq!(ids.as_ptr(), allocation);
@@ -1181,10 +1388,7 @@ mod initial_reconciliation_tests {
                     assert!(!worker.message_positions.contains_key(id));
                 }
             }
-            assert_eq!(
-                worker.messages.len() + delete_count,
-                expected.len()
-            );
+            assert_eq!(worker.messages.len() + delete_count, expected.len());
         }
     }
 
@@ -1195,8 +1399,10 @@ mod initial_reconciliation_tests {
         worker.handle_remove(raw_inventory(1), 8).await;
         worker.flush().await;
 
-        assert!(matches!(operations.try_recv().unwrap(), InventoryDbOperation::Upsert(rows)
-            if rows.len() == 1 && rows[0].entity_id == 1 && rows[0].region == 14));
+        assert!(
+            matches!(operations.try_recv().unwrap(), InventoryDbOperation::Upsert(rows)
+            if rows.len() == 1 && rows[0].entity_id == 1 && rows[0].region == 14)
+        );
         assert!(matches!(operations.try_recv().unwrap(),
             InventoryDbOperation::DeleteForRegion { ids, region: 8 } if ids == [1]));
     }
@@ -1206,8 +1412,8 @@ mod initial_reconciliation_tests {
         use crate::inventory::resolution_tests::{cargo_description, item_description};
         let (tx, mut notifications) = tokio::sync::mpsc::unbounded_channel();
         let state = AppState::new(DatabaseConnection::default(), tx, Default::default());
-        state.item_desc.insert(1, item_description());
-        state.cargo_desc.insert(2, cargo_description());
+        state.catalog.upsert_item(item_description());
+        state.catalog.upsert_cargo(cargo_description());
         let mut worker = test_worker(state.clone(), 100, Duration::from_secs(60));
         let (db_tx, mut operations) = channel(5);
         worker.db_tx = db_tx;
@@ -1217,15 +1423,26 @@ mod initial_reconciliation_tests {
         worker.handle_remove(raw_inventory(3), 1).await;
         assert!(notifications.try_recv().is_err());
         worker.flush().await;
-        assert!(matches!(operations.try_recv().unwrap(), InventoryDbOperation::Upsert(rows) if rows.len() == 2));
-        assert!(matches!(operations.try_recv().unwrap(), InventoryDbOperation::DeleteForRegion { ids, region: 1 } if ids == [3]));
+        assert!(
+            matches!(operations.try_recv().unwrap(), InventoryDbOperation::Upsert(rows) if rows.len() == 2)
+        );
+        assert!(
+            matches!(operations.try_recv().unwrap(), InventoryDbOperation::DeleteForRegion { ids, region: 1 } if ids == [3])
+        );
 
-        let _subscriber = state.subscribe_test_client(&[("inventory_insert_owner", Some(10))]).await;
+        let _subscriber = state
+            .subscribe_test_client(&[("inventory_insert_owner", Some(10))])
+            .await;
         worker.handle_insert(raw_inventory(4), 1).await;
-        assert!(matches!(notifications.try_recv().unwrap(), OutboundWebSocketMessages::InventoryInsert { resolved_inventory, .. } if resolved_inventory.entity_id == 4));
+        assert!(
+            matches!(notifications.try_recv().unwrap(), OutboundWebSocketMessages::InventoryInsert { resolved_inventory, .. } if resolved_inventory.entity_id == 4)
+        );
         worker.handle_update(raw_inventory(4), 1).await;
         worker.handle_remove(raw_inventory(4), 1).await;
-        assert!(notifications.try_recv().is_err(), "insert interest must not enable updates/removes");
+        assert!(
+            notifications.try_recv().is_err(),
+            "insert interest must not enable updates/removes"
+        );
         assert_eq!(worker.messages_delete[&1], [4]);
     }
 
@@ -1235,13 +1452,17 @@ mod initial_reconciliation_tests {
         use crate::websocket::ListenerRow;
         let (tx, mut notifications) = tokio::sync::mpsc::unbounded_channel();
         let state = AppState::new(DatabaseConnection::default(), tx, Default::default());
-        let _subscriber = state.subscribe_test_client(&[
-            ("inventory_insert", Some(1)), ("inventory_insert", Some(2)),
-            ("inventory_update", Some(1)), ("inventory_remove", Some(1)),
-            ("inventory_remove", Some(2)),
-        ]).await;
-        state.item_desc.insert(1, item_description());
-        state.cargo_desc.insert(2, cargo_description());
+        let _subscriber = state
+            .subscribe_test_client(&[
+                ("inventory_insert", Some(1)),
+                ("inventory_insert", Some(2)),
+                ("inventory_update", Some(1)),
+                ("inventory_remove", Some(1)),
+                ("inventory_remove", Some(2)),
+            ])
+            .await;
+        state.catalog.upsert_item(item_description());
+        state.catalog.upsert_cargo(cargo_description());
         let mut worker = test_worker(state, 100, Duration::from_secs(60));
         let (db_tx, mut operations) = channel(5);
         worker.db_tx = db_tx;
@@ -1259,20 +1480,36 @@ mod initial_reconciliation_tests {
             .messages_changed
             .extend([first.clone(), second.clone()]);
         let sender = worker.tx();
-        let insert = |row: &InventoryState, database_name| sender.send(InventoryMessage::Insert {
-            event: None, new: ListenerRow::live(row), database_name,
-        }).unwrap();
-        let remove = |row: &InventoryState, database_name| sender.send(InventoryMessage::Remove {
-            event: None, delete: ListenerRow::live(row), database_name,
-        }).unwrap();
+        let insert = |row: &InventoryState, database_name| {
+            sender
+                .send(InventoryMessage::Insert {
+                    event: None,
+                    new: ListenerRow::live(row),
+                    database_name,
+                })
+                .unwrap()
+        };
+        let remove = |row: &InventoryState, database_name| {
+            sender
+                .send(InventoryMessage::Remove {
+                    event: None,
+                    delete: ListenerRow::live(row),
+                    database_name,
+                })
+                .unwrap()
+        };
         insert(&raw_inventory(1), 1);
         insert(&raw_inventory(2), 1);
         let mut updated = raw_inventory(1);
         updated.pockets[0].contents.as_mut().unwrap().quantity = 7;
-        sender.send(InventoryMessage::Update {
-            event: None, old: ListenerRow::old(&raw_inventory(1)),
-            new: ListenerRow::live(&updated), database_name: 2,
-        }).unwrap();
+        sender
+            .send(InventoryMessage::Update {
+                event: None,
+                old: ListenerRow::old(&raw_inventory(1)),
+                new: ListenerRow::live(&updated),
+                database_name: 2,
+            })
+            .unwrap();
         remove(&updated, 2);
         remove(&updated, 2);
         updated.pockets[0].contents.as_mut().unwrap().quantity = 9;
@@ -1329,7 +1566,8 @@ mod initial_reconciliation_tests {
             _ => panic!("changelog must not be coalesced"),
         }
         let mut deletes = HashMap::new();
-        while let Ok(InventoryDbOperation::DeleteForRegion { ids, region }) = operations.try_recv() {
+        while let Ok(InventoryDbOperation::DeleteForRegion { ids, region }) = operations.try_recv()
+        {
             deletes.insert(region, ids);
         }
         assert_eq!(deletes, HashMap::from([(1, vec![2]), (2, vec![1])]));

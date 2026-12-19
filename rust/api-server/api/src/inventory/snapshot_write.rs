@@ -1,5 +1,5 @@
 use entity::inventory::Model;
-use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, DbErr, Statement, TransactionTrait};
+use sea_orm::{ConnectionTrait, DbBackend, DbErr, Statement, TransactionSession, TransactionTrait};
 use std::num::NonZeroUsize;
 
 #[cfg(test)]
@@ -78,7 +78,7 @@ fn take_upsert(
 /// A live flush used to be a single INSERT; keep that atomic boundary even
 /// when the byte budget requires more than one statement.
 pub(super) async fn write_live(
-    db: &DatabaseConnection,
+    db: &(impl ConnectionTrait + TransactionTrait),
     mut rows: Vec<Model>,
     limit: NonZeroUsize,
 ) -> Result<(), DbErr> {
@@ -103,17 +103,30 @@ pub(super) async fn write_live(
 /// `changes` is the output of one row-limited comparison batch. Consume it
 /// in order without cloning pockets or retaining an encoded copy to size it.
 pub(super) async fn write_changes(
-    db: &impl ConnectionTrait,
+    db: &(impl ConnectionTrait + TransactionTrait),
     changes: &mut Vec<Model>,
     limit: NonZeroUsize,
 ) -> Result<(), DbErr> {
     let mut remaining = changes.drain(..);
+    let mut group = None;
     while !remaining.as_slice().is_empty() {
         let (statement, bytes) = take_upsert(&mut remaining, limit)?;
         if bytes > limit.get() {
             metrics::counter!("inventory_snapshot_oversize_rows_total").increment(1);
         }
-        db.execute_raw(statement).await?;
+        // Keep the per-statement byte budget, but commit a comparison batch
+        // atomically. No transaction setup for the common single statement.
+        if group.is_none() && remaining.len() != 0 {
+            group = Some(db.begin().await?);
+        }
+        if let Some(tx) = &group {
+            tx.execute_raw(statement).await?;
+        } else {
+            db.execute_raw(statement).await?;
+        }
+    }
+    if let Some(tx) = group {
+        tx.commit().await?;
     }
     Ok(())
 }

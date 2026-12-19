@@ -1,5 +1,5 @@
 use super::*;
-use entity::inventory::{Column, Entity, ItemStack, ItemType, Pocket};
+use entity::inventory::{Column, Entity, InventoryDbRow, ItemStack, ItemType, Pocket};
 use sea_orm::{ConnectOptions, Database, DbBackend, EntityTrait, QueryOrder, Statement};
 use std::io::{BufRead, BufReader};
 
@@ -74,6 +74,9 @@ async fn split_live_flush_commits_or_rolls_back_as_a_unit() {
     let insert = row(2, vec![]);
     let mut invalid = row(3, vec![]);
     invalid.inventory_index = -1;
+    let mut snapshot = vec![update.clone(), insert.clone(), invalid.clone()];
+    assert!(write_changes(&db, &mut snapshot, cap).await.is_err());
+    assert_eq!(Entity::find().all(&db).await.unwrap(), [seed.clone()]);
     assert!(
         write_live(&db, vec![update.clone(), insert.clone(), invalid], cap)
             .await
@@ -167,7 +170,7 @@ async fn replay_snapshot_writes_on_postgres() {
     use futures::TryStreamExt;
     let mut stored = Entity::find()
         .order_by_asc(Column::EntityId)
-        .into_model::<crate::inventory::db_row::InventoryDbRow>()
+        .into_model::<InventoryDbRow>()
         .stream(&db)
         .await
         .unwrap();

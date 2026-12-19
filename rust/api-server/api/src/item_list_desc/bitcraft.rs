@@ -53,11 +53,13 @@ pub(crate) fn start_worker_item_list_desc(
                                 ).await {
                                     tracing::error!(%error, "Could not reconcile item_list_desc snapshot");
                                 }
+                                global_app_state.catalog.responses.invalidate_recipes();
                             }
                             SpacetimeUpdateMessages::Insert { new, .. } => {
                                 let model: ::entity::item_list_desc::Model = new.into();
 
                                 update_cache_if_changed(&global_app_state.item_list_desc, model.id, &model);
+                                global_app_state.catalog.responses.invalidate_recipes();
                                 if let Some(index) = messages_delete.iter().position(|value| *value == model.id) {
                                     messages_delete.remove(index);
                                 }
@@ -69,6 +71,7 @@ pub(crate) fn start_worker_item_list_desc(
                             SpacetimeUpdateMessages::Update { new, .. } => {
                                 let model: ::entity::item_list_desc::Model = new.into();
                                 update_cache_if_changed(&global_app_state.item_list_desc, model.id, &model);
+                                global_app_state.catalog.responses.invalidate_recipes();
 
                                 if let Some(index) = messages_delete.iter().position(|value| *value == model.id) {
                                     messages_delete.remove(index);
@@ -92,6 +95,7 @@ pub(crate) fn start_worker_item_list_desc(
                                 }
 
                                 global_app_state.item_list_desc.remove(&id);
+                                global_app_state.catalog.responses.invalidate_recipes();
                                 messages_delete.push(id);
                                 if messages_delete.len() >= batch_size {
                                     break;

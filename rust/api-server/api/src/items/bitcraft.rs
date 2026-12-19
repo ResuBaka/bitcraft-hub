@@ -1,8 +1,7 @@
 use crate::AppState;
+use crate::catalog::{Rows, reuse};
 use crate::websocket::batched_worker::BatchTimer;
-use crate::websocket::initial_sync::{
-    flush_before_snapshot, reconcile_cached, update_cache_if_changed,
-};
+use crate::websocket::initial_sync::{flush_before_snapshot, reconcile_global};
 use crate::websocket::worker_channel::UnboundedReceiver;
 use crate::websocket::{SpacetimeUpdateMessages, WorkerReceiveMetrics};
 use entity::item_desc;
@@ -57,28 +56,20 @@ pub(crate) fn start_worker_item_desc(
                                     tracing::error!(%error, "Could not flush item_desc before snapshot");
                                     continue;
                                 }
-                                if let Err(error) = reconcile_cached::<item_desc::Entity, _>(
+                                let current = global_app_state.catalog.snapshot();
+                                let mut next = Rows::with_capacity(data.len());
+                                match reconcile_global::<item_desc::Entity, _, _, _, _, _>(
                                     &global_app_state.conn, &on_conflict, batch_size,
                                     data.into_iter().map(Into::into), |model| model.id, filter,
-                                    &global_app_state.item_desc, sea_orm::Condition::all(), |_| true,
+                                    |model, _| { next.insert(model.id, reuse(&current.items, model.id, model)); },
                                 ).await {
-                                    tracing::error!(%error, "Could not reconcile item_desc snapshot");
+                                    Ok(()) => global_app_state.catalog.replace_items(next),
+                                    Err(error) => tracing::error!(%error, "Could not reconcile item_desc snapshot"),
                                 }
                             }
-                            SpacetimeUpdateMessages::Insert { new, .. } => {
+                            SpacetimeUpdateMessages::Insert { new, .. } | SpacetimeUpdateMessages::Update { new, .. } => {
                                 let model: ::entity::item_desc::Model = new.into();
-                                update_cache_if_changed(&global_app_state.item_desc, model.id, &model);
-                                if let Some(index) = messages_delete.iter().position(|value| *value == model.id) {
-                                    messages_delete.remove(index);
-                                }
-                                messages.push(model.into_active_model());
-                                if messages.len() >= batch_size {
-                                    break;
-                                }
-                            }
-                            SpacetimeUpdateMessages::Update { new, .. } => {
-                                let model: ::entity::item_desc::Model = new.into();
-                                update_cache_if_changed(&global_app_state.item_desc, model.id, &model);
+                                global_app_state.catalog.upsert_item(model.clone());
                                 if let Some(index) = messages_delete.iter().position(|value| *value == model.id) {
                                     messages_delete.remove(index);
                                 }
@@ -90,7 +81,7 @@ pub(crate) fn start_worker_item_desc(
                             SpacetimeUpdateMessages::Remove { delete,.. } => {
                                 let model: ::entity::item_desc::Model = delete.into();
                                 let id = model.id;
-                                global_app_state.item_desc.remove(&id);
+                                global_app_state.catalog.remove_item(id);
                                 if let Some(index) = messages.iter().position(|value| value.id.as_ref() == &model.id) {
                                     messages.remove(index);
                                 }
@@ -164,4 +155,61 @@ async fn insert_multiple_item_desc(
     }
 
     messages.clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use game_module::module_bindings::Rarity;
+    use sea_orm::{DbBackend, DbErr, MockDatabase};
+    use std::sync::Arc;
+
+    fn item(id: i32) -> ItemDesc {
+        ItemDesc {
+            id,
+            name: format!("item-{id}"),
+            description: String::new(),
+            volume: 1,
+            durability: 100,
+            convert_to_on_durability_zero: 0,
+            secondary_knowledge_id: 0,
+            model_asset_name: String::new(),
+            icon_asset_name: String::new(),
+            tier: 1,
+            tag: "tool".into(),
+            rarity: Rarity::Common,
+            compendium_entry: false,
+            item_list_id: 0,
+            cannot_list_on_marketplace: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn only_successful_full_snapshots_replace_the_catalog() {
+        let db = MockDatabase::new(DbBackend::Postgres)
+            .append_query_results([vec![], vec![item_desc::Model::from(item(1))], vec![]])
+            .append_query_errors([DbErr::Custom("failed snapshot upsert".into())])
+            .into_connection();
+        let (out, _) = tokio::sync::mpsc::unbounded_channel();
+        let state = AppState::new(db, out, Default::default());
+        state.catalog.upsert_item(item(1).into());
+        state.catalog.upsert_item(item(9).into());
+        let before = state.catalog.snapshot();
+        let (tx, rx) = crate::websocket::worker_channel::shutdown_channel(&state.shutdown);
+        start_worker_item_desc(state.clone(), rx, 100, Duration::from_secs(10));
+        for data in [vec![item(1), item(2)], vec![item(3)]] {
+            tx.send(SpacetimeUpdateMessages::Initial {
+                database_name: 7,
+                data,
+                batches: None,
+            })
+            .unwrap();
+        }
+        state.shutdown.drain().await;
+        let after = state.catalog.snapshot();
+        assert_eq!(after.items.len(), 2);
+        assert!(Arc::ptr_eq(&before.items[&1], &after.items[&1]));
+        assert_eq!(after.items[&2].name, "item-2");
+        assert!(before.items.contains_key(&9));
+    }
 }

@@ -7,10 +7,10 @@ use ts_rs::TS;
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize, TS)]
 #[ts(export)]
 pub(crate) struct LeaderboardTool {
-    item_id: i32,
-    name: String,
-    icon_asset_name: String,
-    rarity: entity::shared::JsonRarity,
+    pub(crate) item_id: i32,
+    pub(crate) name: String,
+    pub(crate) icon_asset_name: String,
+    pub(crate) rarity: entity::shared::JsonRarity,
 }
 
 #[derive(FromQueryResult)]
@@ -47,8 +47,9 @@ pub(super) async fn equipped_tools(
          WHERE i.pockets -> slot -> 'contents' ->> 'item_type' = 'Item'",
         [players.into(), skills.into(), pockets.into()],
     )).all(&state.conn).await?;
+    let descriptions = state.catalog.snapshot();
     Ok(items.into_iter().filter_map(|row| {
-        let item = state.item_desc.get(&row.item_id)?;
+        let item = descriptions.items.get(&row.item_id)?;
         Some(((row.player_id, row.skill_id), LeaderboardTool {
             item_id: row.item_id,
             name: item.name.clone(),

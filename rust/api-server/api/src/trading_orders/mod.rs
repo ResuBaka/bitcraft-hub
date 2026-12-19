@@ -1,13 +1,18 @@
 pub(crate) mod bitcraft;
+mod cache;
+#[cfg(test)]
+mod tests;
+
+pub(crate) use cache::{TradeOrder, TradeOrderCache};
 
 use crate::inventory::resolve_contents;
 use crate::{AppRouter, AppState};
 use axum::Router;
 use axum::extract::State;
 use axum::http::StatusCode;
-use entity::inventory::ExpendedRefrence;
+use entity::inventory::{ExpendedRefrence, ItemStack};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::sync::Arc;
 use ts_rs::TS;
 
 pub(crate) fn get_routes() -> AppRouter {
@@ -22,55 +27,43 @@ async fn get_trade_orders(
 ) -> Result<axum_codec::Codec<TradeOrdersResponse>, (StatusCode, &'static str)> {
     // Resolve item/cargo caches after the scan, outside the order-map locks.
     let mut orders = Vec::new();
-    let mut seen = HashSet::new();
-    state
+    let total = state
         .trade_order_state
-        .iter_async(|key, order| {
-            if seen.insert(*key) && order.traveler_trade_order_id.is_none() {
-                orders.push(order.clone());
-            }
-            true
-        })
+        .scan(|id, order| orders.push((id, Arc::clone(order))))
         .await;
+    let descriptions = state.catalog.snapshot();
+    let resolve = |stack: &ItemStack| {
+        resolve_contents(stack, &descriptions).ok_or((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Item or cargo descriptions are not available yet",
+        ))
+    };
     Ok(axum_codec::Codec(TradeOrdersResponse {
         trade_orders: orders
             .into_iter()
-            .map(|trade_order| {
+            .map(|(entity_id, order)| {
                 Ok::<_, (StatusCode, &'static str)>(TradeOrdersWithExpendedRefrence {
-                    entity_id: trade_order.entity_id,
-                    remaining_stock: trade_order.remaining_stock,
-                    offer_items: trade_order
+                    entity_id,
+                    remaining_stock: order.remaining_stock,
+                    offer_items: order
                         .offer_items
                         .iter()
-                        .map(|offer_items| {
-                            let a = Some(offer_items.clone());
-                            resolve_contents(&a, &state.item_desc, &state.cargo_desc).ok_or((
-                                StatusCode::SERVICE_UNAVAILABLE,
-                                "Item or cargo descriptions are not available yet",
-                            ))
-                        })
+                        .map(resolve)
                         .collect::<Result<_, _>>()?,
-                    offer_cargo_id: trade_order.offer_cargo_id.clone(),
-                    required_items: trade_order
+                    offer_cargo_id: order.offer_cargo_id.to_vec(),
+                    required_items: order
                         .required_items
                         .iter()
-                        .map(|required_items| {
-                            let a = Some(required_items.clone());
-                            resolve_contents(&a, &state.item_desc, &state.cargo_desc).ok_or((
-                                StatusCode::SERVICE_UNAVAILABLE,
-                                "Item or cargo descriptions are not available yet",
-                            ))
-                        })
+                        .map(resolve)
                         .collect::<Result<_, _>>()?,
-                    required_cargo_id: trade_order.required_cargo_id.clone(),
-                    region: trade_order.region,
-                    shop_entity_id: trade_order.shop_entity_id,
-                    traveler_trade_order_id: trade_order.traveler_trade_order_id,
+                    required_cargo_id: order.required_cargo_id.to_vec(),
+                    region: order.region,
+                    shop_entity_id: order.shop_entity_id,
+                    traveler_trade_order_id: None,
                 })
             })
             .collect::<Result<_, _>>()?,
-        // Keep the total inclusive of traveler orders without a second SCC scan.
-        total: seen.len() as u64,
+        total,
         page: 1,
         per_page: 50,
     }))

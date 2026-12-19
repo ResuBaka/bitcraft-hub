@@ -1,36 +1,33 @@
 pub(crate) mod bitcraft;
+#[cfg(test)]
+mod building_tier_tests;
 mod cached_claim_worker;
 pub(crate) mod claim_local_state;
 pub(crate) mod claim_location;
 pub(crate) mod claim_member_state;
 pub(crate) mod claim_state;
+mod detail_inventory;
 pub(crate) mod events;
 mod map;
 mod map_buildings;
 pub(crate) mod map_details;
 pub(crate) mod member_cache;
 
-use crate::inventory::{InventoryChangesParams, resolve_contents, resolve_pocket};
+use crate::inventory::InventoryChangesParams;
 use crate::{AppRouter, AppState};
 use axum::Router;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use entity::inventory::{ExpendedRefrence, ItemExpended, ItemType, ResolvedInventory};
+use entity::inventory::{ItemExpended, ItemType, ResolvedInventory};
 use entity::shared::location::Location;
-use entity::{
-    building_state, cargo_desc, claim_tech_desc, inventory, inventory_changelog, item_desc,
-    player_state,
-};
-use tracing::error;
+use entity::{building_state, claim_tech_desc, inventory_changelog};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use serde::{Deserialize, Serialize};
 use service::Query as QueryCore;
-use std::cmp::Ordering;
 use crate::skill_descriptions::skill_sort_key;
 use indexmap::IndexMap;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
-use tokio::task::JoinHandle;
+use tracing::error;
 use ts_rs::TS;
 
 fn starter_claim_tier(upgrades: &[claim_tech_desc::Model]) -> i32 {
@@ -47,85 +44,193 @@ fn is_claim_tier_upgrade(tech_type: &claim_tech_desc::ClaimTechType) -> bool {
 }
 
 fn claim_progression(upgrades: &[claim_tech_desc::Model], learned: &[i32], building_tiers: &HashSet<i32>) -> (i32, i32) {
-    use claim_tech_desc::ClaimTechType;
-    let starter_tier = starter_claim_tier(upgrades);
+    learned_progression(
+        starter_claim_tier(upgrades),
+        upgrades.iter().filter(|upgrade| learned.contains(&upgrade.id)),
+        building_tiers,
+    )
+}
 
-    let learned_upgrades = upgrades
-        .iter()
-        .filter(|upgrade| {
-            is_claim_tier_upgrade(&upgrade.tech_type) && learned.contains(&upgrade.id)
-        });
-    let tier = learned_upgrades.clone().map(|upgrade| upgrade.tier).max().unwrap_or(starter_tier);
-    // Even ranks are Townships; the preceding odd rank is the same-tier Homestead.
-    let rank = learned_upgrades
-        .filter(|upgrade| building_tiers.contains(&upgrade.tier))
-        .map(|upgrade| {
-            upgrade.tier * 2 - i32::from(upgrade.tech_type == ClaimTechType::Homestead)
-        })
-        .max()
-        .unwrap_or(starter_tier * 2);
-    (tier, rank)
+fn learned_progression<'a>(
+    starter: i32,
+    learned: impl Iterator<Item = &'a claim_tech_desc::Model>,
+    building_tiers: &HashSet<i32>,
+) -> (i32, i32) {
+    use claim_tech_desc::ClaimTechType;
+    let mut tier = None;
+    let mut rank = None;
+    for tech in learned.filter(|tech| is_claim_tier_upgrade(&tech.tech_type)) {
+        tier = tier.max(Some(tech.tier));
+        if building_tiers.contains(&tech.tier) {
+            // Even ranks are Townships; the preceding odd rank is the same-tier Homestead.
+            rank = rank.max(Some(tech.tier * 2 - i32::from(tech.tech_type == ClaimTechType::Homestead)));
+        }
+    }
+    (tier.unwrap_or(starter), rank.unwrap_or(starter * 2))
+}
+
+#[derive(sea_orm::FromQueryResult)]
+struct BuildingTierRow {
+    id: i64,
+    functions: Vec<entity::building_desc::Function>,
+    name: String,
+    icon_asset_name: String,
+}
+
+type BuildingCounts = HashMap<i64, HashMap<i64, u32>>;
+
+async fn building_counts(
+    conn: &sea_orm::DatabaseConnection,
+    claims: &[i64],
+) -> Result<BuildingCounts, sea_orm::DbErr> {
+    use building_state::Column::{BuildingDescriptionId, ClaimEntityId, EntityId};
+    use sea_orm::QuerySelect;
+    let mut counts = BuildingCounts::new();
+    if claims.is_empty() {
+        return Ok(counts);
+    }
+    let rows = building_state::Entity::find()
+        .select_only()
+        .columns([BuildingDescriptionId, ClaimEntityId])
+        .column_as(EntityId.count(), "building_count")
+        .filter(ClaimEntityId.is_in(claims.iter().copied()))
+        .group_by(BuildingDescriptionId)
+        .group_by(ClaimEntityId)
+        .into_tuple::<(i32, i64, i64)>()
+        .all(conn)
+        .await?;
+    for (desc, claim, count) in rows {
+        counts.entry(i64::from(desc)).or_default().insert(claim, count as u32);
+    }
+    Ok(counts)
 }
 
 async fn building_tiers_by_claim(
-    conn: &sea_orm::DatabaseConnection,
+    state: &AppState,
     buildings: &[building_state::Model],
+    include_stations: bool,
 ) -> Result<(HashMap<i64, HashSet<i32>>, HashMap<i64, Vec<ClaimStation>>), sea_orm::DbErr> {
-    let ids: HashSet<i64> = buildings.iter().map(|building| building.building_description_id as i64).collect();
-    let descs = entity::building_desc::Entity::find()
-        .filter(entity::building_desc::Column::Id.is_in(ids))
-        .all(conn)
-        .await?
-        .into_iter()
-        .map(|desc| (desc.id, desc))
-        .collect::<HashMap<_, _>>();
+    // The detail response also needs the individual buildings.
+    let mut counts = BuildingCounts::new();
+    for building in buildings {
+        let claims = counts
+            .entry(i64::from(building.building_description_id))
+            .or_default();
+        *claims.entry(building.claim_entity_id).or_default() += 1;
+    }
+    resolve_building_counts(state, counts, include_stations).await
+}
+
+async fn resolve_building_counts(
+    state: &AppState,
+    counts: BuildingCounts,
+    include_stations: bool,
+) -> Result<(HashMap<i64, HashSet<i32>>, HashMap<i64, Vec<ClaimStation>>), sea_orm::DbErr> {
+    use entity::building_desc::{Column, Entity, Function};
+    use sea_orm::QuerySelect;
+
     let mut tiers: HashMap<i64, HashSet<i32>> = HashMap::new();
     let mut stations: HashMap<i64, HashMap<(i32, bool), ClaimStation>> = HashMap::new();
-    for building in buildings {
-        if let Some(desc) = descs.get(&(building.building_description_id as i64)) {
-            tiers.entry(building.claim_entity_id).or_default()
-                .extend(desc.functions.iter().map(|function| function.level));
-            let mut seen = HashSet::new();
-            for function in &desc.functions {
-                for passive in [false, true] {
-                    let has_slots = if passive {
-                        function.refining_slots > 0 || function.refining_cargo_slots > 0
-                    } else {
-                        function.crafting_slots > 0
-                    };
-                    let key = (function.function_type, passive);
-                    if has_slots && seen.insert(key) {
-                        add_station(stations.entry(building.claim_entity_id).or_default(), ClaimStation {
-                            id: desc.id,
+    let mut seen = HashSet::new();
+    let mut record = |id: i64, functions: &[Function], name: &str, icon: &str| {
+        let claims = &counts[&id];
+        for &claim_id in claims.keys() {
+            tiers
+                .entry(claim_id)
+                .or_default()
+                .extend(functions.iter().map(|f| f.level));
+        }
+        if !include_stations {
+            return;
+        }
+
+        seen.clear();
+        for function in functions {
+            for passive in [false, true] {
+                let has_slots = if passive {
+                    function.refining_slots > 0 || function.refining_cargo_slots > 0
+                } else {
+                    function.crafting_slots > 0
+                };
+                if !has_slots || !seen.insert((function.function_type, passive)) {
+                    continue;
+                }
+                for (&claim_id, &count) in claims {
+                    add_station(
+                        stations.entry(claim_id).or_default(),
+                        ClaimStation {
+                            id,
                             function_type: function.function_type,
                             tier: function.level,
-                            name: desc.name.clone(),
-                            icon_asset_name: desc.icon_asset_name.clone(),
+                            name: name.to_owned(),
+                            icon_asset_name: icon.to_owned(),
                             crafting: !passive,
                             passive,
-                            count: 1,
-                        });
-                    }
+                            count,
+                        },
+                    );
                 }
             }
         }
+    };
+
+    let mut missing = Vec::new();
+    for &id in counts.keys() {
+        if let Some(desc) = state.building_desc.get(&id) {
+            record(id, &desc.functions, &desc.name, &desc.icon_asset_name);
+        } else {
+            missing.push(id);
+        }
     }
-    let stations = stations.into_iter().map(|(claim_id, stations)| {
-        let mut stations: Vec<_> = stations.into_values().collect();
-        stations.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
-        (claim_id, stations)
-    }).collect();
+    if !missing.is_empty() {
+        // Live updates and removals can precede their DB flush. Never publish fallback
+        // rows to the cache, and prefer any descriptor received while we were waiting.
+        let rows = Entity::find()
+            .select_only()
+            .columns([
+                Column::Id,
+                Column::Functions,
+                Column::Name,
+                Column::IconAssetName,
+            ])
+            .filter(Column::Id.is_in(missing.iter().copied()))
+            .into_model::<BuildingTierRow>()
+            .all(&state.conn)
+            .await?
+            .into_iter()
+            .map(|row| (row.id, row))
+            .collect::<HashMap<_, _>>();
+        for id in missing {
+            if let Some(desc) = state.building_desc.get(&id) {
+                record(id, &desc.functions, &desc.name, &desc.icon_asset_name);
+            } else if let Some(row) = rows.get(&id) {
+                record(id, &row.functions, &row.name, &row.icon_asset_name);
+            }
+        }
+    }
+    let stations = stations
+        .into_iter()
+        .map(|(claim_id, stations)| {
+            let mut stations: Vec<_> = stations.into_values().collect();
+            stations.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+            (claim_id, stations)
+        })
+        .collect();
     Ok((tiers, stations))
 }
 
 fn add_station(stations: &mut HashMap<(i32, bool), ClaimStation>, candidate: ClaimStation) {
     let key = (candidate.function_type, candidate.passive);
     match stations.entry(key) {
-        std::collections::hash_map::Entry::Vacant(entry) => { entry.insert(candidate); }
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            entry.insert(candidate);
+        }
         std::collections::hash_map::Entry::Occupied(mut entry) => {
             let current = entry.get_mut();
-            let count = current.count + 1;
-            if candidate.tier > current.tier || (candidate.tier == current.tier && candidate.id < current.id) {
+            let count = current.count + candidate.count;
+            if candidate.tier > current.tier
+                || (candidate.tier == current.tier && candidate.id < current.id)
+            {
                 *current = candidate;
             }
             current.count = count;
@@ -527,17 +632,6 @@ pub(crate) async fn get_claim_auction_listings(
     }))
 }
 
-struct InventoryJobResult {
-    key: String,
-    inventorys: Vec<ExpendedRefrence>,
-    locations: Vec<InventoryItemLocation>,
-    tool_inventorys: Option<Vec<ExpendedRefrence>>,
-    tool_locations: Option<Vec<InventoryItemLocation>>,
-}
-
-type FlatInventoryTasks = Vec<JoinHandle<anyhow::Result<InventoryJobResult>>>;
-type FlatTravelerTasks = Vec<JoinHandle<anyhow::Result<(String, HashMap<i32, Vec<i64>>)>>>;
-
 // Both Bank and Regional Bank use this building function.
 const BANK_FUNCTION_TYPE: i32 = 622_192_982;
 const SETTLEMENT_STASH_FUNCTION_TYPE: i32 = 1_721_785_854;
@@ -662,14 +756,9 @@ pub(crate) async fn get_claim(
         }
     };
 
-    let claim_tech_states =
-        QueryCore::find_claim_tech_state_by_ids(&state.conn, vec![claim.entity_id])
-            .await
-            .expect("Cannot find claim tech states");
-
-    let claim_tech_state = claim_tech_states
-        .iter()
-        .find(|state| state.entity_id == claim.entity_id);
+    let claim_tech_state = QueryCore::find_claim_tech_state_by_id(&state.conn, claim.entity_id)
+        .await
+        .expect("Cannot find claim tech state");
 
     let claim_local_state = state
         .claim_local_state
@@ -686,7 +775,7 @@ pub(crate) async fn get_claim(
                 .collect()
         });
 
-    let currently_known_player_username_state = ::entity::player_username_state::Entity::find()
+    let mut currently_known_player_username_state = ::entity::player_username_state::Entity::find()
         .filter(::entity::player_username_state::Column::EntityId.is_in(player_ids))
         .all(&state.conn)
         .await
@@ -704,9 +793,8 @@ pub(crate) async fn get_claim(
                 .map(|member| ClaimDescriptionStateMember {
                     entity_id: member.player_entity_id,
                     user_name: currently_known_player_username_state
-                        .get(&member.player_entity_id)
-                        .unwrap_or(&member.user_name.clone())
-                        .clone(),
+                        .remove(&member.player_entity_id)
+                        .unwrap_or_else(|| member.user_name.clone()),
                     inventory_permission: member.inventory_permission,
                     build_permission: member.build_permission,
                     officer_permission: member.officer_permission,
@@ -763,7 +851,8 @@ pub(crate) async fn get_claim(
     let building_states = QueryCore::find_building_state_by_claim_id(&state.conn, claim.entity_id)
         .await
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Cannot load claim buildings"))?;
-    let (building_tiers, _) = building_tiers_by_claim(&state.conn, &building_states)
+    // Only the list response includes stations; detail needs the tiers for rank.
+    let (building_tiers, _) = building_tiers_by_claim(&state, &building_states, false)
         .await
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Cannot load building descriptions"))?;
     let empty_tiers = HashSet::new();
@@ -786,8 +875,8 @@ pub(crate) async fn get_claim(
             } else {
                 None
             };
-            claim.running_upgrade_started = Some(claim_tech_state.start_timestamp.clone());
-            learned_upgrades = claim_tech_state.learned.clone();
+            claim.running_upgrade_started = Some(claim_tech_state.start_timestamp);
+            learned_upgrades = claim_tech_state.learned;
             let (tier, rank) = claim_progression(&claim.upgrades, &learned_upgrades, claim_building_tiers);
             claim.tier = Some(tier);
             claim.rank = rank;
@@ -825,10 +914,17 @@ pub(crate) async fn get_claim(
             .collect(),
     };
     skills.sort_by(|(a_id, a), (b_id, b)| (skill_sort_key(a), a_id).cmp(&(skill_sort_key(b), b_id)));
+    let roster = state.ranking_system.global_leaderboard
+        .lookup_players(claim.members.iter().map(|member| member.entity_id));
+    let mut scores = Vec::with_capacity(roster.len());
+    for member in &mut claim.members {
+        member.skills_ranks.get_or_insert_with(IndexMap::new).reserve(skills.len());
+    }
     for (skill_id, skill_name) in skills {
         if let Some(a) = state.ranking_system.skill_leaderboard(skill_id) {
-            for member in claim.members.iter_mut() {
-                let xp = if let Some(xp) = a.get_value(&member.entity_id) {
+            a.read_scores(&roster, &mut scores);
+            for (member, &score) in claim.members.iter_mut().zip(&scores) {
+                let xp = if let Some(xp) = score {
                     xp
                 } else {
                     tracing::warn!(
@@ -846,100 +942,6 @@ pub(crate) async fn get_claim(
             continue;
         };
     }
-    for member in &mut claim.members {
-        let inventory = QueryCore::find_inventory_by_owner_entity_ids_and_index(
-            &state.conn,
-            vec![member.entity_id],
-            1,
-        )
-        .await
-        .map_err(|e| {
-            error!("Error: {e:?}");
-            (StatusCode::INTERNAL_SERVER_ERROR, "Unexpected error")
-        })?;
-        let mut pockets = vec![];
-        if let Some(inventory) = inventory.first() {
-            for pocket in &inventory.pockets {
-                pockets.push(resolve_pocket(pocket, &state.item_desc, &state.cargo_desc));
-            }
-            member.inventory = Some(inventory::ResolvedInventory {
-                entity_id: inventory.entity_id,
-                region: inventory.region,
-                pockets,
-                inventory_index: inventory.inventory_index,
-                cargo_index: inventory.cargo_index,
-                owner_entity_id: inventory.owner_entity_id,
-                player_owner_entity_id: inventory.player_owner_entity_id,
-                nickname: None,
-                claim: None,
-            });
-        }
-    }
-
-    let building_inventories_ids = building_states
-        .iter()
-        .filter(|building| {
-            state
-                .building_desc
-                .get(&(building.building_description_id as i64))
-                .is_none_or(|desc| {
-                    !is_excluded_building_inventory(
-                        desc.functions.iter().map(|function| function.function_type),
-                    )
-                })
-        })
-        .map(|building| building.entity_id)
-        .collect();
-
-    let player_inventories_ids = claim
-        .members
-        .iter()
-        .map(|member| member.entity_id)
-        .collect::<Vec<_>>();
-
-    let current_players = player_inventories_ids
-        .iter()
-        .filter_map(|player_id| {
-            state
-                .player_state
-                .get(player_id)
-                .map(|player| player.value().clone())
-        })
-        .collect::<Vec<entity::player_state::Model>>();
-
-    let total_time_signed_in = current_players
-        .iter()
-        .map(|player| player.time_signed_in as u64)
-        .sum();
-
-    let offline_players = current_players
-        .clone()
-        .into_iter()
-        .filter(|player| !player.signed_in)
-        .collect::<Vec<player_state::Model>>();
-    let online_players = current_players
-        .into_iter()
-        .filter(|player| player.signed_in)
-        .collect::<Vec<player_state::Model>>();
-
-    for player in &online_players {
-        if let Some(player_online) = claim
-            .members
-            .iter_mut()
-            .find(|player_online| player_online.entity_id == player.entity_id)
-        {
-            player_online.online_state = OnlineState::Online;
-        }
-    }
-
-    let player_online_ids: Vec<i64> = online_players
-        .iter()
-        .map(|player| player.entity_id)
-        .collect();
-    let player_offline_ids: Vec<i64> = offline_players
-        .iter()
-        .map(|player| player.entity_id)
-        .collect();
 
     let mut claim = ClaimDescriptionStateWithInventoryAndPlayTime {
         entity_id: claim.entity_id,
@@ -972,273 +974,12 @@ pub(crate) async fn get_claim(
         tool_inventory_locations: HashMap::new(),
         traveler_tasks: HashMap::new(),
         traveler_player_tasks: HashMap::new(),
-        time_signed_in: total_time_signed_in,
+        time_signed_in: 0,
         building_states,
     };
 
-    let mut jobs: FlatInventoryTasks = vec![];
-    let mut traveler_task_jobs: FlatTravelerTasks = vec![];
-    let member_names: HashMap<i64, String> = claim
-        .members
-        .values()
-        .map(|member| (member.entity_id, member.user_name.clone()))
-        .collect();
-    let building_desc_map: HashMap<i64, i32> = claim
-        .building_states
-        .iter()
-        .map(|building| (building.entity_id, building.building_description_id))
-        .collect();
-    let building_names: HashMap<i64, String> = claim
-        .building_states
-        .iter()
-        .filter_map(|building| {
-            if let Some(nickname) = state.building_nickname_state.get(&building.entity_id) {
-                return Some((building.entity_id, nickname.nickname.clone()));
-            }
-            let desc_id = building_desc_map.get(&building.entity_id)?;
-            let desc = state.building_desc.get(&(*desc_id as i64))?;
-            Some((building.entity_id, desc.name.clone()))
-        })
-        .collect();
-
-    let conn: sea_orm::DatabaseConnection = state.conn.clone();
-    let tmp_item_desc = state.item_desc.clone();
-    let tmp_cargo_desc = state.cargo_desc.clone();
-    let player_offline_ids_local = player_offline_ids.clone();
-    let member_names_local = member_names.clone();
-    let building_desc_map_local = building_desc_map.clone();
-    let building_names_local = building_names.clone();
-    jobs.push(tokio::spawn(async move {
-        let offline_players_inventories =
-            QueryCore::get_inventorys_by_owner_entity_ids(&conn, player_offline_ids_local).await?;
-        let (offline_players_inventories, offline_players_tool_inventories) =
-            split_tool_inventories(offline_players_inventories);
-        let inventory_locations = get_inventory_locations(
-            offline_players_inventories.clone(),
-            &tmp_item_desc,
-            &tmp_cargo_desc,
-            &member_names_local,
-            &building_desc_map_local,
-            &building_names_local,
-        );
-        let mut merged_offline_players_inventories =
-            get_merged_inventories(offline_players_inventories, &tmp_item_desc, &tmp_cargo_desc);
-        merged_offline_players_inventories.sort_by(inventory_sort_by);
-
-        let tool_locations = get_inventory_locations(
-            offline_players_tool_inventories.clone(),
-            &tmp_item_desc,
-            &tmp_cargo_desc,
-            &member_names_local,
-            &building_desc_map_local,
-            &building_names_local,
-        );
-        let mut merged_offline_players_tool_inventories = get_merged_inventories(
-            offline_players_tool_inventories,
-            &tmp_item_desc,
-            &tmp_cargo_desc,
-        );
-        merged_offline_players_tool_inventories.sort_by(inventory_sort_by);
-
-        Ok(InventoryJobResult {
-            key: "players_offline".to_string(),
-            inventorys: merged_offline_players_inventories,
-            locations: inventory_locations,
-            tool_inventorys: Some(merged_offline_players_tool_inventories),
-            tool_locations: Some(tool_locations),
-        })
-    }));
-
-    let conn: sea_orm::DatabaseConnection = state.conn.clone();
-    traveler_task_jobs.push(tokio::spawn(async move {
-        let offline_traveler_tasks =
-            QueryCore::get_traveler_task_state_by_player_entity_ids(&conn, player_offline_ids)
-                .await?;
-
-        let mut traveler_tasks = HashMap::new();
-        for task in offline_traveler_tasks {
-            let tasks = traveler_tasks.entry(task.task_id).or_insert_with(Vec::new);
-            if !task.completed {
-                tasks.push(task.player_entity_id);
-            }
-        }
-        Ok(("players_offline".to_string(), traveler_tasks))
-    }));
-
-    let conn = state.conn.clone();
-    let tmp_item_desc = state.item_desc.clone();
-    let tmp_cargo_desc = state.cargo_desc.clone();
-    let member_names_local = member_names.clone();
-    let building_desc_map_local = building_desc_map.clone();
-    let building_names_local = building_names.clone();
-    jobs.push(tokio::spawn(async move {
-        let claim_inventories =
-            QueryCore::get_inventorys_by_owner_entity_ids(&conn, building_inventories_ids).await?;
-        let inventory_locations = get_inventory_locations(
-            claim_inventories.clone(),
-            &tmp_item_desc,
-            &tmp_cargo_desc,
-            &member_names_local,
-            &building_desc_map_local,
-            &building_names_local,
-        );
-        let mut merged_claim_inventories =
-            get_merged_inventories(claim_inventories, &tmp_item_desc, &tmp_cargo_desc);
-        merged_claim_inventories.sort_by(inventory_sort_by);
-
-        Ok(InventoryJobResult {
-            key: "buildings".to_string(),
-            inventorys: merged_claim_inventories,
-            locations: inventory_locations,
-            tool_inventorys: None,
-            tool_locations: None,
-        })
-    }));
-
-    let conn = state.conn.clone();
-    let tmp_item_desc = state.item_desc.clone();
-    let tmp_cargo_desc = state.cargo_desc.clone();
-    let player_online_ids_local = player_online_ids.clone();
-    let member_names_local = member_names.clone();
-    let building_desc_map_local = building_desc_map.clone();
-    let building_names_local = building_names.clone();
-    jobs.push(tokio::spawn(async move {
-        let online_players_inventories =
-            QueryCore::get_inventorys_by_owner_entity_ids(&conn, player_online_ids_local).await?;
-        let (online_players_inventories, online_players_tool_inventories) =
-            split_tool_inventories(online_players_inventories);
-        let inventory_locations = get_inventory_locations(
-            online_players_inventories.clone(),
-            &tmp_item_desc,
-            &tmp_cargo_desc,
-            &member_names_local,
-            &building_desc_map_local,
-            &building_names_local,
-        );
-        let mut merged_online_players_inventories =
-            get_merged_inventories(online_players_inventories, &tmp_item_desc, &tmp_cargo_desc);
-        merged_online_players_inventories.sort_by(inventory_sort_by);
-
-        let tool_locations = get_inventory_locations(
-            online_players_tool_inventories.clone(),
-            &tmp_item_desc,
-            &tmp_cargo_desc,
-            &member_names_local,
-            &building_desc_map_local,
-            &building_names_local,
-        );
-        let mut merged_online_players_tool_inventories = get_merged_inventories(
-            online_players_tool_inventories,
-            &tmp_item_desc,
-            &tmp_cargo_desc,
-        );
-        merged_online_players_tool_inventories.sort_by(inventory_sort_by);
-
-        Ok(InventoryJobResult {
-            key: "players".to_string(),
-            inventorys: merged_online_players_inventories,
-            locations: inventory_locations,
-            tool_inventorys: Some(merged_online_players_tool_inventories),
-            tool_locations: Some(tool_locations),
-        })
-    }));
-
-    let conn: sea_orm::DatabaseConnection = state.conn.clone();
-    traveler_task_jobs.push(tokio::spawn(async move {
-        let offline_traveler_tasks =
-            QueryCore::get_traveler_task_state_by_player_entity_ids(&conn, player_online_ids)
-                .await?;
-
-        let mut traveler_tasks = HashMap::new();
-        for task in offline_traveler_tasks {
-            let tasks = traveler_tasks.entry(task.task_id).or_insert_with(Vec::new);
-            if !task.completed {
-                tasks.push(task.player_entity_id);
-            }
-        }
-        Ok(("players".to_string(), traveler_tasks))
-    }));
-
-    let finished_jobs = futures::future::join_all(jobs).await;
-
-    for finished_job in finished_jobs {
-        if let Err(err) = finished_job {
-            error!("Error: {err:?}");
-            continue;
-        }
-
-        let job = finished_job.unwrap();
-
-        if let Ok(job) = job {
-            claim
-                .inventorys
-                .insert(job.key.parse().unwrap(), job.inventorys);
-            claim
-                .inventory_locations
-                .insert(job.key.parse().unwrap(), job.locations);
-            if let (Some(tool_inventorys), Some(tool_locations)) =
-                (job.tool_inventorys, job.tool_locations)
-            {
-                claim
-                    .tool_inventorys
-                    .insert(job.key.parse().unwrap(), tool_inventorys);
-                claim
-                    .tool_inventory_locations
-                    .insert(job.key.parse().unwrap(), tool_locations);
-            }
-        }
-    }
-
-    let finished_jobs = futures::future::join_all(traveler_task_jobs).await;
-
-    for finished_job in finished_jobs {
-        if let Err(err) = finished_job {
-            error!("Error: {err:?}");
-            continue;
-        }
-
-        let job = finished_job.unwrap();
-
-        if let Ok((key, value)) = job {
-            claim.traveler_tasks.insert(key.parse().unwrap(), value);
-        }
-    }
-
+    detail_inventory::populate(&state, &mut claim).await?;
     Ok(axum_codec::Codec(claim))
-}
-
-fn inventory_sort_by(a: &ExpendedRefrence, b: &ExpendedRefrence) -> Ordering {
-    let (b_tier, a_tier) = match (b.item.clone(), a.item.clone()) {
-        (ItemExpended::Cargo(cargo_b), ItemExpended::Item(cargo_a)) => (cargo_b.tier, cargo_a.tier),
-        (ItemExpended::Item(item_b), ItemExpended::Cargo(item_a)) => (item_b.tier, item_a.tier),
-        (ItemExpended::Item(item_b), ItemExpended::Item(item_a)) => (item_b.tier, item_a.tier),
-        (ItemExpended::Cargo(cargo_b), ItemExpended::Cargo(cargo_a)) => {
-            (cargo_b.tier, cargo_a.tier)
-        }
-    };
-
-    if b_tier == a_tier {
-        b.quantity.cmp(&a.quantity)
-    } else {
-        b_tier.cmp(&a_tier)
-    }
-}
-
-fn split_tool_inventories(
-    inventorys: Vec<inventory::Model>,
-) -> (Vec<inventory::Model>, Vec<inventory::Model>) {
-    let mut standard_inventories = Vec::new();
-    let mut tool_inventories = Vec::new();
-
-    for inventory in inventorys {
-        if inventory.inventory_index == 1 {
-            tool_inventories.push(inventory);
-        } else {
-            standard_inventories.push(inventory);
-        }
-    }
-
-    (standard_inventories, tool_inventories)
 }
 
 #[derive(Deserialize)]
@@ -1269,21 +1010,22 @@ pub(crate) async fn list_claims(
     .await
     .expect("Cannot find posts in page");
 
-    let claim_tech_states = QueryCore::find_claim_tech_state_by_ids(
-        &state.conn,
-        claims.iter().map(|claim| claim.entity_id).collect(),
-    )
-    .await
-    .expect("Cannot find claim tech states");
+    let ids: Vec<_> = claims.iter().map(|claim| claim.entity_id).collect();
+    let claim_tech_states: HashMap<_, _> = QueryCore::find_claim_tech_state_by_ids(&state.conn, ids.clone())
+        .await
+        .expect("Cannot find claim tech states")
+        .into_iter()
+        .map(|tech| (tech.entity_id, tech))
+        .collect();
     let claim_tech_descs = QueryCore::all_claim_tech_desc(&state.conn)
         .await
         .expect("Cannot find claim tech descs");
-    let buildings = building_state::Entity::find()
-        .filter(building_state::Column::ClaimEntityId.is_in(claims.iter().map(|claim| claim.entity_id)))
-        .all(&state.conn)
+    let starter = starter_claim_tier(&claim_tech_descs);
+    let by_id: HashMap<_, _> = claim_tech_descs.iter().map(|tech| (tech.id, tech)).collect();
+    let counts = building_counts(&state.conn, &ids)
         .await
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Cannot load claim buildings"))?;
-    let (building_tiers, stations_by_claim) = building_tiers_by_claim(&state.conn, &buildings)
+    let (building_tiers, mut stations_by_claim) = resolve_building_counts(&state, counts, true)
         .await
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Cannot load building descriptions"))?;
     let empty_tiers = HashSet::new();
@@ -1291,9 +1033,7 @@ pub(crate) async fn list_claims(
     let claims = claims
         .into_iter()
         .map(|claim_description| {
-            let claim_tech_state = claim_tech_states
-                .iter()
-                .find(|state| state.entity_id == claim_description.entity_id);
+            let claim_tech_state = claim_tech_states.get(&claim_description.entity_id);
 
             let claim_local_state = state
                 .claim_local_state
@@ -1338,7 +1078,7 @@ pub(crate) async fn list_claims(
                 running_upgrade_started: None,
                 tier: None,
                 rank: 4,
-                stations: stations_by_claim.get(&claim_description.entity_id).cloned().unwrap_or_default(),
+                stations: stations_by_claim.remove(&claim_description.entity_id).unwrap_or_default(),
                 upgrades: vec![],
                 xp_gained_since_last_coin_minting: 0,
             };
@@ -1370,22 +1110,24 @@ pub(crate) async fn list_claims(
                     } else {
                         None
                     };
-                    let learned: Vec<i32> = claim_tech_state.learned.clone();
-                    claim_description.upgrades = learned
+                    claim_description.upgrades = claim_tech_state.learned
                         .iter()
-                        .filter_map(|id| claim_tech_descs.iter().find(|desc| desc.id == (*id)))
+                        .filter_map(|id| by_id.get(id).copied())
                         .cloned()
                         .collect::<Vec<claim_tech_desc::Model>>();
-                    let (tier, rank) = claim_progression(&claim_tech_descs, &learned, building_tiers.get(&claim_description.entity_id).unwrap_or(&empty_tiers));
+                    let (tier, rank) = learned_progression(
+                        starter,
+                        claim_description.upgrades.iter(),
+                        building_tiers.get(&claim_description.entity_id).unwrap_or(&empty_tiers),
+                    );
                     claim_description.tier = Some(tier);
                     claim_description.rank = rank;
                 }
                 None => {
                     claim_description.running_upgrade = None;
                     claim_description.upgrades = vec![];
-                    let (tier, rank) = claim_progression(&claim_tech_descs, &[], building_tiers.get(&claim_description.entity_id).unwrap_or(&empty_tiers));
-                    claim_description.tier = Some(tier);
-                    claim_description.rank = rank;
+                    claim_description.tier = Some(starter);
+                    claim_description.rank = starter * 2;
                 }
             };
 
@@ -1399,132 +1141,4 @@ pub(crate) async fn list_claims(
         total: num_pages.number_of_items,
         page,
     }))
-}
-
-pub(crate) fn get_merged_inventories(
-    inventorys: Vec<inventory::Model>,
-    items: &Arc<dashmap::DashMap<i32, item_desc::Model>>,
-    cargos: &Arc<dashmap::DashMap<i32, cargo_desc::Model>>,
-) -> Vec<entity::inventory::ExpendedRefrence> {
-    let mut hashmap: HashMap<
-        (i32, entity::inventory::ItemType),
-        entity::inventory::ExpendedRefrence,
-    > = HashMap::new();
-
-    for inventory in inventorys {
-        for pocket in inventory.pockets {
-            let resolved = resolve_contents(&pocket.contents, items, cargos);
-
-            if resolved.is_none() {
-                continue;
-            }
-
-            let resolved = resolved.unwrap();
-
-            match hashmap.get_mut(&(resolved.item_id, resolved.item_type.clone())) {
-                Some(value) => {
-                    value.quantity += resolved.quantity;
-                }
-                None => {
-                    hashmap.insert((resolved.item_id, resolved.item_type.clone()), resolved);
-                }
-            }
-        }
-    }
-
-    hashmap.into_values().collect()
-}
-
-pub(crate) fn get_inventory_locations(
-    inventorys: Vec<inventory::Model>,
-    items: &Arc<dashmap::DashMap<i32, item_desc::Model>>,
-    cargos: &Arc<dashmap::DashMap<i32, cargo_desc::Model>>,
-    member_names: &HashMap<i64, String>,
-    building_desc_map: &HashMap<i64, i32>,
-    building_names: &HashMap<i64, String>,
-) -> Vec<InventoryItemLocation> {
-    struct ItemLocationsBuilder {
-        item_id: i32,
-        item: ItemExpended,
-        item_type: ItemType,
-        durability: Option<i32>,
-        locations: HashMap<i64, InventoryLocationEntry>,
-    }
-
-    let mut items_map: HashMap<(i32, ItemType), ItemLocationsBuilder> = HashMap::new();
-
-    for inventory in inventorys {
-        for pocket in inventory.pockets {
-            let resolved = resolve_contents(&pocket.contents, items, cargos);
-
-            if resolved.is_none() {
-                continue;
-            }
-
-            let resolved = resolved.unwrap();
-            let key = (resolved.item_id, resolved.item_type.clone());
-            let owner_type = if building_desc_map.contains_key(&inventory.owner_entity_id) {
-                InventoryOwnerType::Building
-            } else if member_names.contains_key(&inventory.owner_entity_id) {
-                InventoryOwnerType::Player
-            } else {
-                InventoryOwnerType::Unknown
-            };
-            let owner_name = match owner_type {
-                InventoryOwnerType::Player => member_names.get(&inventory.owner_entity_id).cloned(),
-                _ => None,
-            };
-            let building_name = match owner_type {
-                InventoryOwnerType::Building => {
-                    building_names.get(&inventory.owner_entity_id).cloned()
-                }
-                _ => None,
-            };
-            let building_description_id =
-                building_desc_map.get(&inventory.owner_entity_id).copied();
-
-            let entry = items_map
-                .entry(key)
-                .or_insert_with(|| ItemLocationsBuilder {
-                    item_id: resolved.item_id,
-                    item: resolved.item.clone(),
-                    item_type: resolved.item_type.clone(),
-                    durability: resolved.durability,
-                    locations: HashMap::new(),
-                });
-
-            let location_entry = entry
-                .locations
-                .entry(inventory.entity_id)
-                .or_insert_with(|| InventoryLocationEntry {
-                    inventory_entity_id: inventory.entity_id,
-                    owner_entity_id: inventory.owner_entity_id,
-                    player_owner_entity_id: inventory.player_owner_entity_id,
-                    inventory_index: inventory.inventory_index,
-                    cargo_index: inventory.cargo_index,
-                    owner_type: owner_type.clone(),
-                    owner_name: owner_name.clone(),
-                    building_name: building_name.clone(),
-                    building_description_id,
-                    quantity: 0,
-                });
-
-            location_entry.quantity += resolved.quantity;
-        }
-    }
-
-    items_map
-        .into_values()
-        .map(|entry| {
-            let mut locations = entry.locations.into_values().collect::<Vec<_>>();
-            locations.sort_by_key(|b| std::cmp::Reverse(b.quantity));
-            InventoryItemLocation {
-                item_id: entry.item_id,
-                item: entry.item,
-                item_type: entry.item_type,
-                durability: entry.durability,
-                locations,
-            }
-        })
-        .collect()
 }

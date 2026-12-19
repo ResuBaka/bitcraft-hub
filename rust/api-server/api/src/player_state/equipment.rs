@@ -246,7 +246,7 @@ fn resolve_slots(state: &AppState, slots: Vec<EquipmentSlot>) -> Vec<PlayerEquip
                 let (item_type, details) = match item.item_type {
                     GameItemType::Item => (
                         ItemType::Item,
-                        state.item_desc.get(&id).map(|desc| {
+                        state.catalog.snapshot().items.get(&id).map(|desc| {
                             (
                                 desc.name.clone(),
                                 desc.icon_asset_name.clone(),
@@ -257,7 +257,7 @@ fn resolve_slots(state: &AppState, slots: Vec<EquipmentSlot>) -> Vec<PlayerEquip
                     ),
                     GameItemType::Cargo => (
                         ItemType::Cargo,
-                        state.cargo_desc.get(&id).map(|desc| {
+                        state.catalog.snapshot().cargo.get(&id).map(|desc| {
                             (
                                 desc.name.clone(),
                                 desc.icon_asset_name.clone(),

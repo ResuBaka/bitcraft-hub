@@ -71,11 +71,13 @@ pub(crate) fn start_worker_crafting_recipe_desc(
                                 ).await {
                                     tracing::error!(%error, "Could not reconcile crafting_recipe snapshot");
                                 }
+                                global_app_state.catalog.responses.invalidate_recipes();
                             }
                             SpacetimeUpdateMessages::Insert { new, .. } => {
                                 let model: ::entity::crafting_recipe::Model = new.into();
 
                                 update_cache_if_changed(&global_app_state.crafting_recipe_desc, model.id, &model);
+                                global_app_state.catalog.responses.invalidate_recipes();
                                 if let Some(index) = messages_delete.iter().position(|value| *value == model.id) {
                                     messages_delete.remove(index);
                                 }
@@ -87,6 +89,7 @@ pub(crate) fn start_worker_crafting_recipe_desc(
                             SpacetimeUpdateMessages::Update { new, .. } => {
                                 let model: ::entity::crafting_recipe::Model = new.into();
                                 update_cache_if_changed(&global_app_state.crafting_recipe_desc, model.id, &model);
+                                global_app_state.catalog.responses.invalidate_recipes();
                                 if let Some(index) = messages_delete.iter().position(|value| *value == model.id) {
                                     messages_delete.remove(index);
                                 }
@@ -105,6 +108,7 @@ pub(crate) fn start_worker_crafting_recipe_desc(
                                 }
 
                                 global_app_state.crafting_recipe_desc.remove(&id);
+                                global_app_state.catalog.responses.invalidate_recipes();
                                 messages_delete.push(id);
                                 if messages_delete.len() >= batch_size {
                                     break;
