@@ -1,0 +1,60 @@
+diff --git i/src/gz/mod.rs w/src/gz/mod.rs
+index 19a4044..a756481 100644
+--- i/src/gz/mod.rs
++++ w/src/gz/mod.rs
+@@ -153,6 +153,11 @@ impl GzHeaderParser {
+                         | ((buffer[7] as u32) << 24);
+                     let _xfl = buffer[8];
+                     self.header.operating_system = buffer[9];
++                    // FTEXT is advisory; with no optional fields the next byte is DEFLATE.
++                    if self.flags & (FEXTRA | FNAME | FCOMMENT | FHCRC) == 0 {
++                        self.state = GzHeaderState::Complete;
++                        return Ok(());
++                    }
+                     let crc = if self.flags & FHCRC != 0 {
+                         let mut crc = Box::new(Crc::new());
+                         crc.update(buffer);
+@@ -261,22 +266,28 @@ fn read_into<R: Read>(r: &mut R, buffer: &mut [u8]) -> Result<usize> {
+ 
+ // Read `r` up to the first nul byte, pushing non-nul bytes to `buffer`.
+ fn read_to_nul<R: BufRead>(r: &mut R, buffer: &mut Vec<u8>) -> Result<()> {
+-    let mut bytes = r.bytes();
+     loop {
+-        match bytes.next().transpose()? {
+-            Some(0) => return Ok(()),
+-            Some(_) if buffer.len() == MAX_HEADER_BUF => {
+-                return Err(Error::new(
+-                    ErrorKind::InvalidInput,
+-                    "gzip header field too long",
+-                ));
+-            }
+-            Some(byte) => {
+-                buffer.push(byte);
+-            }
+-            None => {
+-                return Err(ErrorKind::UnexpectedEof.into());
+-            }
++        let available = match r.fill_buf() {
++            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
++            other => other?,
++        };
++        if available.is_empty() {
++            return Err(ErrorKind::UnexpectedEof.into());
++        }
++        let remaining = MAX_HEADER_BUF - buffer.len();
++        let n = available.len().min(remaining + 1);
++        if let Some(end) = available[..n].iter().position(|&b| b == 0) {
++            buffer.extend_from_slice(&available[..end]);
++            r.consume(end + 1);
++            return Ok(());
++        }
++        buffer.extend_from_slice(&available[..n.min(remaining)]);
++        r.consume(n);
++        if n > remaining {
++            return Err(Error::new(
++                ErrorKind::InvalidInput,
++                "gzip header field too long",
++            ));
+         }
+     }
+ }

@@ -2,8 +2,8 @@
 
 This standalone binary uses the system allocator and synthetic owned rows
 shaped like item/cargo descriptions. No server, database, or production
-dependency changes are needed. All backends use their default settings,
-grow from empty, and receive the same rows and deterministic key sequences.
+dependency changes are needed. By default all backends grow from empty
+and receive the same rows and deterministic key sequences.
 
 | Case | Workload |
 | --- | --- |
@@ -50,9 +50,101 @@ The optional arguments are `[rows] [ops] [readers]`. Defaults are 16,384 rows,
 reader for `mixed` (the writer does `max(1, ops / 20)` updates), scan passes
 for `scan`, and updates for `churn`/`pinned`; it is unused for `load`.
 
-This compares whole-row replacement caches, not the claim-member indexes that
-mutate inner collections in place. Treat the results as a way to shortlist a
-real cache migration, not as a prediction of whole-server RSS or latency.
+For `scc-map` only, a final optional positive argument requests a minimum
+capacity via `HashMap::with_capacity`. SCC rounds up the allocation.
+The [regional example](#small-maps-and-contention) separately exercises
+in-place mutation. Neither workload predicts whole-server RSS or latency.
+
+## DashMap vs. SCC recheck (2026-12-13)
+
+**Keep both for now.** Removing DashMap from a temporary copy of the API
+manifests saved only `dashmap` itself: 416 → 415 distinct packages in the
+default Linux server graph (`cargo tree -p bitcraft-hub-api -e normal,build`),
+621 → 620 in the workspace lockfile. `config` still brings in `hashbrown`
+0.14.5 via `rust-ini` and `ordered-multimap`.
+
+DashMap 6.2.1 vs. SCC 3.9.3, the versions in the API lockfile. Ryzen 9
+9950X3D, 32 logical CPUs, Rust 1.100.1, release, default features and CPU
+flags (SSE2). Medians of nine runs in shuffled order without Heaptrack.
+Times are milliseconds for the whole batch; mixed shows slowest of four
+readers / writer. The writer does `ops / 20` updates total,
+e.g. 200,000 updates for 4M lookups per reader.
+
+| Case | Rows | Ops | DashMap | SCC HashMap |
+| --- | ---: | ---: | ---: | ---: |
+| `mixed` | 16,384 | 4M | 120.34 / 68.01 | 127.22 / 64.82 |
+| `mixed` | 262,144 | 2M | 141.36 / 51.26 | 123.49 / 47.90 |
+| `scan` | 16,384 | 1,024 | 187.18 | 46.42 |
+| `scan` | 262,144 | 64 | 255.93 | 164.21 |
+| `churn` | 16,384 | 1M | 236.21 | 238.93 |
+
+SCC wins raw scans, but a route that emits a list may need to suppress
+duplicate keys during resize, as the order caches do. In a separate local
+probe on 16,384 rows, filtering to one of 32 tags, cloning matches and
+sorting by name took 180.82 / 82.22 ms (DashMap / SCC, 512 passes, SCC
+deduplicated matches with a fresh `std::collections::HashSet` per pass).
+Cloning and sorting **all** rows took 142.00 / 137.39 ms for 32 passes.
+These probes exclude serialization and network time.
+
+The API now uses [shared catalog snapshots](../../src/catalog.rs) for
+infrequently changed item and cargo descriptions. Readers take one handle
+for both tables. Each changed live row costs a shallow copy of that table's
+ID-to-Arc map; a full refresh builds one replacement for the entire table.
+The map timings above do not measure this snapshot implementation.
+
+Peak heap in a separate `mixed` Heaptrack capture (100k ops per reader)
+was 9.11M / 11.23M at 16,384 rows and 147.95M / 176.92M at 262,144.
+Median RSS at `mixed_complete` without Heaptrack was close: 12.93 / 12.70
+MiB and 160.04 / 158.02 MiB respectively.
+
+### Small maps and contention
+
+32 keys, four readers × 1M lookups, 50k updates, nine runs. Peak heap is
+from one separate capture per case at 100k lookups per reader.
+
+| Backend | Reader ms | Writer ms | Peak heap |
+| --- | ---: | ---: | ---: |
+| DashMap | 33.92 | 21.20 | 122.05K |
+| SCC HashMap | 129.11 | 71.23 | 105.65K |
+| SCC HashMap, request 256 | 51.33 | 22.07 | 176.47K |
+| SCC HashMap, request 1,024 | 39.35 | 20.23 | 419.15K |
+| SCC HashMap, request 4,096 | 35.12 | 18.24 | 1.39M |
+| SCC HashIndex | 19,343.90 | 647.38 | 2.12M |
+
+SCC HashMap starts with two 32-slot buckets on first allocation. DashMap
+defaults to 128 shards on this machine. Distinct hot keys can share a lock
+much more often on the small SCC map. Requesting more capacity narrowed the
+gap at a substantial heap cost. HashIndex performed particularly poorly
+under repeated replacement of this tiny key set.
+
+`examples/regions.rs` models `PlayerEquipment::regions`: four writers
+each mutate a different region's inner map, cycling over 256 players for
+500k increments each. It checks the final totals. Median slowest writer
+over nine runs: **12.00 ms DashMap, 54.95 ms SCC HashMap, 13.01 ms SCC
+HashMap requesting 4,096**. This stresses lock contention, not actual
+equipment event rates. Before removing DashMap from equipment, test
+per-region locking or targeted capacity reservations under realistic load.
+
+The leaderboard uses a different approach: [one-time skill board slots
+and shared live snapshots](../xp-updates/README.md#skill-board-lookup)
+avoid both concurrent maps.
+
+```sh
+cargo build --release --locked
+export CACHE_MAP_PROFILE_NO_PAUSE=1
+bin=./target/release/cache-map-profile
+for backend in dashmap scc-map; do
+  "$bin" "$backend" mixed 16384 4000000 4
+  "$bin" "$backend" scan 16384 1024
+  "$bin" "$backend" churn 16384 1000000
+  "$bin" "$backend" mixed 32 1000000 4
+done
+for capacity in 256 1024 4096; do
+  "$bin" scc-map mixed 32 1000000 4 "$capacity"
+done
+"$bin" scc-index mixed 32 1000000 4
+cargo run --release --locked --example regions
+```
 
 ## Earlier three-way comparison
 
@@ -150,7 +242,7 @@ did the mixed workloads. This is not a clear win for either flag.
 `scc-map` uses `scc::HashMap` with synchronous upserts and bucket-locked
 reads. `scc-index` uses `scc::HashIndex` with lock-free `peek_with` lookups
 and guarded iteration; replacing an occupied entry uses `Entry::update`.
-Both adapters are for SCC 3.9.1.
+The original SIMD comparison below used SCC 3.9.1.
 
 On Linux x86-64, build the portable SSE2 variant and an AVX2 variant in
 separate directories. Only build/run the second command on an AVX2-capable

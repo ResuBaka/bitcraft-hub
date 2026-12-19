@@ -1,0 +1,190 @@
+{"case": "native", "subset": "mixed", "version": "0.6.8", "mode": "check", "frames": 124644, "calls": 384303, "hash": "00002e421381be2baa347aaf2d146269c437aa18aac24904b4af1f01aa346b27"}
+{"case": "native", "subset": "mixed", "version": "0.6.9", "mode": "check", "frames": 124644, "calls": 384303, "hash": "00002e421381be2baa347aaf2d146269c437aa18aac24904b4af1f01aa346b27"}
+{"case": "native", "subset": "gzip-tx", "version": "0.6.8", "mode": "check", "frames": 20521, "calls": 138611, "hash": "b1fa0ef29b30181f6ac66ff120927648daf5e1b484deff3728580d3425d3fb5c"}
+{"case": "native", "subset": "gzip-tx", "version": "0.6.9", "mode": "check", "frames": 20521, "calls": 138611, "hash": "b1fa0ef29b30181f6ac66ff120927648daf5e1b484deff3728580d3425d3fb5c"}
+{"case": "native", "subset": "snap", "version": "0.6.8", "mode": "check", "frames": 6, "calls": 49, "hash": "0b1c3dc4447fafc415203febd4b4d11bf05639fde1e84bf71d79549c7244e20a"}
+{"case": "native", "subset": "snap", "version": "0.6.9", "mode": "check", "frames": 6, "calls": 49, "hash": "0b1c3dc4447fafc415203febd4b4d11bf05639fde1e84bf71d79549c7244e20a"}
+{"case": "rust", "subset": "gzip-tx", "version": "0.6.8", "mode": "check", "frames": 20521, "calls": 138611, "hash": "b1fa0ef29b30181f6ac66ff120927648daf5e1b484deff3728580d3425d3fb5c"}
+{"case": "rust", "subset": "gzip-tx", "version": "0.6.9", "mode": "check", "frames": 20521, "calls": 138611, "hash": "b1fa0ef29b30181f6ac66ff120927648daf5e1b484deff3728580d3425d3fb5c"}
+{"case": "native", "subset": "plain-tx", "version": "0.6.8", "mode": "check", "frames": 104116, "calls": 245643, "hash": "e0a7e19b775058c2ee39515f918cf33c23de6ea8ce0ab22dd7330aa5cf270a0c"}
+{"case": "native", "subset": "plain-tx", "version": "0.6.9", "mode": "check", "frames": 104116, "calls": 245643, "hash": "e0a7e19b775058c2ee39515f918cf33c23de6ea8ce0ab22dd7330aa5cf270a0c"}
+{"pair": 0, "case": "native", "subset": "mixed", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 1.89794, "instructions:u": 12889145184, "cycles:u": 5104353628}
+{"pair": 0, "case": "native", "subset": "mixed", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 1.93857, "instructions:u": 12890068860, "cycles:u": 5203154504}
+{"pair": 0, "case": "native", "subset": "gzip-tx", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 6.51603, "instructions:u": 6302240789, "cycles:u": 2935176772}
+{"pair": 0, "case": "native", "subset": "gzip-tx", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 6.45014, "instructions:u": 6302443540, "cycles:u": 2872298090}
+{"pair": 0, "case": "native", "subset": "snap", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 8467.81317, "instructions:u": 3250631453, "cycles:u": 1120163792}
+{"pair": 0, "case": "native", "subset": "snap", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 8297.90558, "instructions:u": 3251202491, "cycles:u": 1086691777}
+{"pair": 0, "case": "rust", "subset": "gzip-tx", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 7.39015, "instructions:u": 8341252334, "cycles:u": 3277389628}
+{"pair": 0, "case": "rust", "subset": "gzip-tx", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 7.38653, "instructions:u": 8342808991, "cycles:u": 3269922387}
+{"pair": 0, "case": "native", "subset": "plain-tx", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 0.54537, "instructions:u": 3358708484, "cycles:u": 1235515367}
+{"pair": 0, "case": "native", "subset": "plain-tx", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 0.57728, "instructions:u": 3358623191, "cycles:u": 1289731110}
+{"pair": 0, "case": "inflate", "subset": "gzip-tx", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 5.83606, "hash": "619ccbb819733826de527d81f588f6d4d1a9ac6fe689adbb845f4c6c9bde9fe1", "instructions:u": 9196659712, "cycles:u": 3671536750}
+{"pair": 0, "case": "inflate", "subset": "gzip-tx", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 5.65223, "hash": "619ccbb819733826de527d81f588f6d4d1a9ac6fe689adbb845f4c6c9bde9fe1", "instructions:u": 9199310274, "cycles:u": 3569271098}
+{"pair": 0, "case": "inflate", "subset": "snap", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 5520.22811, "hash": "0c921cb96822c21621cb3c43e1f33d1cb6113ad989c290f4465be3cc76353faf", "instructions:u": 3102099814, "cycles:u": 1111889041}
+{"pair": 0, "case": "inflate", "subset": "snap", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 5281.52736, "hash": "0c921cb96822c21621cb3c43e1f33d1cb6113ad989c290f4465be3cc76353faf", "instructions:u": 3102097871, "cycles:u": 1064935617}
+{"pair": 0, "case": "deflate", "subset": "notifications", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 0.15188, "payload_bytes": 414931, "instructions:u": 753071851, "cycles:u": 203147533}
+{"pair": 0, "case": "deflate", "subset": "notifications", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 0.15296, "payload_bytes": 414931, "instructions:u": 758141742, "cycles:u": 201716889}
+{"pair": 0, "case": "native", "subset": "mixed", "version": "0.6.8", "mode": "burst", "observed": 124643, "burst_p99_ns": 84780, "service_p99_ns": 9590}
+{"pair": 0, "case": "native", "subset": "mixed", "version": "0.6.9", "mode": "burst", "observed": 124643, "burst_p99_ns": 84550, "service_p99_ns": 10000}
+{"pair": 1, "case": "native", "subset": "mixed", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 1.97975, "instructions:u": 12889141066, "cycles:u": 5397413767}
+{"pair": 1, "case": "native", "subset": "mixed", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 1.92421, "instructions:u": 12888908435, "cycles:u": 5190613861}
+{"pair": 1, "case": "native", "subset": "gzip-tx", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 6.3975, "instructions:u": 6302303084, "cycles:u": 2858165211}
+{"pair": 1, "case": "native", "subset": "gzip-tx", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 6.33552, "instructions:u": 6302254594, "cycles:u": 2842344123}
+{"pair": 1, "case": "native", "subset": "snap", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 8199.84267, "instructions:u": 3251212132, "cycles:u": 1069462144}
+{"pair": 1, "case": "native", "subset": "snap", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 8467.97275, "instructions:u": 3250627382, "cycles:u": 1099873220}
+{"pair": 1, "case": "rust", "subset": "gzip-tx", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 7.28615, "instructions:u": 8343404057, "cycles:u": 3234988386}
+{"pair": 1, "case": "rust", "subset": "gzip-tx", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 7.30869, "instructions:u": 8341267365, "cycles:u": 3260740212}
+{"pair": 1, "case": "native", "subset": "plain-tx", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 0.58096, "instructions:u": 3358784119, "cycles:u": 1305442230}
+{"pair": 1, "case": "native", "subset": "plain-tx", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 0.54306, "instructions:u": 3358631285, "cycles:u": 1224915116}
+{"pair": 1, "case": "inflate", "subset": "gzip-tx", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 5.47265, "hash": "619ccbb819733826de527d81f588f6d4d1a9ac6fe689adbb845f4c6c9bde9fe1", "instructions:u": 9199311578, "cycles:u": 3463311116}
+{"pair": 1, "case": "inflate", "subset": "gzip-tx", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 5.58143, "hash": "619ccbb819733826de527d81f588f6d4d1a9ac6fe689adbb845f4c6c9bde9fe1", "instructions:u": 9196659467, "cycles:u": 3535782841}
+{"pair": 1, "case": "inflate", "subset": "snap", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 5799.87025, "hash": "0c921cb96822c21621cb3c43e1f33d1cb6113ad989c290f4465be3cc76353faf", "instructions:u": 3102097797, "cycles:u": 1138850026}
+{"pair": 1, "case": "inflate", "subset": "snap", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 5565.48483, "hash": "0c921cb96822c21621cb3c43e1f33d1cb6113ad989c290f4465be3cc76353faf", "instructions:u": 3102106837, "cycles:u": 1102649265}
+{"pair": 1, "case": "deflate", "subset": "notifications", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 0.15184, "payload_bytes": 414931, "instructions:u": 758137645, "cycles:u": 200792192}
+{"pair": 1, "case": "deflate", "subset": "notifications", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 0.15026, "payload_bytes": 414931, "instructions:u": 753066316, "cycles:u": 198769086}
+{"pair": 1, "case": "native", "subset": "mixed", "version": "0.6.9", "mode": "burst", "observed": 124643, "burst_p99_ns": 82581, "service_p99_ns": 8990}
+{"pair": 1, "case": "native", "subset": "mixed", "version": "0.6.8", "mode": "burst", "observed": 124643, "burst_p99_ns": 82741, "service_p99_ns": 9340}
+{"pair": 2, "case": "native", "subset": "mixed", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 1.94318, "instructions:u": 12887087920, "cycles:u": 5216721941}
+{"pair": 2, "case": "native", "subset": "mixed", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 1.96005, "instructions:u": 12887790643, "cycles:u": 5253211951}
+{"pair": 2, "case": "native", "subset": "gzip-tx", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 6.39332, "instructions:u": 6302239448, "cycles:u": 2836709115}
+{"pair": 2, "case": "native", "subset": "gzip-tx", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 6.32841, "instructions:u": 6302331634, "cycles:u": 2805972990}
+{"pair": 2, "case": "native", "subset": "snap", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 8330.676, "instructions:u": 3250627538, "cycles:u": 1084023462}
+{"pair": 2, "case": "native", "subset": "snap", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 8229.737, "instructions:u": 3251192153, "cycles:u": 1077153102}
+{"pair": 2, "case": "rust", "subset": "gzip-tx", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 7.07975, "instructions:u": 8341273046, "cycles:u": 3156981935}
+{"pair": 2, "case": "rust", "subset": "gzip-tx", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 7.14485, "instructions:u": 8343401180, "cycles:u": 3170846829}
+{"pair": 2, "case": "native", "subset": "plain-tx", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 0.54073, "instructions:u": 3358745544, "cycles:u": 1229320163}
+{"pair": 2, "case": "native", "subset": "plain-tx", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 0.54962, "instructions:u": 3358745049, "cycles:u": 1239291362}
+{"pair": 2, "case": "inflate", "subset": "gzip-tx", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 5.48347, "hash": "619ccbb819733826de527d81f588f6d4d1a9ac6fe689adbb845f4c6c9bde9fe1", "instructions:u": 9196660278, "cycles:u": 3468011862}
+{"pair": 2, "case": "inflate", "subset": "gzip-tx", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 5.47559, "hash": "619ccbb819733826de527d81f588f6d4d1a9ac6fe689adbb845f4c6c9bde9fe1", "instructions:u": 9201499117, "cycles:u": 3477179196}
+{"pair": 2, "case": "inflate", "subset": "snap", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 5371.59631, "hash": "0c921cb96822c21621cb3c43e1f33d1cb6113ad989c290f4465be3cc76353faf", "instructions:u": 3102100931, "cycles:u": 1074518793}
+{"pair": 2, "case": "inflate", "subset": "snap", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 5300.66178, "hash": "0c921cb96822c21621cb3c43e1f33d1cb6113ad989c290f4465be3cc76353faf", "instructions:u": 3102097231, "cycles:u": 1057008009}
+{"pair": 2, "case": "deflate", "subset": "notifications", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 0.15237, "payload_bytes": 414931, "instructions:u": 753074448, "cycles:u": 202187475}
+{"pair": 2, "case": "deflate", "subset": "notifications", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 0.15188, "payload_bytes": 414931, "instructions:u": 758230780, "cycles:u": 201654019}
+{"pair": 2, "case": "native", "subset": "mixed", "version": "0.6.8", "mode": "burst", "observed": 124643, "burst_p99_ns": 87381, "service_p99_ns": 10840}
+{"pair": 2, "case": "native", "subset": "mixed", "version": "0.6.9", "mode": "burst", "observed": 124643, "burst_p99_ns": 83591, "service_p99_ns": 9310}
+{"pair": 3, "case": "native", "subset": "mixed", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 1.9139, "instructions:u": 12890072048, "cycles:u": 5160657382}
+{"pair": 3, "case": "native", "subset": "mixed", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 1.94356, "instructions:u": 12887794895, "cycles:u": 5256923875}
+{"pair": 3, "case": "native", "subset": "gzip-tx", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 6.44988, "instructions:u": 6302323546, "cycles:u": 2859728482}
+{"pair": 3, "case": "native", "subset": "gzip-tx", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 6.33102, "instructions:u": 6302201193, "cycles:u": 2807434212}
+{"pair": 3, "case": "native", "subset": "snap", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 8365.11946, "instructions:u": 3251239621, "cycles:u": 1085551450}
+{"pair": 3, "case": "native", "subset": "snap", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 8401.20533, "instructions:u": 3250622352, "cycles:u": 1092548882}
+{"pair": 3, "case": "rust", "subset": "gzip-tx", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 7.26816, "instructions:u": 8342647325, "cycles:u": 3234922141}
+{"pair": 3, "case": "rust", "subset": "gzip-tx", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 7.24258, "instructions:u": 8341265809, "cycles:u": 3213980739}
+{"pair": 3, "case": "native", "subset": "plain-tx", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 0.55129, "instructions:u": 3358646931, "cycles:u": 1251415826}
+{"pair": 3, "case": "native", "subset": "plain-tx", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 0.54684, "instructions:u": 3358601943, "cycles:u": 1232469481}
+{"pair": 3, "case": "inflate", "subset": "gzip-tx", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 5.47553, "hash": "619ccbb819733826de527d81f588f6d4d1a9ac6fe689adbb845f4c6c9bde9fe1", "instructions:u": 9199310529, "cycles:u": 3473568385}
+{"pair": 3, "case": "inflate", "subset": "gzip-tx", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 5.59687, "hash": "619ccbb819733826de527d81f588f6d4d1a9ac6fe689adbb845f4c6c9bde9fe1", "instructions:u": 9196671825, "cycles:u": 3536401064}
+{"pair": 3, "case": "inflate", "subset": "snap", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 5234.65964, "hash": "0c921cb96822c21621cb3c43e1f33d1cb6113ad989c290f4465be3cc76353faf", "instructions:u": 3102098857, "cycles:u": 1050294641}
+{"pair": 3, "case": "inflate", "subset": "snap", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 5278.49108, "hash": "0c921cb96822c21621cb3c43e1f33d1cb6113ad989c290f4465be3cc76353faf", "instructions:u": 3102099889, "cycles:u": 1060335851}
+{"pair": 3, "case": "deflate", "subset": "notifications", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 0.15028, "payload_bytes": 414931, "instructions:u": 758195157, "cycles:u": 198341267}
+{"pair": 3, "case": "deflate", "subset": "notifications", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 0.14999, "payload_bytes": 414931, "instructions:u": 753029955, "cycles:u": 198530026}
+{"pair": 3, "case": "native", "subset": "mixed", "version": "0.6.9", "mode": "burst", "observed": 124643, "burst_p99_ns": 81491, "service_p99_ns": 9620}
+{"pair": 3, "case": "native", "subset": "mixed", "version": "0.6.8", "mode": "burst", "observed": 124643, "burst_p99_ns": 81760, "service_p99_ns": 9300}
+{"pair": 4, "case": "native", "subset": "mixed", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 1.92338, "instructions:u": 12889274484, "cycles:u": 5217720401}
+{"pair": 4, "case": "native", "subset": "mixed", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 1.937, "instructions:u": 12890081033, "cycles:u": 5217596012}
+{"pair": 4, "case": "native", "subset": "gzip-tx", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 6.35108, "instructions:u": 6302226260, "cycles:u": 2826334154}
+{"pair": 4, "case": "native", "subset": "gzip-tx", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 6.44189, "instructions:u": 6301633059, "cycles:u": 2848867981}
+{"pair": 4, "case": "native", "subset": "snap", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 8451.72292, "instructions:u": 3250598199, "cycles:u": 1101701869}
+{"pair": 4, "case": "native", "subset": "snap", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 8309.57379, "instructions:u": 3251179229, "cycles:u": 1076014756}
+{"pair": 4, "case": "rust", "subset": "gzip-tx", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 7.44812, "instructions:u": 8341337763, "cycles:u": 3286686584}
+{"pair": 4, "case": "rust", "subset": "gzip-tx", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 7.26049, "instructions:u": 8343444429, "cycles:u": 3217273264}
+{"pair": 4, "case": "native", "subset": "plain-tx", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 0.53639, "instructions:u": 3358629584, "cycles:u": 1220762649}
+{"pair": 4, "case": "native", "subset": "plain-tx", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 0.54264, "instructions:u": 3358745401, "cycles:u": 1223720381}
+{"pair": 4, "case": "inflate", "subset": "gzip-tx", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 5.59626, "hash": "619ccbb819733826de527d81f588f6d4d1a9ac6fe689adbb845f4c6c9bde9fe1", "instructions:u": 9196660771, "cycles:u": 3538058217}
+{"pair": 4, "case": "inflate", "subset": "gzip-tx", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 5.56083, "hash": "619ccbb819733826de527d81f588f6d4d1a9ac6fe689adbb845f4c6c9bde9fe1", "instructions:u": 9201450562, "cycles:u": 3522145660}
+{"pair": 4, "case": "inflate", "subset": "snap", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 5253.98983, "hash": "0c921cb96822c21621cb3c43e1f33d1cb6113ad989c290f4465be3cc76353faf", "instructions:u": 3102106325, "cycles:u": 1052124196}
+{"pair": 4, "case": "inflate", "subset": "snap", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 5374.12517, "hash": "0c921cb96822c21621cb3c43e1f33d1cb6113ad989c290f4465be3cc76353faf", "instructions:u": 3102099499, "cycles:u": 1071480425}
+{"pair": 4, "case": "deflate", "subset": "notifications", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 0.15558, "payload_bytes": 414931, "instructions:u": 753100157, "cycles:u": 205426163}
+{"pair": 4, "case": "deflate", "subset": "notifications", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 0.15509, "payload_bytes": 414931, "instructions:u": 758165986, "cycles:u": 204670781}
+{"pair": 4, "case": "native", "subset": "mixed", "version": "0.6.8", "mode": "burst", "observed": 124643, "burst_p99_ns": 88261, "service_p99_ns": 11670}
+{"pair": 4, "case": "native", "subset": "mixed", "version": "0.6.9", "mode": "burst", "observed": 124643, "burst_p99_ns": 79560, "service_p99_ns": 8751}
+{"pair": 5, "case": "native", "subset": "mixed", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 1.96716, "instructions:u": 12890127252, "cycles:u": 5264986020}
+{"pair": 5, "case": "native", "subset": "mixed", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 1.90807, "instructions:u": 12887879061, "cycles:u": 5147053703}
+{"pair": 5, "case": "native", "subset": "gzip-tx", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 6.32315, "instructions:u": 6302288077, "cycles:u": 2832922720}
+{"pair": 5, "case": "native", "subset": "gzip-tx", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 6.40733, "instructions:u": 6302271117, "cycles:u": 2833509851}
+{"pair": 5, "case": "native", "subset": "snap", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 8290.83392, "instructions:u": 3251186405, "cycles:u": 1086875202}
+{"pair": 5, "case": "native", "subset": "snap", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 8325.71675, "instructions:u": 3250597480, "cycles:u": 1083544602}
+{"pair": 5, "case": "rust", "subset": "gzip-tx", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 7.45801, "instructions:u": 8345044687, "cycles:u": 3289272514}
+{"pair": 5, "case": "rust", "subset": "gzip-tx", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 7.33601, "instructions:u": 8340614356, "cycles:u": 3256773562}
+{"pair": 5, "case": "native", "subset": "plain-tx", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 0.54171, "instructions:u": 3358824039, "cycles:u": 1229045072}
+{"pair": 5, "case": "native", "subset": "plain-tx", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 0.54222, "instructions:u": 3358746200, "cycles:u": 1229655533}
+{"pair": 5, "case": "inflate", "subset": "gzip-tx", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 5.42263, "hash": "619ccbb819733826de527d81f588f6d4d1a9ac6fe689adbb845f4c6c9bde9fe1", "instructions:u": 9199526218, "cycles:u": 3460803155}
+{"pair": 5, "case": "inflate", "subset": "gzip-tx", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 5.50452, "hash": "619ccbb819733826de527d81f588f6d4d1a9ac6fe689adbb845f4c6c9bde9fe1", "instructions:u": 9198816720, "cycles:u": 3493044461}
+{"pair": 5, "case": "inflate", "subset": "snap", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 5278.84139, "hash": "0c921cb96822c21621cb3c43e1f33d1cb6113ad989c290f4465be3cc76353faf", "instructions:u": 3102098150, "cycles:u": 1055852515}
+{"pair": 5, "case": "inflate", "subset": "snap", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 5277.33503, "hash": "0c921cb96822c21621cb3c43e1f33d1cb6113ad989c290f4465be3cc76353faf", "instructions:u": 3102100435, "cycles:u": 1058488416}
+{"pair": 5, "case": "deflate", "subset": "notifications", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 0.15163, "payload_bytes": 414931, "instructions:u": 758112212, "cycles:u": 199909601}
+{"pair": 5, "case": "deflate", "subset": "notifications", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 0.14982, "payload_bytes": 414931, "instructions:u": 753005595, "cycles:u": 199223801}
+{"pair": 5, "case": "native", "subset": "mixed", "version": "0.6.9", "mode": "burst", "observed": 124643, "burst_p99_ns": 91230, "service_p99_ns": 11740}
+{"pair": 5, "case": "native", "subset": "mixed", "version": "0.6.8", "mode": "burst", "observed": 124643, "burst_p99_ns": 83830, "service_p99_ns": 9540}
+{"pair": 6, "case": "native", "subset": "mixed", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 1.91493, "instructions:u": 12888758613, "cycles:u": 5141235965}
+{"pair": 6, "case": "native", "subset": "mixed", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 1.9425, "instructions:u": 12887769411, "cycles:u": 5220759349}
+{"pair": 6, "case": "native", "subset": "gzip-tx", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 6.28501, "instructions:u": 6301521047, "cycles:u": 2788585611}
+{"pair": 6, "case": "native", "subset": "gzip-tx", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 6.2859, "instructions:u": 6302357332, "cycles:u": 2789593917}
+{"pair": 6, "case": "native", "subset": "snap", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 8373.2705, "instructions:u": 3250629759, "cycles:u": 1089841470}
+{"pair": 6, "case": "native", "subset": "snap", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 9009.20721, "instructions:u": 3251198515, "cycles:u": 1153190200}
+{"pair": 6, "case": "rust", "subset": "gzip-tx", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 7.3976, "instructions:u": 8340574794, "cycles:u": 3343317479}
+{"pair": 6, "case": "rust", "subset": "gzip-tx", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 7.23556, "instructions:u": 8343596166, "cycles:u": 3207265358}
+{"pair": 6, "case": "native", "subset": "plain-tx", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 0.55165, "instructions:u": 3358589562, "cycles:u": 1244351825}
+{"pair": 6, "case": "native", "subset": "plain-tx", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 0.55129, "instructions:u": 3358791174, "cycles:u": 1242113140}
+{"pair": 6, "case": "inflate", "subset": "gzip-tx", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 5.46144, "hash": "619ccbb819733826de527d81f588f6d4d1a9ac6fe689adbb845f4c6c9bde9fe1", "instructions:u": 9196660420, "cycles:u": 3463187400}
+{"pair": 6, "case": "inflate", "subset": "gzip-tx", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 5.42324, "hash": "619ccbb819733826de527d81f588f6d4d1a9ac6fe689adbb845f4c6c9bde9fe1", "instructions:u": 9199310464, "cycles:u": 3437821971}
+{"pair": 6, "case": "inflate", "subset": "snap", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 5263.782, "hash": "0c921cb96822c21621cb3c43e1f33d1cb6113ad989c290f4465be3cc76353faf", "instructions:u": 3102099934, "cycles:u": 1053888302}
+{"pair": 6, "case": "inflate", "subset": "snap", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 5205.29272, "hash": "0c921cb96822c21621cb3c43e1f33d1cb6113ad989c290f4465be3cc76353faf", "instructions:u": 3102098969, "cycles:u": 1044104390}
+{"pair": 6, "case": "deflate", "subset": "notifications", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 0.14983, "payload_bytes": 414931, "instructions:u": 753066659, "cycles:u": 198572848}
+{"pair": 6, "case": "deflate", "subset": "notifications", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 0.15266, "payload_bytes": 414931, "instructions:u": 758194957, "cycles:u": 202706145}
+{"pair": 6, "case": "native", "subset": "mixed", "version": "0.6.8", "mode": "burst", "observed": 124643, "burst_p99_ns": 93581, "service_p99_ns": 11950}
+{"pair": 6, "case": "native", "subset": "mixed", "version": "0.6.9", "mode": "burst", "observed": 124643, "burst_p99_ns": 78960, "service_p99_ns": 8540}
+{"pair": 7, "case": "native", "subset": "mixed", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 1.96086, "instructions:u": 12890130777, "cycles:u": 5296147073}
+{"pair": 7, "case": "native", "subset": "mixed", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 1.94318, "instructions:u": 12888749026, "cycles:u": 5231124777}
+{"pair": 7, "case": "native", "subset": "gzip-tx", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 6.37303, "instructions:u": 6302356398, "cycles:u": 2820892725}
+{"pair": 7, "case": "native", "subset": "gzip-tx", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 6.25698, "instructions:u": 6302283379, "cycles:u": 2773057906}
+{"pair": 7, "case": "native", "subset": "snap", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 8366.68871, "instructions:u": 3251232919, "cycles:u": 1093521424}
+{"pair": 7, "case": "native", "subset": "snap", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 8830.25508, "instructions:u": 3250607259, "cycles:u": 1136566193}
+{"pair": 7, "case": "rust", "subset": "gzip-tx", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 7.16104, "instructions:u": 8342399170, "cycles:u": 3207619821}
+{"pair": 7, "case": "rust", "subset": "gzip-tx", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 7.26257, "instructions:u": 8340369786, "cycles:u": 3225082298}
+{"pair": 7, "case": "native", "subset": "plain-tx", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 0.54514, "instructions:u": 3358790764, "cycles:u": 1230806278}
+{"pair": 7, "case": "native", "subset": "plain-tx", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 0.54143, "instructions:u": 3358871333, "cycles:u": 1221401398}
+{"pair": 7, "case": "inflate", "subset": "gzip-tx", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 5.55726, "hash": "619ccbb819733826de527d81f588f6d4d1a9ac6fe689adbb845f4c6c9bde9fe1", "instructions:u": 9199310153, "cycles:u": 3519444214}
+{"pair": 7, "case": "inflate", "subset": "gzip-tx", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 5.47028, "hash": "619ccbb819733826de527d81f588f6d4d1a9ac6fe689adbb845f4c6c9bde9fe1", "instructions:u": 9196659240, "cycles:u": 3473092235}
+{"pair": 7, "case": "inflate", "subset": "snap", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 5166.26078, "hash": "0c921cb96822c21621cb3c43e1f33d1cb6113ad989c290f4465be3cc76353faf", "instructions:u": 3102098434, "cycles:u": 1035090872}
+{"pair": 7, "case": "inflate", "subset": "snap", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 5318.06283, "hash": "0c921cb96822c21621cb3c43e1f33d1cb6113ad989c290f4465be3cc76353faf", "instructions:u": 3102100892, "cycles:u": 1064304318}
+{"pair": 7, "case": "deflate", "subset": "notifications", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 0.14944, "payload_bytes": 414931, "instructions:u": 758134084, "cycles:u": 198168902}
+{"pair": 7, "case": "deflate", "subset": "notifications", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 0.15442, "payload_bytes": 414931, "instructions:u": 753060063, "cycles:u": 202823564}
+{"pair": 7, "case": "native", "subset": "mixed", "version": "0.6.9", "mode": "burst", "observed": 124643, "burst_p99_ns": 82341, "service_p99_ns": 8960}
+{"pair": 7, "case": "native", "subset": "mixed", "version": "0.6.8", "mode": "burst", "observed": 124643, "burst_p99_ns": 86670, "service_p99_ns": 9130}
+{"pair": 8, "case": "native", "subset": "mixed", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 1.91934, "instructions:u": 12889244305, "cycles:u": 5172804045}
+{"pair": 8, "case": "native", "subset": "mixed", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 1.91056, "instructions:u": 12887769686, "cycles:u": 5161399444}
+{"pair": 8, "case": "native", "subset": "gzip-tx", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 6.35293, "instructions:u": 6302239039, "cycles:u": 2831298061}
+{"pair": 8, "case": "native", "subset": "gzip-tx", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 6.26148, "instructions:u": 6302366669, "cycles:u": 2773707465}
+{"pair": 8, "case": "native", "subset": "snap", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 8293.55683, "instructions:u": 3250599062, "cycles:u": 1084349986}
+{"pair": 8, "case": "native", "subset": "snap", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 8463.55571, "instructions:u": 3251201759, "cycles:u": 1097469461}
+{"pair": 8, "case": "rust", "subset": "gzip-tx", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 7.25553, "instructions:u": 8340587527, "cycles:u": 3212902034}
+{"pair": 8, "case": "rust", "subset": "gzip-tx", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 7.16648, "instructions:u": 8344617674, "cycles:u": 3192075655}
+{"pair": 8, "case": "native", "subset": "plain-tx", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 0.55744, "instructions:u": 3358863081, "cycles:u": 1252162029}
+{"pair": 8, "case": "native", "subset": "plain-tx", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 0.54819, "instructions:u": 3358839117, "cycles:u": 1236569405}
+{"pair": 8, "case": "inflate", "subset": "gzip-tx", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 5.5607, "hash": "619ccbb819733826de527d81f588f6d4d1a9ac6fe689adbb845f4c6c9bde9fe1", "instructions:u": 9198757888, "cycles:u": 3515807781}
+{"pair": 8, "case": "inflate", "subset": "gzip-tx", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 5.60183, "hash": "619ccbb819733826de527d81f588f6d4d1a9ac6fe689adbb845f4c6c9bde9fe1", "instructions:u": 9199310530, "cycles:u": 3558174665}
+{"pair": 8, "case": "inflate", "subset": "snap", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 5419.65369, "hash": "0c921cb96822c21621cb3c43e1f33d1cb6113ad989c290f4465be3cc76353faf", "instructions:u": 3102099934, "cycles:u": 1082483677}
+{"pair": 8, "case": "inflate", "subset": "snap", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 5412.05444, "hash": "0c921cb96822c21621cb3c43e1f33d1cb6113ad989c290f4465be3cc76353faf", "instructions:u": 3102098170, "cycles:u": 1075871721}
+{"pair": 8, "case": "deflate", "subset": "notifications", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 0.15204, "payload_bytes": 414931, "instructions:u": 753062414, "cycles:u": 202561935}
+{"pair": 8, "case": "deflate", "subset": "notifications", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 0.15348, "payload_bytes": 414931, "instructions:u": 758230589, "cycles:u": 202934361}
+{"pair": 8, "case": "native", "subset": "mixed", "version": "0.6.8", "mode": "burst", "observed": 124643, "burst_p99_ns": 86921, "service_p99_ns": 10250}
+{"pair": 8, "case": "native", "subset": "mixed", "version": "0.6.9", "mode": "burst", "observed": 124643, "burst_p99_ns": 86991, "service_p99_ns": 10080}
+{"pair": 9, "case": "native", "subset": "mixed", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 1.94876, "instructions:u": 12890028324, "cycles:u": 5239567570}
+{"pair": 9, "case": "native", "subset": "mixed", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 1.93323, "instructions:u": 12889439585, "cycles:u": 5182035473}
+{"pair": 9, "case": "native", "subset": "gzip-tx", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 6.3217, "instructions:u": 6302259863, "cycles:u": 2828074160}
+{"pair": 9, "case": "native", "subset": "gzip-tx", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 6.29789, "instructions:u": 6302251467, "cycles:u": 2783128469}
+{"pair": 9, "case": "native", "subset": "snap", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 8477.8395, "instructions:u": 3251179686, "cycles:u": 1100167814}
+{"pair": 9, "case": "native", "subset": "snap", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 8467.46079, "instructions:u": 3250578013, "cycles:u": 1103009527}
+{"pair": 9, "case": "rust", "subset": "gzip-tx", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 7.22069, "instructions:u": 8342776048, "cycles:u": 3204865884}
+{"pair": 9, "case": "rust", "subset": "gzip-tx", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 7.16572, "instructions:u": 8340562897, "cycles:u": 3188190854}
+{"pair": 9, "case": "native", "subset": "plain-tx", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 0.5427, "instructions:u": 3358700728, "cycles:u": 1226096000}
+{"pair": 9, "case": "native", "subset": "plain-tx", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 0.54136, "instructions:u": 3358647519, "cycles:u": 1219366137}
+{"pair": 9, "case": "inflate", "subset": "gzip-tx", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 5.53672, "hash": "619ccbb819733826de527d81f588f6d4d1a9ac6fe689adbb845f4c6c9bde9fe1", "instructions:u": 9199310473, "cycles:u": 3497426069}
+{"pair": 9, "case": "inflate", "subset": "gzip-tx", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 5.4908, "hash": "619ccbb819733826de527d81f588f6d4d1a9ac6fe689adbb845f4c6c9bde9fe1", "instructions:u": 9198393033, "cycles:u": 3487924534}
+{"pair": 9, "case": "inflate", "subset": "snap", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 5186.38061, "hash": "0c921cb96822c21621cb3c43e1f33d1cb6113ad989c290f4465be3cc76353faf", "instructions:u": 3102097206, "cycles:u": 1049986311}
+{"pair": 9, "case": "inflate", "subset": "snap", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 5347.76828, "hash": "0c921cb96822c21621cb3c43e1f33d1cb6113ad989c290f4465be3cc76353faf", "instructions:u": 3102100840, "cycles:u": 1069811348}
+{"pair": 9, "case": "deflate", "subset": "notifications", "version": "0.6.9", "mode": "cpu", "cpu_ms_per_1000": 0.15122, "payload_bytes": 414931, "instructions:u": 758171544, "cycles:u": 200680444}
+{"pair": 9, "case": "deflate", "subset": "notifications", "version": "0.6.8", "mode": "cpu", "cpu_ms_per_1000": 0.14948, "payload_bytes": 414931, "instructions:u": 753059994, "cycles:u": 198690469}
+{"pair": 9, "case": "native", "subset": "mixed", "version": "0.6.9", "mode": "burst", "observed": 124643, "burst_p99_ns": 81760, "service_p99_ns": 8920}
+{"pair": 9, "case": "native", "subset": "mixed", "version": "0.6.8", "mode": "burst", "observed": 124643, "burst_p99_ns": 80360, "service_p99_ns": 8670}

@@ -1,0 +1,276 @@
+diff --git i/crates/sats/src/bsatn/de.rs w/crates/sats/src/bsatn/de.rs
+index d65ada31a..2f6e692cc 100644
+--- i/crates/sats/src/bsatn/de.rs
++++ w/crates/sats/src/bsatn/de.rs
+@@ -60,6 +60,11 @@ impl<'a, 'de, R: BufReader<'de>> Deserializer<'a, R> {
+         self.get_slice(len)
+     }
+ 
++    pub(crate) fn deserialize_shared_bytes(mut self) -> Result<bytes::Bytes, DecodeError> {
++        let len = self.reborrow().deserialize_len()?;
++        self.reader.get_bytes(len)
++    }
++
+     /// Check the complete span before using an untrusted element count for allocation.
+     fn fixed_payload(mut self, width: usize) -> Result<(usize, &'de [u8]), DecodeError> {
+         let len = self.reborrow().deserialize_len()?;
+diff --git i/crates/sats/src/buffer.rs w/crates/sats/src/buffer.rs
+index 53018e8c1..6206ea3be 100644
+--- i/crates/sats/src/buffer.rs
++++ w/crates/sats/src/buffer.rs
+@@ -195,6 +195,13 @@ pub trait BufReader<'de> {
+         })
+     }
+ 
++    /// Read an owned byte field. A reader backed by shared storage can return
++    /// a view instead of copying. Use the same bounds/errors as `get_slice`.
++    #[inline]
++    fn get_bytes(&mut self, size: usize) -> Result<bytes::Bytes, DecodeError> {
++        Ok(bytes::Bytes::copy_from_slice(self.get_slice(size)?))
++    }
++
+     /// Reads an array of type `[u8; N]` from the input.
+     #[inline]
+     fn get_array<const N: usize>(&mut self) -> Result<&'de [u8; N], DecodeError> {
+diff --git i/crates/sats/src/de/impls.rs w/crates/sats/src/de/impls.rs
+index f5b1c9174..383bed05f 100644
+--- i/crates/sats/src/de/impls.rs
++++ w/crates/sats/src/de/impls.rs
+@@ -1070,12 +1070,21 @@ impl_deserialize!(
+ #[cfg(feature = "blake3")]
+ impl_deserialize!([] blake3::Hash, de => <[u8; blake3::OUT_LEN]>::deserialize(de).map(blake3::Hash::from_bytes));
+ 
+-// TODO(perf): integrate Bytes with Deserializer to reduce copying
+-impl_deserialize!(
+-    [] bytes::Bytes,
+-    de => <Vec<u8>>::deserialize(de).map(Into::into),
+-    de => <&[u8]>::validate(de)
+-);
++impl<'de> Deserialize<'de> for bytes::Bytes {
++    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
++        Vec::<u8>::deserialize(de).map(Into::into)
++    }
++
++    fn deserialize_from_bsatn<R: crate::buffer::BufReader<'de>>(
++        de: crate::bsatn::Deserializer<'_, R>,
++    ) -> Result<Self, crate::buffer::DecodeError> {
++        de.deserialize_shared_bytes()
++    }
++
++    fn validate<D: Deserializer<'de>>(de: D) -> Result<(), D::Error> {
++        <&[u8]>::validate(de)
++    }
++}
+ 
+ #[cfg(feature = "bytestring")]
+ impl_deserialize!(
+diff --git i/sdks/rust/src/websocket.rs w/sdks/rust/src/websocket.rs
+index e8b5f8f7c..a1481eb45 100644
+--- i/sdks/rust/src/websocket.rs
++++ w/sdks/rust/src/websocket.rs
+@@ -39,6 +39,36 @@ type NativeSocket = TcpStream;
+ #[cfg(not(feature = "browser"))]
+ type NativeStream = MaybeTlsStream<NativeSocket>;
+ 
++#[cfg(not(any(feature = "browser", feature = "client-cache", feature = "retain-row-bytes")))]
++struct FrameReader<'a> {
++    owner: &'a Bytes,
++    rest: &'a [u8],
++}
++
++#[cfg(not(any(feature = "browser", feature = "client-cache", feature = "retain-row-bytes")))]
++impl<'a> spacetimedb_sats::buffer::BufReader<'a> for FrameReader<'a> {
++    #[inline]
++    fn get_chunk(&mut self, size: usize) -> Option<&'a [u8]> {
++        self.rest.get_chunk(size)
++    }
++
++    #[inline]
++    fn get_array_chunk<const N: usize>(&mut self) -> Option<&'a [u8; N]> {
++        self.rest.get_array_chunk()
++    }
++
++    #[inline]
++    fn remaining(&self) -> usize {
++        self.rest.len()
++    }
++
++    #[inline]
++    fn get_bytes(&mut self, size: usize) -> Result<Bytes, bsatn::DecodeError> {
++        let field = self.get_slice(size)?;
++        Ok(self.owner.slice_ref(field))
++    }
++}
++
+ #[cfg(all(not(feature = "browser"), not(feature = "tokio-websockets-rustls")))]
+ fn wss_connector() -> Result<Connector, WebSocketError> {
+     Ok(Connector::NativeTls(native_tls::TlsConnector::new()?.into()))
+@@ -112,6 +142,119 @@ mod heartbeat_tests {
+     }
+ }
+ 
++#[cfg(all(test, not(feature = "browser")))]
++mod frame_row_tests {
++    use super::*;
++    use ws::common::{BsatnRowList, QuerySetId, RowSizeHint};
++    use ws::v2::*;
++
++    fn wire(offsets: &[u64]) -> Vec<u8> {
++        let message = ServerMessage::TransactionUpdate(TransactionUpdate {
++            query_sets: [QuerySetUpdate {
++                query_set_id: QuerySetId::new(3),
++                tables: [TableUpdate {
++                    table_name: "example".into(),
++                    rows: [TableUpdateRows::EventTable(EventTableRows {
++                        events: BsatnRowList::new(
++                            RowSizeHint::RowOffsets(offsets.into()),
++                            b"abcdefgh".as_slice().into(),
++                        ),
++                    })]
++                    .into(),
++                }]
++                .into(),
++            }]
++            .into(),
++        });
++        let mut frame = vec![ws::common::SERVER_MSG_COMPRESSION_TAG_NONE];
++        frame.extend(bsatn::to_vec(&message).unwrap());
++        frame
++    }
++
++    fn events(m: ServerMessage) -> BsatnRowList {
++        let ServerMessage::TransactionUpdate(tx) = m else {
++            panic!()
++        };
++        let TableUpdateRows::EventTable(e) = &tx.query_sets[0].tables[0].rows[0] else {
++            panic!()
++        };
++        e.events.clone()
++    }
++
++    #[test]
++    fn small_frames_share_only_when_the_queue_is_empty_and_rows_are_transient() {
++        let (q, _rx) = mpsc::unbounded();
++        for size in [4096, 4097] {
++            let mut raw = wire(&[0, 4]);
++            let row_start = raw.len() - 8;
++            raw.resize(size, 0); // legal ignored trailing data
++            let bytes = Bytes::from(raw);
++            let m = WsConnection::parse_native_response(&bytes, &q).unwrap();
++            let data = events(m).into_inner().1;
++            assert_eq!(data, b"abcdefgh"[..]);
++            assert_eq!(
++                data.as_ptr() == bytes[row_start..].as_ptr(),
++                size == 4096 && !cfg!(any(feature = "client-cache", feature = "retain-row-bytes"))
++            );
++            drop(bytes);
++            assert_eq!(data, b"abcdefgh"[..]);
++        }
++        let bytes = Bytes::from(wire(&[0]));
++        q.unbounded_send(WsConnection::parse_native_response(&bytes, &q).unwrap())
++            .unwrap();
++        let data = events(WsConnection::parse_native_response(&bytes, &q).unwrap())
++            .into_inner()
++            .1;
++        assert_ne!(data.as_ptr(), bytes[bytes.len() - 8..].as_ptr());
++    }
++
++    #[test]
++    fn short_reads_invalid_fields_and_trailing_bytes_match_the_slice_decoder() {
++        let (q, _rx) = mpsc::unbounded();
++        let check = |wire: Vec<u8>| {
++            let bytes = Bytes::from(wire);
++            let result =
++                |r: Result<ServerMessage, WsError>| r.map(|m| bsatn::to_vec(&m).unwrap()).map_err(|e| format!("{e:?}"));
++            assert_eq!(
++                result(WsConnection::parse_response(&bytes)),
++                result(WsConnection::parse_native_response(&bytes, &q))
++            );
++        };
++        let valid = wire(&[0, 4]);
++        for end in 0..=valid.len() {
++            check(valid[..end].to_vec());
++        }
++        for i in 0..valid.len() {
++            let mut corrupted = valid.clone();
++            corrupted[i] = 255;
++            check(corrupted);
++        }
++        let mut oversized = valid.clone();
++        let n = oversized.len();
++        oversized[n - 12..n - 8].fill(255);
++        check(oversized);
++        check([valid.as_slice(), b"trailing"].concat());
++        // The envelope carries unvalidated offset values; typed decoding owns
++        // the existing errors (including range panics for out-of-span offsets).
++        // Keep the same stage and result for each layout.
++        for offsets in [&[0, 4][..], &[0, 3], &[1], &[9], &[4, 0], &[u64::MAX], &[0, 0]] {
++            let raw = Bytes::from(wire(offsets));
++            let typed = |m| {
++                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++                    crate::spacetime_module::parse_row_list_as_inserts::<u32>(events(m))
++                        .map(|u| u.inserts.iter().map(|r| r.row).collect::<Vec<_>>())
++                        .map_err(|e| format!("{e:?}"))
++                }))
++                .ok()
++            };
++            assert_eq!(
++                typed(WsConnection::parse_native_response(&raw, &q).unwrap()),
++                typed(WsConnection::parse_response(&raw).unwrap()),
++            );
++        }
++    }
++}
++
+ #[cfg(all(test, not(feature = "browser")))]
+ #[tokio::test]
+ async fn plaintext_transport_runs_the_sdk_message_loop() {
+@@ -567,6 +710,35 @@ impl WsConnection {
+         }
+     }
+ 
++    #[cfg(not(feature = "browser"))]
++    pub(crate) fn parse_native_response(
++        bytes: &Bytes,
++        _incoming: &mpsc::UnboundedSender<ws::v2::ServerMessage>,
++    ) -> Result<ws::v2::ServerMessage, WsError> {
++        // Only short, live, cacheless transactions: cached/retained rows or a
++        // snapshot could otherwise keep a large frame alive for one tiny row.
++        #[cfg(not(any(feature = "client-cache", feature = "retain-row-bytes")))]
++        if bytes.len() <= 4096 {
++            // v2 ServerMessage::TransactionUpdate is sum variant 4.
++            if let [ws::common::SERVER_MSG_COMPRESSION_TAG_NONE, 4, ..] = bytes.as_ref()
++                && _incoming.is_empty()
++            {
++                // The socket may have split even a small frame from a large
++                // receive slab. With a single producer and serial parse loop,
++                // at most one queued envelope plus the one being parsed can
++                // hold such slabs, independent of the raw queue depth.
++                let mut reader = FrameReader {
++                    owner: bytes,
++                    rest: &bytes[2..],
++                };
++                return bsatn::from_reader(&mut reader)
++                    .map(ws::v2::ServerMessage::TransactionUpdate)
++                    .map_err(|source| WsError::DeserializeMessage { source });
++            }
++        }
++        Self::parse_response(bytes)
++    }
++
+     #[cfg(feature = "browser")]
+     pub(crate) fn encode_message(msg: ws::v2::ClientMessage) -> WebSocketMessage {
+         WebSocketMessage::Binary(bsatn::to_vec(&msg).unwrap().into())
+@@ -645,10 +817,10 @@ impl WsConnection {
+                     },
+ 
+                     Ok(Some(message)) if message.is_binary() => {
+-                        let bytes = message.into_payload();
++                        let bytes: Bytes = message.into_payload().into();
+                         idle = false;
+                         record_metrics(bytes.len());
+-                        match Self::parse_response(&bytes) {
++                        match Self::parse_native_response(&bytes, &incoming_messages) {
+                             Err(e) => maybe_log_error!(
+                                 &extra_logging,
+                                 "Error decoding WebSocketMessage::Binary payload",

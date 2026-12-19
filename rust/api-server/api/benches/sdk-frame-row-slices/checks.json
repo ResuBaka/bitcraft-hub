@@ -1,0 +1,30 @@
+{
+  "sdk_revision": "f22bb32014d3377218375b6a033d3d74775027c9",
+  "wire_sha256": "c5c7878915085400621d32396d72a8d93c37ca80e6e2fc13859a3613a3bb3997",
+  "frames": {
+    "plain_initial_connection": 1,
+    "gzip_subscribe_applied": 6,
+    "plain_transaction": 104116,
+    "gzip_transaction": 20521
+  },
+  "plain_transaction_wire_bytes": {
+    "sum": 41606085,
+    "min": 90,
+    "max": 1022
+  },
+  "sdk_tests": {
+    "default_lib": {"passed": 41, "ignored": 1},
+    "no_default_lib": {"passed": 39, "ignored": 1},
+    "retain_row_bytes_no_default_lib": {"passed": 39, "ignored": 1},
+    "streaming_no_default_lib": {"passed": 39, "ignored": 1},
+    "streaming_decompression_integration": {"passed": 9},
+    "sats_lib": {"passed": 59, "ignored": 1},
+    "wasm32_browser_check": "passed"
+  },
+  "synthetic_native_loopback": {
+    "cacheless": "callback order + capture bytes passed",
+    "client_cache": "callback order + capture bytes passed",
+    "retain_row_bytes": "callback order + capture bytes passed",
+    "connections_per_mode": 2
+  }
+}

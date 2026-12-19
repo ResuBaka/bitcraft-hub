@@ -1,5 +1,7 @@
 # Remaining large snapshot writers
 
+> Historical writer benchmark. See [current sync workers](README.md#sync-workers) for the staged regional snapshot paths.
+
 This pass targets the five remaining shared-reconciler snapshot writers with
 multi-megabyte peaks in the passive-craft/vault trace, plus two substantial
 writers outside it: extraction recipes and the player-state DB queue.

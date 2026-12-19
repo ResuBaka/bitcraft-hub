@@ -346,9 +346,7 @@ fn churn(map: &impl Store, cfg: &Config, pinned: bool) {
     checkpoint("after_release_and_followup");
 }
 
-fn run<M: Store>(cfg: &Config) {
-    checkpoint("before_load");
-    let map = M::default();
+fn run(cfg: &Config, map: impl Store) {
     let begin = Instant::now();
     for id in 0..cfg.rows {
         map.view().put(id, Row::new(id, 0));
@@ -385,13 +383,13 @@ fn run<M: Store>(cfg: &Config) {
 }
 
 fn main() -> Result<(), String> {
-    const USAGE: &str = "usage: cache-map-profile <dashmap|clashmap|papaya|scc-map|scc-index> <load|mixed|scan|churn|pinned> [rows] [ops] [readers]";
+    const USAGE: &str = "usage: cache-map-profile <dashmap|clashmap|papaya|scc-map|scc-index> <load|mixed|scan|churn|pinned> [rows] [ops] [readers] [scc-map-capacity]";
     let args: Vec<_> = env::args().skip(1).collect();
     if args.as_slice() == ["--help"] {
         println!("{USAGE}");
         return Ok(());
     }
-    if !(2..=5).contains(&args.len()) {
+    if !(2..=5).contains(&args.len()) && !(args.len() == 6 && args[0] == "scc-map") {
         return Err(USAGE.into());
     }
     let case = match args[1].as_str() {
@@ -430,8 +428,9 @@ fn main() -> Result<(), String> {
     ) {
         return Err(USAGE.into());
     }
+    let capacity = number(5, 0, "scc-map-capacity")? as usize;
     println!(
-        "backend={} case={} rows={} ops={} readers={} dashmap_inline_more={} clashmap_inline={} scc_simd={}",
+        "backend={} case={} rows={} ops={} readers={} dashmap_inline_more={} clashmap_inline={} scc_simd={} scc_map_capacity={capacity}",
         args[0],
         args[1],
         cfg.rows,
@@ -441,12 +440,13 @@ fn main() -> Result<(), String> {
         cfg!(feature = "clashmap-inline"),
         scc_simd(),
     );
+    checkpoint("before_load");
     match args[0].as_str() {
-        "dashmap" => run::<dashmap::DashMap<_, _>>(&cfg),
-        "clashmap" => run::<clashmap::ClashMap<_, _>>(&cfg),
-        "papaya" => run::<papaya::HashMap<_, _>>(&cfg),
-        "scc-map" => run::<scc::HashMap<_, _>>(&cfg),
-        "scc-index" => run::<scc::HashIndex<_, _>>(&cfg),
+        "dashmap" => run(&cfg, dashmap::DashMap::default()),
+        "clashmap" => run(&cfg, clashmap::ClashMap::default()),
+        "papaya" => run(&cfg, papaya::HashMap::default()),
+        "scc-map" => run(&cfg, scc::HashMap::with_capacity(capacity)),
+        "scc-index" => run(&cfg, scc::HashIndex::default()),
         _ => unreachable!(),
     }
     Ok(())

@@ -1,5 +1,7 @@
 # Passive craft and vault snapshot writes
 
+> Historical writer benchmark. See [current sync workers](README.md#sync-workers) for the staged regional snapshot paths.
+
 These were the largest remaining changed-row writers in the inventory follow-up
 trace. At the same global peak they accounted for 43.0 MB and 39.2 MB,
 respectively. The new snapshot paths use one PostgreSQL `INSERT ... UNNEST ...

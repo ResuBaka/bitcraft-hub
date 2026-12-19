@@ -1,0 +1,77 @@
+{
+  "sdk_commit": "33b669986d612fab53ee5069377c46c1bbef0681",
+  "rustc_tests": "1.93.0",
+  "private_tests": {
+    "sats": {
+      "passed": 59,
+      "ignored": 1
+    },
+    "cache+gzip SDK": {
+      "passed": 43,
+      "ignored": 1
+    },
+    "cache+gzip streaming integration": {
+      "passed": 9,
+      "ignored": 0
+    },
+    "cacheless+gzip SDK": {
+      "passed": 41,
+      "ignored": 1
+    },
+    "cacheless+gzip streaming integration": {
+      "passed": 9,
+      "ignored": 0
+    },
+    "retain+gzip SDK": {
+      "passed": 41,
+      "ignored": 1
+    },
+    "retain+gzip streaming integration": {
+      "passed": 9,
+      "ignored": 0
+    },
+    "cacheless gzip-off SDK": {
+      "passed": 39,
+      "ignored": 1
+    }
+  },
+  "private_wasm_browser_native_small_gzip_check": "passed",
+  "loopback_and_capture": [
+    "base cacheless",
+    "candidate cacheless",
+    "candidate retain-row-bytes",
+    "candidate client-cache"
+  ],
+  "ordered_loops_per_mode": 2,
+  "driver_lock_sha256": "e3d925ce199f1543757a4131bc8f4a70b8bc55ad3dcaf1a4b9c06e01b5a71c26",
+  "release_binaries": {
+    "base": {
+      "sha256": "744837d968c1e4dc3ba0876d0840576fca39c73c15b1b974842b11d3184e1558",
+      "gnu_size_text": 9592208
+    },
+    "candidate": {
+      "sha256": "caee8bb905f30358fef7835e7536f658ddf5b743d5fcee1a9e6db4702eb54105",
+      "gnu_size_text": 9595719
+    },
+    "base-count": {
+      "sha256": "3ce9f8ee207dd72ef87c21f3e9a5c4163eb8f664438372f9054cb30dcf5420dc",
+      "gnu_size_text": 9706981
+    },
+    "candidate-count": {
+      "sha256": "91a538eb4428253b097d42a90f3b1fb368f7cc80d74529e0d3dd5f8a6f32d19b",
+      "gnu_size_text": 9712698
+    }
+  },
+  "aggregate_sample_counts": {
+    "cpu": 200,
+    "alloc": 10,
+    "parity": 4,
+    "latency": 24
+  },
+  "headline_order_balanced_blocks": {
+    "definition": "geometric mean of C/B CPU ratios in each consecutive AB + BA quartet",
+    "total": 20,
+    "lower": 11,
+    "median_pct": -0.179
+  }
+}

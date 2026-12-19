@@ -1,14 +1,20 @@
 # Ranking benchmarks
 
+For upstream SDK snapshot CPU, small-message latency and reconnect comparisons,
+see the [TLS transport benchmark](sdk-transport/README.md).
 For the next stage, see [gzip and BSATN decoder CPU](sdk-decode/README.md).
 For uncompressed transactions, see [CPU and burst latency through row callbacks](sdk-live/README.md).
 For callback lookup cost and listener removal checks, see the [single-lookup replay](sdk-callback-lookup/README.md).
 For the SDK currently used by the API, see [borrowed cacheless row pairs](sdk-borrowed-pair/README.md)
 and [native small gzip](sdk-small-gzip-native/README.md).
+For the gzip backend version comparison, see [zlib-rs 0.6.8 → 0.6.9](zlib-rs-0.6.9/README.md).
+For the flate2 gzip header parser experiment, see [buffered optional fields](flate2-gzip-headers/README.md).
 For PostgreSQL writes after callback coalescing, see the [live progressive-action upsert comparison](live-progressive-writes/README.md).
 
 For the standalone DashMap, ClashMap, Papaya, and SCC Heaptrack comparison, see
 [cache-map profiling](cache-maps/README.md).
+For player equipment reads, metadata refreshes and regional writes, see
+the [equipment cache replay](equipment/README.md).
 
 ## Heaptrack allocation profiling
 
@@ -58,7 +64,9 @@ Cancellation cannot preempt synchronous SDK callbacks or blocking code. Existing
 database error handling/best-effort event retry limits are unchanged; graceful
 shutdown is not a new durability guarantee.
 
-`startup_memory` stderr snapshots mark `shutdown_requested`,
+Shutdown memory snapshots are off by default. Set `memory_snapshots = true`
+under `[shutdown]` or set `BITCRAFT_HUB_API__SHUTDOWN__MEMORY_SNAPSHOTS=true`
+to enable them. The `startup_memory` stderr snapshots mark `shutdown_requested`,
 `shutdown_drained_state_retained`, and `shutdown_state_dropped`. Compare the same
 duration, regions, queue backend and chunk settings, and verify **Graceful
 shutdown complete** in logs. A fixed duration does not ensure equivalent sync
@@ -132,19 +140,19 @@ not a transaction across both maps. Snapshot/database reconciliation and worker
 ordering are unchanged. Rebuild/restart and repeat the same full-sync capture to
 measure RSS and allocation changes; no whole-process saving is assumed yet.
 
-## Inventory snapshot JSON decoding
+## Inventory JSON decoding
 
-Inventory snapshot comparison now uses `inventory::db_row::InventoryDbRow`, a
-read-only projection with a transparent typed `Vec<Pocket>` JSON wrapper.
+Inventory snapshot comparison and all `service::Query` methods returning full
+inventory models use `entity::inventory::InventoryDbRow`, a read-only projection
+with a transparent typed `Vec<Pocket>` JSON wrapper.
 SeaORM's normal `Vec<Pocket>` extraction first decodes a generic
 `serde_json::Value` tree (allocating maps, key strings and enum strings), then
 converts each element. The wrapper selects SeaORM/SQLx's direct `Json<Self>`
-decoder on PostgreSQL instead. Only the existing-row snapshot comparison query
-uses this projection; entity types, other inventory reads, JSON storage/writes,
-selected SQL columns, regional filters, batch sizes and reconciliation ordering
-are unchanged. Decode failures still abort reconciliation before stale deletion.
+decoder on PostgreSQL instead. The projection preserves the public model, JSON
+storage and writes, selected columns, filters and ordering. Malformed rows fail
+the whole service query and abort snapshot reconciliation before stale deletion.
 
-Two ignored allocation workloads in `api/src/inventory/db_row.rs` each decode
+Two ignored allocation workloads in `entity/src/inventory/db_row.rs` each decode
 10,000 arrays of 96 pockets (empty slots, item/cargo stacks, optional durability),
 asserting equal results. The legacy workload calls SeaORM's actual
 `TryGetableFromJson::from_json_vec` after generic JSON parsing. A local Heaptrack
@@ -158,7 +166,7 @@ run with the optimized test profile/system allocator measured:
 This is ~99.2% fewer allocation calls for this synthetic decoder workload, not a
 whole-server RSS/throughput claim. Captures are
 `/tmp/opencode/inventory-json-{legacy,direct}-exact.zst`. To reproduce, build with
-`cargo test -p api --lib --no-run --jobs 4`, then run the printed test executable
+`cargo test -p entity --lib --no-run --jobs 4`, then run the printed test executable
 under Heaptrack with one of these exact test names and `--ignored --exact`:
 
 - `inventory::db_row::tests::profile_legacy_json_decoding`
@@ -258,10 +266,10 @@ creating members or changing lengths. Skill boards created later inherit the
 hint, and all structures can still grow beyond it (for example, experience-only
 players or concurrent database changes).
 
-Temporary pending-map reservations are capped at 16,384 entries per board and
-the changed-player scratch at 8,192, matching the existing bounded-retention
-policy instead of permanently reserving full-player batches. HashMap capacity
-can round up. Bucket BTreeMaps have no reservation API and remain demand-grown.
+Pending maps and changed-player scratch reserve at most 1,024 entries per
+board. After publishing, maps larger than 2,048 capacity shrink toward 1,024;
+HashMap capacity can round up. These limits affect reuse, not accepted batch
+sizes. Bucket BTreeMaps have no reservation API and remain demand-grown.
 This is a global player-count hint, so sparsely populated boards can reserve more
 than needed; it is not a per-board membership estimate.
 
@@ -720,6 +728,115 @@ notification order, refreshed metadata, and all level thresholds. CPU/allocation
 effects still need a rebuilt equivalent-workload profile; retained indexes trade
 some worker memory for avoiding scans and repeated ActiveModel construction.
 
+### Sync workers
+
+Run from `rust/api-server`. These optimizations are enabled by default.
+
+| Feature | What changes | What to compare |
+|---|---|---|
+| Location (default) | Coalesce into plain models and bind typed SQLx arrays. Filter unchanged locations before snapshot upserts; guard live updates too. | `location_db_unchanged_rows_total`, `location_db_received_rows_total{operation="upsert"}`, PostgreSQL updates and WAL |
+| Health (default) | Binary COPY into a transaction-local table. For empty regions on PostgreSQL 15+, use MERGE. Otherwise compare within the region and upsert differences on the global entity key. | `Reconciled staged resource health snapshot` logs: `cold_merge`, `copied`, `written`, `deleted`, `elapsed_ms` |
+| Vault (default) | Read one packed value per vault. Use packed pages of at most 32,768 records for oversized saved vaults or partitioned input. | `vault_state/snapshot.rs` CPU, database CPU and vault comparison time |
+| Roads (default) | Stage surface locations linearly, join against paving, then build counts by chunk. Use keyed `foldhash` for internal indexes and a bounded FIFO for unmatched live updates. | Join CPU and peak heap in both snapshot orders, eviction cost at 2,048 pending locations |
+| Complete regional snapshots | Stage traveler tasks, buildings, placeables, passive crafts and experience in batches of at most 3,000 rows. Reject duplicate keys, merge differences and prune only the source region in one transaction. | API and database CPU, target updates, rollback after a failed batch |
+| Partial housing snapshots | Flush previous live writes, then compare permissions, portals and dimensions using bounded array binds. Absent IDs are never pruned. | Target updates, WAL and preservation of insert-only dimension columns |
+| Inventory | Check exact JSONB wire bytes against incoming pockets; use the typed decoder on any mismatch. | Inventory comparison CPU, allocations and decode errors |
+| Startup rankings | Stream a pair of skill-ordered arrays per player, reuse the skill boards and resolve the player once. | Startup CPU and canonical `/leaderboard` output |
+
+For a live comparison, set `SYNC_TEST_URL` to a migrated database copy. Use the
+environment variable below because settings from `.env` take precedence over CLI
+arguments.
+
+```sh
+CARGO_TARGET_DIR=target/heaptrack CARGO_PROFILE_RELEASE_DEBUG=2 cargo gc build --release --features system-allocator --jobs 4
+
+BITCRAFT_HUB_API__DATABASE__URL="${SYNC_TEST_URL:?set SYNC_TEST_URL to a migrated copy}" \
+  target/heaptrack/release/bitcraft-hub-api serve --shutdown-after-seconds 360
+```
+
+Run each build against its own copy of the same migrated database, with one
+sync writer per database. Measure both empty and populated health regions.
+Health snapshots commit the merge and regional stale deletion together; live
+messages stay ordered behind that transaction. Location snapshots cover only
+part of a region and never delete absent keys. No new migrations are needed.
+Raw SQLx queries bypass SeaORM's query counter. Compare process CPU and database
+CPU separately, and check drain status as well as `scripts/worker_metrics.py`.
+
+For focused checks, set `SYNC_TEST_URL` to a disposable PostgreSQL database.
+The ignored tests below only use temporary tables and need no upstream connection.
+
+```sh
+export RUST_MIN_STACK=33554432
+features=tokio-worker-queues,spacetimedb-tokio-websockets-rustls
+cargo test --locked -p api --lib --features "$features" -- \
+  location_state::bitcraft:: websocket::resource_health:: \
+  vault_state::snapshot:: websocket::atlas_roads:: websocket::initial_batches::
+
+FIXED_SHAPE_TEST_DATABASE_URL="${SYNC_TEST_URL:?set SYNC_TEST_URL}" RESOURCE_HEALTH_TEST_URL="$SYNC_TEST_URL" \
+VAULT_TEST_DATABASE_URL="$SYNC_TEST_URL" \
+cargo test --locked -p api --lib --features "$features" -- --ignored --test-threads=1 \
+  generated_fixed_shape_statements_execute_on_postgres snapshots_skip_unchanged_rows_but_apply_moves \
+  mirrors_health_and_reconciles_despawned_nodes cold_and_warm_snapshots_move_ids \
+  postgres_entity_snapshot_handles_moves postgres_packed_vaults_group_sparse_ids \
+  staged_snapshots_move_keys jsonb_comparison_matches_typed_decode partial_housing_keeps_absent_rows \
+  overlapping_ownership_results_return_each_inventory_once
+```
+
+### Measuring steady state
+
+Use a migrated, warmed database copy per variant. Replay the same recorded
+updates at their original rate. Check that initial processing has finished and
+the queue backlog has returned to normal live batches before measuring.
+Separate live-only traffic from reads and WebSocket fan-out; compare API and
+PostgreSQL CPU deltas independently. Check sent/received counts after drain,
+database contents and canonical endpoint responses. For road requests include
+both new and repeated views.
+
+Record resident memory from the uninstrumented server separately from live
+allocated bytes. Heaptrack can record with `--raw` for offline interpretation
+with the original debug binary. On Linux/glibc, `system-allocator` requests
+page reclamation after large health snapshots. Normal releases use mimalloc.
+SQLx resizes pooled buffers on return. See `vendor/tokio-websockets/PATCH.md`
+for the SDK transport change and how to retire it.
+
+Steady-state writes use [nullable craft arrays](craft-activity/README.md),
+the existing five-array vault statement and [progressive action arrays](live-progressive-writes/README.md)
+above two distinct upserts. Vary timer batch lengths when measuring prepared
+statement retention. For WebSockets, measure idle and actively subscribed
+clients with negotiated compression. The initial receive buffer is 4 KiB
+and can grow. The server offers up to 8 KiB of outbound DEFLATE history;
+the peer's incoming message window and the application queue limit are
+independent of this setting.
+
+### Compact state and queued snapshots
+
+Measure resident indexes after every regional subscription is ready. Track
+resource-health and location snapshots separately: the number of unprocessed
+blocks and the independent world-map subscription can dominate the heap.
+Attribute allocations in `api/src/compact.rs` to the calling index or worker.
+
+- Roads join the snapshot by entity ID, then replace the join table with
+  sorted pages keyed by the upper 46 ID bits. Each spatial chunk has a sorted
+  vector of distinct (offset, material) pairs; only overlaps need counters.
+  Up to eight rendered views (2 MiB of JSON total) are shared until readiness,
+  cell membership, tiers or connections change. Test
+  duplicate IDs, interleaved updates, wide coordinates, dictionary overflow,
+  overlapping cells and FIFO eviction with `websocket::atlas_roads::tests`.
+  Replay identical snapshots in both arrival orders. Measure join CPU separately
+  from SDK decoding and viewport requests. Verify material counts and compare
+  canonical road responses after the same live events.
+- Claim indexes select relative or full IDs and 16- or 32-bit claim slots
+  independently. Run the ignored `profile_claim_index_initial_join` test with
+  `--nocapture` to compare both callback orders and ID spans.
+- Equipment caches visible slot data only. Trade-order scans count traveler
+  markers but resolve only player orders. Tests: `player_state::equipment::tests`,
+  `trading_orders::` and `inventory::stats::tests`.
+- Resource-health and location workers pack complete vectors before enqueueing.
+  Blocks preserve input order and use checked full-width fallbacks. They are
+  storage units, not flush or reconciliation boundaries. Run `compact::tests`,
+  `websocket::resource_health::` and `location_state::bitcraft::` with both worker
+  queue backends. Compare sent minus received alongside heap bytes.
+
 ### Broadcast routing, shared inventory descriptions, and crafting batches
 
 Broadcast topics now use a three-slot inline list. Fixed topic names are borrowed;
@@ -727,9 +844,30 @@ skill-specific formatted names remain owned. Topics are built once per message.
 Fan-out scans matching clients directly under one read guard, without recipient
 vectors or awaits inside that guard. Topic order, overlapping-subscription duplicate
 deliveries, the 2,000-message in-flight bound, and slow-client disconnect behavior
-are preserved. Keyed subscriptions cannot match a global (`None`) topic. Socket
-writers encode borrowed messages rather than deep-cloning before serialization.
-Per-recipient owned messages remain, avoiding a broad channel/protocol redesign.
+are preserved. Keyed subscriptions cannot match a global (`None`) topic.
+
+Standard socket queues share each broadcast via an `Arc`, including deliveries
+through overlapping topics. The first writer for each encoding generates the
+uncompressed JSON or MessagePack bytes; other writers reuse those bytes.
+Compression and successful-write metrics remain per connection. Writers flush up
+to eight immediately available frames together, stopping at 16 KiB of payload
+or on shutdown. They never wait for more frames. Each burst has one ten-second
+write deadline; only confirmed flushes count toward successful delivery metrics.
+`websocket_outbound_bursts_total{messages="1"…"8"}` records the size distribution.
+On the local 64-bit build, the 1,992 queued slots reserve 15,936 bytes per
+connection (8-byte pointer) versus 335,832 bytes in the original queue of
+1,999 inline messages (168-byte enum). This is slot storage,
+not an RSS measurement: outstanding messages and their encoded bytes are held
+separately. Atlas streams use their own queues.
+
+Set `BITCRAFT_HUB_API__SPACETIMEDB__WAIT_FOR_RESOURCE_HEALTH=true` to hold
+regional startup slots through resource-health reconciliation (default: false).
+With this option on, compare `bitcraft_regional_snapshot_wait_seconds` with
+`worker_initial_queue_seconds` and `worker_initial_processing_seconds` for
+`worker="resource_health_state"`. These distinguish time waiting to subscribe
+from time in the worker queue and time processing a snapshot. Slots limit
+concurrent snapshots, not bytes or the number of live messages. Both snapshot
+and live resource-health writes use the same three-array PostgreSQL upsert.
 
 Inventory expanded descriptions are immutable `Arc<Model>` snapshots with unchanged
 JSON, MessagePack, and TypeScript shapes. The inventory worker caches at most 256

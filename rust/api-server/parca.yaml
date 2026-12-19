@@ -1,0 +1,16 @@
+object_storage:
+  bucket:
+    type: "FILESYSTEM"
+    config:
+      directory: "./tmp"
+
+scrape_configs:
+  - job_name: "rust-app"
+    scrape_interval: "10s"
+    static_configs:
+      - targets: ["172.17.0.1:8000"]
+    profiling_config:
+      pprof_config:
+        heap:
+          enabled: true
+          path: /debug/pprof/heap
