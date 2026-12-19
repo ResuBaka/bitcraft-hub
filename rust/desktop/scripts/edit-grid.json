@@ -1,0 +1,8 @@
+{
+  "events": [
+    { "t": 0.1, "type": "tap", "key": "edit-layout-101" },
+    { "t": 0.5, "type": "drag", "key": "move-activity", "dx": 235, "dy": 0, "dur": 0.25 },
+    { "t": 1.0, "type": "drag", "key": "resize-activity", "dx": 59, "dy": 40, "dur": 0.25 },
+    { "t": 1.5, "type": "tap", "key": "edit-layout-101" }
+  ]
+}

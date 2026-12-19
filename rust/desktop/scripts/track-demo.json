@@ -1,0 +1,7 @@
+{
+  "events": [
+    { "t": 0.1, "type": "tap", "key": "search" },
+    { "t": 0.3, "type": "type", "text": "Rowan" },
+    { "t": 0.8, "type": "tap", "key": "add-103" }
+  ]
+}

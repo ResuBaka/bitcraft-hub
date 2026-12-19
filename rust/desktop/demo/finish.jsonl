@@ -1,0 +1,5 @@
+{"t":"CraftProgressChanged","c":{"player_id":"101","craft_id":"a1","progress":30,"lock_expiration":"2023-11-14T22:14:20Z"}}
+{"t":"PassiveCraftChanged","c":{"player_id":"101","craft_id":"p2","status":"Complete","slot":0,"timestamp":"2023-11-14T22:15:20Z"}}
+{"t":"PassiveCraftChanged","c":{"player_id":"101","craft_id":"p3","status":"Processing","slot":1,"timestamp":"2023-11-14T22:15:20Z"}}
+{"t":"PlayerStatsChanged","c":{"player_id":"101","stats":{"player_id":"101","available":true,"health":86,"max_health":100,"stamina":40,"max_stamina":80}}}
+{"t":"PlayerActivityChanged","c":{"player_id":"101","activity":{"player_id":"101","signed_in":true,"available":true,"server_time_ms":1700000120000,"actions":[]}}}

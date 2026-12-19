@@ -16,6 +16,12 @@
 
 # Setup
 
+## Desktop proof of concept
+
+The [Rune desktop app](rust/desktop/) opens directly to Account Overview. Run
+`cargo run --locked --manifest-path rust/desktop/Cargo.toml` and choose **Try preview**
+to explore it without a server.
+
 ## Frontend
 
 We are using **Bun** for the frontend part which can be found in the frontend folder.
