@@ -31,6 +31,22 @@ useSeoMeta({
       <UCard>
         <div class="flex h-full flex-col items-start gap-4">
           <div>
+            <h2 class="text-lg font-semibold">Equipment Reroll Planner</h2>
+            <p class="mt-1 text-sm text-muted">
+              Build a basket of gear and estimate the crafts, rerolls and materials to reach your
+              target rarities.
+            </p>
+          </div>
+          <UButton
+            to="/tools/reroll-planner"
+            label="Open Reroll Planner"
+            trailing-icon="i-lucide-arrow-right"
+          />
+        </div>
+      </UCard>
+      <UCard>
+        <div class="flex h-full flex-col items-start gap-4">
+          <div>
             <h2 class="text-lg font-semibold">Claim Planner</h2>
             <p class="mt-1 text-sm text-muted">
               Plan paving, claim tiles and buildings together on a layered hex grid.

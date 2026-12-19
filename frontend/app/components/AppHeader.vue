@@ -41,6 +41,10 @@ const items = computed(() => [
         to: "/tools/account-overview",
       },
       { label: "Claim Planner", to: "/tools/claim-planner" },
+      {
+        label: "Equipment Reroll Planner",
+        to: "/tools/reroll-planner",
+      },
     ],
   },
 ]);
