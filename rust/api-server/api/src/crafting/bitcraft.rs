@@ -132,9 +132,9 @@ pub(crate) fn start_worker_progressive_action_state(
     });
 }
 
-// Lowest coalesced upsert count in the measured large-flush capture;
-// no latency win for 1–2 rows. See benches/live-progressive-writes.
-const LIVE_UNNEST_MIN_ROWS: usize = 144;
+// Keep only the two tiny VALUES shapes. Variable timer batches otherwise
+// accumulate separate prepared statements (and type vectors) on every connection.
+const LIVE_UNNEST_MIN_ROWS: usize = 3;
 
 #[derive(Default)]
 struct PendingActions {

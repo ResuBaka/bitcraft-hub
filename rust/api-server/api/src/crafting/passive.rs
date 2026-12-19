@@ -1,3 +1,4 @@
+use crate::websocket::snapshot_write::staged;
 use crate::{
     AppState,
     websocket::{
@@ -5,7 +6,6 @@ use crate::{
         worker_channel::UnboundedReceiver,
     },
 };
-use crate::websocket::snapshot_write::{Writer, passive_crafts};
 use entity::passive_craft_state::{Column, Entity, Model};
 use game_module::module_bindings::PassiveCraftState;
 use sea_orm::{ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, sea_query};
@@ -69,18 +69,14 @@ impl Pending {
             tracing::error!(region, "Passive craft snapshot aborted after failed flush");
             return;
         }
-        if let Err(error) = crate::websocket::initial_sync::reconcile::<Entity, _, _, _, _, _>(
-            &state.conn,
-            Column::Region,
-            region,
-            Writer::Fixed(passive_crafts),
-            batch_size,
-            rows.into_iter().map(|row| Model::from_wire(row, region)),
-            |row| row.entity_id,
-            |ids| sea_orm::Condition::all().add(Column::EntityId.is_in(ids.iter().copied())),
-            |_, _| {},
-        )
-        .await
+        if let Err(error) = staged::PASSIVE
+            .reconcile(
+                &state.conn,
+                region,
+                batch_size,
+                rows.into_iter().map(|row| Model::from_wire(row, region)),
+            )
+            .await
         {
             tracing::error!(%error, region, "Could not reconcile passive crafts");
         }
@@ -172,7 +168,8 @@ mod tests {
     async fn snapshot_flushes_before_reconciliation() {
         let model = Model::from_wire(wire(1), 4);
         let db = MockDatabase::new(DbBackend::Postgres)
-            .append_query_results([vec![model.clone()], vec![]])
+            .append_query_results([vec![model.clone()]])
+            .append_exec_results(vec![sea_orm::MockExecResult::default(); 5])
             .into_connection();
         let mut pending = Pending::default();
         pending.upsert(model);
@@ -182,7 +179,7 @@ mod tests {
         let log = db.into_transaction_log();
         assert_eq!(log.len(), 2);
         assert!(format!("{:?}", log[0]).contains("INSERT INTO"));
-        assert!(format!("{:?}", log[1]).contains("SELECT"));
+        assert!(format!("{:?}", log[1]).contains("CREATE TEMP TABLE"));
     }
     #[tokio::test]
     async fn failed_flush_prevents_snapshot_reconciliation() {
@@ -199,17 +196,34 @@ mod tests {
 
     #[tokio::test]
     async fn failed_snapshot_write_stops_before_stale_deletion() {
-        let stale = std::collections::BTreeMap::from([("0".to_owned(), sea_orm::Value::from(99i64))]);
         let db = MockDatabase::new(DbBackend::Postgres)
-            .append_query_results([vec![stale]])
-            .append_exec_results([sea_orm::MockExecResult::default()])
+            .append_exec_results([
+                sea_orm::MockExecResult::default(),
+                sea_orm::MockExecResult {
+                    rows_affected: 1,
+                    ..Default::default()
+                },
+            ])
             .append_exec_errors([DbErr::Custom("write failed".into())])
             .into_connection();
         Pending::default()
-            .snapshot(&state(db.clone()), &conflict(), vec![wire(1), wire(2), wire(3)], 7, 1)
+            .snapshot(
+                &state(db.clone()),
+                &conflict(),
+                vec![wire(1), wire(2), wire(3)],
+                7,
+                1,
+            )
             .await;
         let log = db.into_transaction_log();
-        assert_eq!(log.len(), 3, "one key read and two attempted writes");
+        assert_eq!(log.len(), 1);
+        assert!(format!("{log:?}").contains("ROLLBACK"));
+        assert_eq!(
+            format!("{log:?}")
+                .matches("INSERT INTO pg_temp.sync_stage")
+                .count(),
+            2
+        );
         assert!(!format!("{log:?}").contains("DELETE FROM"));
     }
 

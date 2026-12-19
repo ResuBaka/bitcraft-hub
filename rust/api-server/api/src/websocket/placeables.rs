@@ -21,6 +21,7 @@ fn mirror<R, E, K>(
     state: &AppState,
     pk: E::Column,
     scope: Option<E::Column>,
+    staged: Option<super::snapshot_write::staged::Snapshot<E::Model>>,
     project: fn(Region, R) -> E::Model,
     key: fn(&E::Model) -> K,
 ) -> UnboundedSender<Msg<R>>
@@ -45,7 +46,9 @@ where
             let result = match msg {
                 Msg::Initial { data, database_name: region, .. } => {
                     let rows = data.into_iter().map(|r| project(region, r));
-                    if let Some(scope) = scope {
+                    if let Some(spec) = &staged {
+                        spec.reconcile(&db, region, 1000, rows).await
+                    } else if let Some(scope) = scope {
                         initial_sync::reconcile::<E, _, _, _, _, _>(&db, scope, region, &conflict, 1000, rows, key, filter, |_,_| {}).await
                     } else {
                         initial_sync::reconcile_global::<E, _, _, _, _, _>(&db, &conflict, 1000, rows, key, filter, |_,_| {}).await
@@ -101,6 +104,7 @@ impl Workers {
                 app,
                 p::Column::EntityId,
                 Some(p::Column::Region),
+                Some(super::snapshot_write::staged::PLACEABLES),
                 |region, row: PlaceableState| p::Model {
                     region,
                     entity_id: row.entity_id as i64,
@@ -113,6 +117,7 @@ impl Workers {
                 app,
                 t::Column::EntityId,
                 Some(t::Column::Region),
+                None,
                 |region, row: GrowthTimer| t::Model {
                     region,
                     entity_id: row.entity_id as i64,
@@ -129,6 +134,7 @@ impl Workers {
                 app,
                 d::Column::Id,
                 None,
+                None,
                 |_, row: PlaceableDesc| d::Model {
                     id: row.id,
                     name: row.name,
@@ -140,6 +146,7 @@ impl Workers {
             interactions: mirror::<_, i::Entity, _>(
                 app,
                 i::Column::Id,
+                None,
                 None,
                 |_, row: PlaceableInteractionDesc| i::Model {
                     id: row.id,
@@ -166,6 +173,7 @@ impl Workers {
             growth: mirror::<_, g::Entity, _>(
                 app,
                 g::Column::Id,
+                None,
                 None,
                 |_, row: PlaceableGrowthDesc| g::Model {
                     id: row.id,

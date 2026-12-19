@@ -8,14 +8,17 @@ use entity::craft_activity;
 use entity::shared::Region;
 use game_module::module_bindings::{
     BuildingState, BuildingStateTableAccess, CraftCompletedEvent, CraftCompletedEventTableAccess,
-    CraftContinueStartEventTableAccess, CraftEvent, CraftEventTableAccess, DbConnection, ProgressiveActionState,
-    ProgressiveActionStateTableAccess, PublicProgressiveActionStateTableAccess, Reducer,
+    CraftContinueStartEventTableAccess, CraftEvent, CraftEventTableAccess, DbConnection,
+    ProgressiveActionState, ProgressiveActionStateTableAccess,
+    PublicProgressiveActionStateTableAccess, Reducer,
 };
-use sea_orm::{EntityTrait, Set};
+use sea_orm::Set;
 use spacetimedb_sdk::{Event, EventTable, Table, TableWithPrimaryKey};
 
 use crate::AppState;
 use crate::websocket::worker_channel::{self, UnboundedSender};
+
+mod insert;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Project {
@@ -156,7 +159,9 @@ pub(crate) fn register_listeners(
     let stations = station_projects.clone();
     public.on_insert(move |_, row| stations.change_public(None, Some(row.entity_id)));
     let stations = station_projects.clone();
-    public.on_update(move |_, old, new| stations.change_public(Some(old.entity_id), Some(new.entity_id)));
+    public.on_update(move |_, old, new| {
+        stations.change_public(Some(old.entity_id), Some(new.entity_id))
+    });
     let stations = station_projects.clone();
     public.on_delete(move |_, row| stations.change_public(Some(row.entity_id), None));
 
@@ -171,12 +176,10 @@ pub(crate) fn register_listeners(
     );
     let cache = context.clone();
     let stations = station_projects.clone();
-    ctx.db
-        .progressive_action_state()
-        .on_insert(move |_, row| {
-            cache.project(row);
-            stations.change(None, Some(row));
-        });
+    ctx.db.progressive_action_state().on_insert(move |_, row| {
+        cache.project(row);
+        stations.change(None, Some(row));
+    });
     let cache = context.clone();
     let stations = station_projects.clone();
     ctx.db
@@ -230,35 +233,86 @@ pub(crate) fn register_listeners(
     });
 }
 
-pub(crate) fn start_worker(state: AppState, flush_delay: Duration) -> UnboundedSender<craft_activity::ActiveModel> {
+const BATCH: usize = 500;
+const BURST: usize = BATCH * 32;
+
+fn rejected_rows(error: &sea_orm::DbErr) -> bool {
+    // PostgreSQL data exceptions and integrity violations reject the statement
+    // atomically. Never infer rollback from a timeout or transport failure.
+    if let sea_orm::DbErr::Exec(sea_orm::RuntimeErr::SqlxError(e)) = error
+        && let sea_orm::sqlx::Error::Database(db) = e.as_ref()
+    {
+        return db
+            .code()
+            .is_some_and(|c| c.starts_with("22") || c.starts_with("23"));
+    }
+    false
+}
+
+pub(crate) fn start_worker(
+    state: AppState,
+    flush_delay: Duration,
+) -> UnboundedSender<craft_activity::ActiveModel> {
     let (tx, mut rx) =
         worker_channel::shutdown_channel::<craft_activity::ActiveModel>(&state.shutdown);
     state.shutdown.clone().spawn_worker(async move {
-        let mut batch = Vec::with_capacity(500);
-        while crate::websocket::batched_worker::collect_db_batch(&mut rx, &mut batch, 500, flush_delay).await != 0 {
-            metrics::histogram!("worker_db_flush_rows", "worker" => "craft_activity").record(batch.len() as f64);
-            for attempt in 1..=3 {
-                match tokio::time::timeout(Duration::from_secs(30), craft_activity::Entity::insert_many(batch.clone()).exec(&state.conn)).await {
-                    Ok(Ok(_)) => break,
-                    Ok(Err(error)) => tracing::error!(%error, attempt, "Could not persist craft activity"),
-                    Err(_) => tracing::error!(attempt, "Craft activity persistence timed out"),
-                }
-                if attempt == 3 {
-                    metrics::counter!("craft_activity_dropped_total", "reason" => "persistence_failed").increment(batch.len() as u64);
-                } else {
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                }
+        let mut batch = Vec::with_capacity(BATCH);
+        while crate::websocket::batched_worker::collect_db_batch(
+            &mut rx,
+            &mut batch,
+            BATCH,
+            flush_delay,
+        )
+        .await
+            != 0
+        {
+            // Keep the existing latency threshold. When PostgreSQL fell behind,
+            // append only rows already in the queue, without another timer.
+            if batch.len() == BATCH && !rx.is_empty() {
+                rx.recv_many(&mut batch, BURST - BATCH).await;
             }
+            metrics::histogram!("worker_db_flush_rows", "worker" => "craft_activity")
+                .record(batch.len() as f64);
+            persist(&state.conn, &batch).await;
             batch.clear();
         }
     });
     tx
 }
 
+async fn persist(db: &sea_orm::DatabaseConnection, mut rows: &[craft_activity::ActiveModel]) {
+    let mut limit = rows.len();
+    'batches: while !rows.is_empty() {
+        let (current, rest) = rows.split_at(rows.len().min(limit));
+        for attempt in 1..=3 {
+            match tokio::time::timeout(Duration::from_secs(30), insert::write(db, current)).await {
+                Ok(Ok(_)) => break,
+                Ok(Err(error)) if limit > BATCH && rejected_rows(&error) => {
+                    // Isolate invalid rows at the original batch granularity.
+                    tracing::warn!(%error, "Retrying rejected craft burst in smaller batches");
+                    limit = BATCH;
+                    continue 'batches;
+                }
+                Ok(Err(error)) => {
+                    tracing::error!(%error, attempt, "Could not persist craft activity")
+                }
+                Err(_) => tracing::error!(attempt, "Craft activity persistence timed out"),
+            }
+            if attempt == 3 {
+                metrics::counter!("craft_activity_dropped_total", "reason" => "persistence_failed")
+                    .increment(current.len() as u64);
+            } else {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        }
+        rows = rest;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sea_orm::{DbBackend, MockDatabase};
+    use sea_orm::{DbBackend, MockDatabase, MockExecResult};
 
     #[test]
     fn project_updates_keep_hit_context_in_sync() {
@@ -376,20 +430,10 @@ mod tests {
     #[tokio::test]
     async fn worker_drains_events_on_shutdown() {
         let db = MockDatabase::new(DbBackend::Postgres)
-            .append_query_results([vec![craft_activity::Model {
-                id: 1,
-                region: 8,
-                timestamp: Utc::now().into(),
-                event_type: 0,
-                actor_entity_id: 6,
-                progressive_action_entity_id: 1,
-                building_entity_id: Some(2),
-                claim_entity_id: Some(5),
-                recipe_id: Some(3),
-                craft_count: Some(4),
-                progress: Some(7),
-                is_crit: Some(true),
-            }]])
+            .append_exec_results([MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 1,
+            }])
             .into_connection();
         let (out, _rx) = tokio::sync::mpsc::unbounded_channel();
         let state = AppState::new(db.clone(), out, Default::default());
@@ -413,8 +457,89 @@ mod tests {
         assert_eq!(log.len(), 1);
         assert!(format!("{:?}", log[0]).contains("INSERT INTO"));
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_retries_identical_event_batch_before_advancing() {
+        use sea_orm::DbErr;
+        let db = MockDatabase::new(DbBackend::Postgres)
+            .append_exec_errors((0..3).map(|_| DbErr::Custom("injected failure".into())))
+            .append_exec_results([MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 500,
+            }])
+            .into_connection();
+        let (out, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let state = AppState::new(db.clone(), out, Default::default());
+        let tx = start_worker(state.clone(), Duration::from_secs(60));
+        let ctx = context();
+        let time = Utc::now();
+        for actor_entity_id in 0..(BURST + BATCH) as u64 {
+            tx.send(hit(
+                &CraftEvent {
+                    actor_entity_id,
+                    target_entity_id: 1,
+                    progress: 0,
+                    is_crit: false,
+                },
+                8,
+                time,
+                &ctx,
+            ))
+            .unwrap();
+        }
+        let start = tokio::time::Instant::now();
+        state.shutdown.drain().await;
+        assert_eq!(start.elapsed(), Duration::from_secs(10)); // two 5s backoffs
+        let log = db.into_transaction_log();
+        assert_eq!(log.len(), 4);
+        assert!(log[0].statements()[0].sql.contains("INSERT INTO"));
+        assert_eq!(log[0], log[1]);
+        assert_eq!(log[1], log[2]);
+        assert_ne!(log[2], log[3]);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires FIXED_SHAPE_TEST_DATABASE_URL; uses a temporary table"]
+    async fn rejected_craft_burst_preserves_other_batches() -> anyhow::Result<()> {
+        use sea_orm::{ConnectOptions, ConnectionTrait, Database, sqlx};
+        let mut opts = ConnectOptions::new(std::env::var("FIXED_SHAPE_TEST_DATABASE_URL")?);
+        opts.max_connections(1).set_schema_search_path("pg_temp");
+        let db = Database::connect(opts).await?;
+        db.execute_unprepared("CREATE TEMP TABLE craft_activity (
+            id bigserial PRIMARY KEY, region smallint, timestamp timestamptz, event_type smallint,
+            actor_entity_id bigint CHECK(actor_entity_id <> 501), progressive_action_entity_id bigint,
+            building_entity_id bigint, claim_entity_id bigint, recipe_id int, craft_count int,
+            progress int, is_crit boolean)").await?;
+        let ctx = context();
+        let events = (0..1001)
+            .map(|actor_entity_id| {
+                hit(
+                    &CraftEvent {
+                        actor_entity_id,
+                        target_entity_id: 1,
+                        progress: 0,
+                        is_crit: false,
+                    },
+                    8,
+                    Utc::now(),
+                    &ctx,
+                )
+            })
+            .collect::<Vec<_>>();
+        persist(&db, &events).await;
+        let saved =
+            sqlx::query_scalar::<_, i64>("SELECT actor_entity_id FROM craft_activity ORDER BY id")
+                .fetch_all(db.get_postgres_connection_pool())
+                .await?;
+        assert!(saved.into_iter().eq((0..500).chain([1000])));
+        Ok(())
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../../benches/craft-project/replay.rs"]
 mod replay;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../../benches/craft-activity/replay.rs"]
+mod insert_replay;

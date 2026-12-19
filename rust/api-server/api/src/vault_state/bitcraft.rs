@@ -1,12 +1,14 @@
 use crate::AppState;
 use crate::websocket::batched_worker::BatchTimer;
+#[cfg(test)]
 use crate::websocket::initial_sync::composite_filter;
 use crate::websocket::worker_channel::UnboundedReceiver;
 use crate::websocket::{SpacetimeUpdateMessages, WorkerReceiveMetrics};
 use entity::vault_state_collectibles;
 use game_module::module_bindings::VaultState;
+use indexmap::{IndexMap, IndexSet};
 use migration::sea_query;
-use sea_orm::{ColumnTrait, Condition, EntityTrait, IntoActiveModel, QueryFilter};
+use sea_orm::{Condition, ConnectionTrait, TransactionTrait};
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -28,19 +30,8 @@ pub(crate) fn start_worker_vault_state_collectibles(
 ) {
     global_app_state.shutdown.clone().spawn_worker(async move {
         let receive_metrics = WorkerReceiveMetrics::new("vault_state");
-        let on_conflict = sea_query::OnConflict::columns([
-            vault_state_collectibles::Column::EntityId,
-            vault_state_collectibles::Column::Id,
-        ])
-        .update_columns([
-            vault_state_collectibles::Column::Activated,
-            vault_state_collectibles::Column::Count,
-            vault_state_collectibles::Column::Region,
-        ])
-        .to_owned();
-
-        let mut messages = Vec::new();
-        let mut messages_delete = Vec::new();
+        let mut messages = Pending::new();
+        let mut messages_delete = Deletes::new();
         loop {
             let mut timer = BatchTimer::new(time_limit);
 
@@ -53,58 +44,42 @@ pub(crate) fn start_worker_vault_state_collectibles(
                         match msg {
                             SpacetimeUpdateMessages::Initial { data, database_name, batches } => {
                                 // Older live events must not be written after the newer snapshot.
-                                let upserts = insert_multiple_vault_state_collectibles(&global_app_state, &on_conflict, &mut messages).await;
-                                let deletes = delete_collectibles(&global_app_state, &mut messages_delete).await;
-                                if let Err(error) = upserts.and(deletes) {
+                                if let Err(error) = flush(&global_app_state.conn, &mut messages, &mut messages_delete).await {
                                     tracing::error!(%error, region = database_name, "Could not flush live writes before vault snapshot");
                                     continue;
                                 }
                                 if let Err(error) = super::snapshot::reconcile(
-                                    &global_app_state.conn, database_name, batch_size,
+                                    &global_app_state.conn, database_name, batch_size.saturating_mul(28),
                                     crate::websocket::initial_batches::rows(data, batches),
                                 ).await {
                                     tracing::error!(%error, region = database_name, "Could not reconcile initial vault collectibles");
                                 }
                             }
                             SpacetimeUpdateMessages::Insert { new, database_name, .. } => {
-                                let raw_model: ::entity::vault_state_collectibles::RawVaultState = new.into();
-                                let models = raw_model.to_model_collectibles(database_name);
+                                queue_vault(&mut messages, &mut messages_delete, new, database_name);
 
-                                for model in models {
-                                    queue_collectible(&mut messages, &mut messages_delete, model);
-                                }
-
-                                if messages.len() + messages_delete.len() >= batch_size.max(1) {
-                                    break;
-                                }
                             }
                             SpacetimeUpdateMessages::Update { old, new, database_name, .. } => {
                                 let removed = removed_collectibles(&old, &new);
                                 for id in removed {
                                     queue_collectible_delete(&mut messages, &mut messages_delete, database_name, new.entity_id as i64, id);
                                 }
-                                let raw_model: ::entity::vault_state_collectibles::RawVaultState = new.into();
-                                let models = raw_model.to_model_collectibles(database_name);
-                                for model in models {
-                                    queue_collectible(&mut messages, &mut messages_delete, model);
-                                }
-                                if messages.len() + messages_delete.len() >= batch_size.max(1) {
-                                    break;
-                                }
+                                queue_vault(&mut messages, &mut messages_delete, new, database_name);
                             }
                             SpacetimeUpdateMessages::Remove { delete, database_name, .. } => {
-                                let raw_model: ::entity::vault_state_collectibles::RawVaultState = delete.into();
-                                let models= raw_model.to_model_collectibles(database_name);
-                                for model in models {
-
-                                    queue_collectible_delete(&mut messages, &mut messages_delete, database_name, model.entity_id, model.id);
+                                for item in delete.collectibles {
+                                    queue_collectible_delete(&mut messages, &mut messages_delete, database_name, delete.entity_id as i64, item.id);
                                 }
 
                                 tracing::debug!("VaultState::Remove");
-                                if messages.len() + messages_delete.len() >= batch_size.max(1) {
-                                    break;
-                                }
                             }
+                        }
+                        // Coalesce a backlog without waiting for more input.
+                        // The timer and the next snapshot remain flush barriers.
+                        let count = messages.len() + messages_delete.len();
+                        if count >= batch_size.max(1)
+                            && (rx.is_empty() || count >= 24_000 || timer.is_due()) {
+                            break;
                         }
                     }
                     _ = timer.elapsed() => {
@@ -118,12 +93,8 @@ pub(crate) fn start_worker_vault_state_collectibles(
                 }
             }
 
-            if let Err(error) = insert_multiple_vault_state_collectibles(&global_app_state, &on_conflict, &mut messages).await {
-                tracing::error!(%error, "Could not upsert vault collectibles");
-            }
-
-            if let Err(error) = delete_collectibles(&global_app_state, &mut messages_delete).await {
-                tracing::error!(%error, "Could not delete vault collectibles");
+            if let Err(error) = flush(&global_app_state.conn, &mut messages, &mut messages_delete).await {
+                tracing::error!(%error, "Could not persist vault collectibles");
             }
 
             // If the channel is closed and we processed the last batch, exit the outer loop
@@ -135,48 +106,91 @@ pub(crate) fn start_worker_vault_state_collectibles(
     });
 }
 
-async fn insert_multiple_vault_state_collectibles(
-    global_app_state: &AppState,
-    on_conflict: &sea_query::OnConflict,
-    messages: &mut Vec<::entity::vault_state_collectibles::ActiveModel>,
+async fn flush(
+    db: &sea_orm::DatabaseConnection,
+    messages: &mut Pending,
+    deletes: &mut Deletes,
 ) -> Result<(), sea_orm::DbErr> {
-    if messages.is_empty() {
-        return Ok(());
+    let rows = messages.drain(..).map(|(_, row)| row).collect::<Vec<_>>();
+    let upsert =
+        (!rows.is_empty()).then(|| crate::websocket::snapshot_write::vault_collectibles(&rows));
+    let delete = (!deletes.is_empty()).then(|| {
+        let rows = deletes.drain(..).collect::<Vec<_>>();
+        sea_orm::Statement::from_sql_and_values(
+            sea_orm::DbBackend::Postgres,
+            "DELETE FROM vault_state_collectibles v
+             USING unnest($1::smallint[], $2::bigint[], $3::integer[]) d(region, entity_id, id)
+             WHERE v.region = d.region AND v.entity_id = d.entity_id AND v.id = d.id",
+            [
+                rows.iter().map(|r| r.0).collect::<Vec<_>>().into(),
+                rows.iter().map(|r| r.1).collect::<Vec<_>>().into(),
+                rows.iter().map(|r| r.2).collect::<Vec<_>>().into(),
+            ],
+        )
+    });
+    match (upsert, delete) {
+        (Some(a), Some(b)) => {
+            let tx = db.begin().await?;
+            tx.execute_raw(a).await?;
+            tx.execute_raw(b).await?;
+            tx.commit().await?;
+        }
+        (Some(stmt), None) | (None, Some(stmt)) => {
+            db.execute_raw(stmt).await?;
+        }
+        (None, None) => {}
     }
-    ::entity::vault_state_collectibles::Entity::insert_many(std::mem::take(messages))
-        .on_conflict(on_conflict.clone())
-        .exec(&global_app_state.conn)
-        .await?;
     Ok(())
 }
 
 type CollectibleDelete = (entity::shared::Region, i64, i32);
+type Deletes = IndexSet<CollectibleDelete>;
+type Pending = IndexMap<(i64, i32), vault_state_collectibles::Model>;
+
+fn queue_vault(
+    messages: &mut Pending,
+    deletes: &mut Deletes,
+    vault: VaultState,
+    region: entity::shared::Region,
+) {
+    for row in vault.collectibles {
+        queue_collectible(
+            messages,
+            deletes,
+            vault_state_collectibles::Model {
+                entity_id: vault.entity_id as i64,
+                id: row.id,
+                activated: row.activated,
+                count: row.count,
+                region,
+            },
+        );
+    }
+}
 
 fn queue_collectible(
-    messages: &mut Vec<vault_state_collectibles::ActiveModel>,
-    deletes: &mut Vec<CollectibleDelete>,
+    messages: &mut Pending,
+    deletes: &mut Deletes,
     model: vault_state_collectibles::Model,
 ) {
-    deletes.retain(|&(region, entity_id, id)| {
-        (region, entity_id, id) != (model.region, model.entity_id, model.id)
-    });
-    messages.retain(|value| {
-        (*value.entity_id.as_ref(), *value.id.as_ref()) != (model.entity_id, model.id)
-    });
-    messages.push(model.into_active_model());
+    deletes.swap_remove(&(model.region, model.entity_id, model.id));
+    messages.insert((model.entity_id, model.id), model);
 }
 
 fn queue_collectible_delete(
-    messages: &mut Vec<vault_state_collectibles::ActiveModel>,
-    deletes: &mut Vec<CollectibleDelete>,
+    messages: &mut Pending,
+    deletes: &mut Deletes,
     region: entity::shared::Region,
     entity_id: i64,
     id: i32,
 ) {
-    messages.retain(|value| (*value.entity_id.as_ref(), *value.id.as_ref()) != (entity_id, id));
-    if !deletes.contains(&(region, entity_id, id)) {
-        deletes.push((region, entity_id, id));
+    if messages
+        .get(&(entity_id, id))
+        .is_some_and(|row| row.region == region)
+    {
+        messages.swap_remove(&(entity_id, id));
     }
+    deletes.insert((region, entity_id, id));
 }
 
 fn removed_collectibles(old: &VaultState, new: &VaultState) -> Vec<i32> {
@@ -192,39 +206,11 @@ fn removed_collectibles(old: &VaultState, new: &VaultState) -> Vec<i32> {
         .collect()
 }
 
-async fn delete_collectibles(state: &AppState, deletes: &mut Vec<CollectibleDelete>) -> Result<(), sea_orm::DbErr> {
-    let mut result = Ok(());
-    for chunk in std::mem::take(deletes).chunks(1_000) {
-        // Group by region so no deletion can affect a replicated/moved row elsewhere.
-        let regions = chunk.iter().map(|value| value.0).collect::<HashSet<_>>();
-        for region in regions {
-            let keys = chunk
-                .iter()
-                .filter(|value| value.0 == region)
-                .map(|value| (value.1, value.2))
-                .collect::<Vec<_>>();
-            if let Err(error) = vault_state_collectibles::Entity::delete_many()
-                .filter(vault_state_collectibles::Column::Region.eq(region))
-                .filter(composite_filter(
-                    vault_state_collectibles::Column::EntityId,
-                    vault_state_collectibles::Column::Id,
-                    &keys,
-                ))
-                .exec(&state.conn)
-                .await
-            {
-                tracing::error!(%error, region, "Could not delete vault collectibles");
-                result = Err(error);
-            }
-        }
-    }
-    result
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use game_module::module_bindings::VaultCollectible;
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
     #[test]
     fn collectible_filter_has_fixed_sql_and_paired_array_parameters() {
@@ -275,30 +261,67 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    #[ignore = "requires VAULT_TEST_DATABASE_URL; uses a temporary table"]
+    async fn vault_burst_commits_moved_rows_and_paired_deletes_together() -> anyhow::Result<()> {
+        use sea_orm::{ConnectOptions, Database, sqlx};
+        let mut opts = ConnectOptions::new(std::env::var("VAULT_TEST_DATABASE_URL")?);
+        opts.max_connections(1).set_schema_search_path("pg_temp");
+        let db = Database::connect(opts).await?;
+        db.execute_unprepared(
+            "CREATE TEMP TABLE vault_state_collectibles (
+            entity_id bigint, id int, activated boolean, count int, region smallint,
+            PRIMARY KEY(entity_id,id));
+            INSERT INTO vault_state_collectibles VALUES
+            (1,10,true,1,8),(2,11,true,1,7),(2,10,true,1,7),(3,11,true,1,8)",
+        )
+        .await?;
+        let mut rows = Pending::new();
+        let mut deletes = Deletes::from([(8, 1, 10), (7, 2, 11), (8, 2, 10), (7, 3, 11)]);
+        queue_collectible(&mut rows, &mut deletes, model(1, 10, 3));
+        flush(&db, &mut rows, &mut deletes).await?;
+        assert!(rows.is_empty() && deletes.is_empty());
+        let saved = sqlx::query_as::<_, (i64, i32, i32, i16)>(
+            "SELECT entity_id,id,count,region FROM vault_state_collectibles ORDER BY entity_id,id",
+        )
+        .fetch_all(db.get_postgres_connection_pool())
+        .await?;
+        assert_eq!(saved, [(1, 10, 3, 7), (2, 10, 1, 7), (3, 11, 1, 8)]);
+        let mut batch: Vec<_> = (0..256).map(|id| model(5, id, 1)).collect();
+        let write = crate::websocket::snapshot_write::vault_collectibles;
+        assert_eq!(db.execute_raw(write(&batch)).await?.rows_affected(), 256);
+        assert_eq!(db.execute_raw(write(&batch)).await?.rows_affected(), 0);
+        batch[0].region = 8;
+        batch[1].activated = false;
+        batch[2].count = 9;
+        assert_eq!(db.execute_raw(write(&batch)).await?.rows_affected(), 3);
+        Ok(())
+    }
+
     #[test]
     fn live_upserts_keep_multiple_collectibles_for_the_same_vault() {
-        let mut messages = Vec::new();
-        let mut deletes = Vec::new();
+        let mut messages = Pending::new();
+        let mut deletes = Deletes::new();
         queue_collectible(&mut messages, &mut deletes, model(1, 10, 1));
         queue_collectible(&mut messages, &mut deletes, model(1, 11, 1));
         queue_collectible(&mut messages, &mut deletes, model(1, 10, 5));
         assert_eq!(messages.len(), 2);
-        assert!(messages.contains(&model(1, 10, 5).into_active_model()));
-        assert!(messages.contains(&model(1, 11, 1).into_active_model()));
+        assert_eq!(messages[&(1, 10)], model(1, 10, 5));
+        assert_eq!(messages[&(1, 11)], model(1, 11, 1));
     }
 
     #[test]
     fn deleting_one_collectible_keeps_other_collectibles_and_vaults() {
-        let mut messages = Vec::new();
-        let mut deletes = Vec::new();
+        let mut messages = Pending::new();
+        let mut deletes = Deletes::new();
         for (entity, id) in [(1, 10), (1, 11), (2, 10)] {
             queue_collectible(&mut messages, &mut deletes, model(entity, id, 1));
         }
         queue_collectible_delete(&mut messages, &mut deletes, 7, 1, 10);
         assert_eq!(messages.len(), 2);
-        assert!(messages.contains(&model(1, 11, 1).into_active_model()));
-        assert!(messages.contains(&model(2, 10, 1).into_active_model()));
-        assert_eq!(deletes, [(7, 1, 10)]);
+        assert_eq!(messages[&(1, 11)], model(1, 11, 1));
+        assert_eq!(messages[&(2, 10)], model(2, 10, 1));
+        assert_eq!(deletes, Deletes::from([(7, 1, 10)]));
         queue_collectible_delete(&mut messages, &mut deletes, 7, 1, 10);
         assert_eq!(deletes.len(), 1);
         queue_collectible(&mut messages, &mut deletes, model(1, 10, 2));
@@ -308,10 +331,12 @@ mod tests {
 
     #[test]
     fn upserts_do_not_cancel_deletes_for_another_region() {
-        let mut messages = Vec::new();
-        let mut deletes = vec![(8, 1, 10)];
+        let mut messages = Pending::new();
+        let mut deletes = Deletes::from([(8, 1, 10)]);
         queue_collectible(&mut messages, &mut deletes, model(1, 10, 1));
-        assert_eq!(deletes, [(8, 1, 10)]);
+        assert_eq!(deletes, Deletes::from([(8, 1, 10)]));
+        queue_collectible_delete(&mut messages, &mut deletes, 8, 1, 10);
+        assert_eq!(messages[&(1, 10)], model(1, 10, 1));
     }
 
     #[test]

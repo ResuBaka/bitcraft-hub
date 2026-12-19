@@ -1,6 +1,6 @@
 use crate::AppState;
-use crate::websocket::snapshot_write::{self, Writer};
 use crate::websocket::batched_worker::BatchTimer;
+use crate::websocket::snapshot_write::staged;
 use crate::websocket::worker_channel::UnboundedReceiver;
 use crate::websocket::{SpacetimeUpdateMessages, WorkerReceiveMetrics};
 use entity::building_nickname_state as nickname;
@@ -55,16 +55,8 @@ pub(crate) fn start_worker_building_state(
                                     tracing::error!(%error, "Could not flush building deletes before initial sync");
                                 }
                                 let incoming = data.into_iter().map(|value| ::entity::building_state::ModelBuilder::new(value).with_region(database_name).build());
-                                if let Err(error) = crate::websocket::initial_sync::reconcile::<::entity::building_state::Entity, _, _, _, _, _>(
-                                    &global_app_state.conn,
-                                    ::entity::building_state::Column::Region,
-                                    database_name,
-                                    Writer::Fixed(snapshot_write::buildings),
-                                    batch_size,
-                                    incoming,
-                                    |model| model.entity_id,
-                                    |ids| crate::websocket::initial_sync::bigint_keys_filter(::entity::building_state::Column::EntityId, ids),
-                                    |_, _| {},
+                                if let Err(error) = staged::BUILDINGS.reconcile(
+                                    &global_app_state.conn, database_name, batch_size, incoming,
                                 ).await {
                                     tracing::error!(%error, region = database_name, "Could not reconcile initial buildings");
                                 }
@@ -481,8 +473,11 @@ mod tests {
         let state = AppState::new(db.clone(), out, Default::default());
         for (id, region) in [(100, 1), (200, 2)] {
             let model = nickname::ModelBuilder::new(BuildingNicknameState {
-                entity_id: id, nickname: "cache only".into(),
-            }).with_region(region).build();
+                entity_id: id,
+                nickname: "cache only".into(),
+            })
+            .with_region(region)
+            .build();
             state.building_nickname_state.insert(model.entity_id, model);
         }
         let (tx, rx) = crate::websocket::worker_channel::shutdown_channel(&state.shutdown);
@@ -509,7 +504,10 @@ mod tests {
         start_worker_building_nickname_state(state.clone(), rx, 100, Duration::from_secs(60));
         state.shutdown.drain().await;
 
-        assert_eq!(state.building_nickname_state.get(&42).unwrap().nickname, "latest");
+        assert_eq!(
+            state.building_nickname_state.get(&42).unwrap().nickname,
+            "latest"
+        );
         assert!(!state.building_nickname_state.contains_key(&100));
         assert!(state.building_nickname_state.contains_key(&200));
         let log = db.into_transaction_log();

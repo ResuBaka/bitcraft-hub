@@ -16,11 +16,12 @@ macro_rules! arrays {
 pub(crate) mod copy;
 mod custom;
 mod regional;
+pub(crate) mod staged;
 pub(crate) use custom::{extraction_writer, players};
-pub(crate) use regional::{
-    buildings, deployable_writer, experience, progressive_actions, traveler_tasks,
-};
+pub(crate) use regional::{deployable_writer, experience, progressive_actions};
 
+#[cfg(test)]
+use regional::{buildings, traveler_tasks};
 #[cfg(test)]
 mod replay;
 
@@ -106,6 +107,7 @@ where
 
 // All columns have fixed maximum wire widths. At the existing 3,000-row
 // limit even the wider craft statement has < 300 KiB of encoded bind payload.
+#[cfg(test)]
 pub(crate) fn passive_crafts(rows: &[entity::passive_craft_state::Model]) -> Statement {
     // SeaORM's array binder expects non-null elements. A presence array keeps
     // NULL distinct from every possible slot value (including zero).
@@ -153,7 +155,9 @@ pub(crate) fn vault_collectibles(rows: &[entity::vault_state_collectibles::Model
 INSERT INTO vault_state_collectibles (entity_id, id, activated, count, region)
 SELECT * FROM unnest($1::bigint[], $2::integer[], $3::boolean[], $4::integer[], $5::smallint[])
 ON CONFLICT (entity_id, id) DO UPDATE SET activated = EXCLUDED.activated,
-    count = EXCLUDED.count, region = EXCLUDED.region"#,
+    count = EXCLUDED.count, region = EXCLUDED.region
+WHERE (vault_state_collectibles.activated, vault_state_collectibles.count, vault_state_collectibles.region)
+    IS DISTINCT FROM (EXCLUDED.activated, EXCLUDED.count, EXCLUDED.region)"#,
         [
             rows.iter().map(|r| r.entity_id).collect::<Vec<_>>().into(),
             rows.iter().map(|r| r.id).collect::<Vec<_>>().into(),

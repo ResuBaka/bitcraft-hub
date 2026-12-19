@@ -1,6 +1,6 @@
 use crate::AppState;
-use crate::websocket::snapshot_write::{self, Writer};
 use crate::websocket::batched_worker::BatchTimer;
+use crate::websocket::snapshot_write::staged;
 use crate::websocket::worker_channel::UnboundedReceiver;
 use crate::websocket::{OutboundWebSocketMessages, SpacetimeUpdateMessages, WorkerReceiveMetrics};
 use game_module::module_bindings::TravelerTaskState;
@@ -48,16 +48,8 @@ pub(crate) fn start_worker_traveler_task_state(
                                     tracing::error!(%error, "Could not flush traveler task deletes before initial sync");
                                 }
                                 let incoming = data.into_iter().map(|value| ::entity::traveler_task_state::ModelBuilder::new(value).with_region(database_name).build());
-                                if let Err(error) = crate::websocket::initial_sync::reconcile::<::entity::traveler_task_state::Entity, _, _, _, _, _>(
-                                    &global_app_state.conn,
-                                    ::entity::traveler_task_state::Column::Region,
-                                    database_name,
-                                    Writer::Fixed(snapshot_write::traveler_tasks),
-                                    batch_size,
-                                    incoming,
-                                    |model| model.entity_id,
-                                    |ids| crate::websocket::initial_sync::bigint_keys_filter(::entity::traveler_task_state::Column::EntityId, ids),
-                                    |_, _| {},
+                                if let Err(error) = staged::TASKS.reconcile(
+                                    &global_app_state.conn, database_name, batch_size, incoming,
                                 ).await {
                                     tracing::error!(%error, region = database_name, "Could not reconcile initial traveler tasks");
                                 }

@@ -1,10 +1,11 @@
 # Live PostgreSQL upserts: `progressive_action_state`
 
-**Live policy: use `UNNEST` at 144 or more distinct pending upserts; keep
-`insert_many` below that.** One flush in the nine-region capture had 144
-rows; the other 87 had 412–486. The cutoff is the observed floor, not an
-estimated crossover. A newer live sample had a median of 538 rows per flush;
-only 0.70% of rows were inserts. The
+**Live policy: use `UNNEST` at three or more distinct pending upserts.**
+Keep only the one- and two-row VALUES shapes to bound the number of prepared
+statements and parameter vectors cached across pooled connections. The
+original nine-region capture had one flush of 144 rows and 87 of 412–486.
+A newer live sample had a median of 538 rows per flush; only 0.70% of rows
+were inserts. The
 [worker](../../src/crafting/bitcraft.rs) chooses after coalescing; repeated
 events and pending deletes do not inflate the count.
 Either path writes the upserts in one statement. Deletes still follow separately.

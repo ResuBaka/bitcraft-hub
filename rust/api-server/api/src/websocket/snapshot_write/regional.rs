@@ -1,8 +1,5 @@
 use super::{DbBackend, NonZeroUsize, Statement, Writer};
-use entity::{
-    building_state, deployable_state, experience_state, progressive_action_state,
-    traveler_task_state,
-};
+use entity::{deployable_state, experience_state, progressive_action_state};
 
 pub(crate) fn experience(rows: &[experience_state::Model]) -> Statement {
     arrays!(rows, "INSERT INTO experience_state (entity_id, skill_id, experience, region)
@@ -11,6 +8,10 @@ pub(crate) fn experience(rows: &[experience_state::Model]) -> Statement {
         |r| r.entity_id, r.skill_id, r.experience, r.region)
 }
 
+#[cfg(test)]
+use entity::{building_state, traveler_task_state};
+
+#[cfg(test)]
 pub(crate) fn traveler_tasks(rows: &[traveler_task_state::Model]) -> Statement {
     arrays!(rows, "INSERT INTO traveler_task_state (entity_id, player_entity_id, traveler_id, task_id, completed, region)
         SELECT * FROM unnest($1::bigint[], $2::bigint[], $3::integer[], $4::integer[], $5::boolean[], $6::smallint[])
@@ -20,6 +21,7 @@ pub(crate) fn traveler_tasks(rows: &[traveler_task_state::Model]) -> Statement {
         |r| r.entity_id, r.player_entity_id, r.traveler_id, r.task_id, r.completed, r.region)
 }
 
+#[cfg(test)]
 pub(crate) fn buildings(rows: &[building_state::Model]) -> Statement {
     arrays!(rows, "INSERT INTO building_state (entity_id, claim_entity_id, direction_index, building_description_id,
             constructed_by_player_entity_id, region)

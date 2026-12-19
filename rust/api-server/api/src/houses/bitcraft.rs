@@ -1,3 +1,4 @@
+mod partial;
 use crate::AppState;
 use crate::websocket::batched_worker::BatchTimer;
 use crate::websocket::worker_channel::UnboundedReceiver;
@@ -93,6 +94,34 @@ fn interior_payload_bytes(model: &::entity::interior_network_desc::ActiveModel) 
     }
 }
 
+async fn flush_pending<E: EntityTrait, K: Copy + Into<sea_orm::Value> + Send + Sync>(
+    db: &DatabaseConnection,
+    conflict: &OnConflict,
+    pending: &mut Vec<E::ActiveModel>,
+    deletes: &mut Vec<K>,
+    pk: E::Column,
+    estimate: impl Fn(&E::ActiveModel) -> usize + Send + Sync,
+) -> Result<(), DbErr> {
+    write_housing_batches::<E>(
+        db,
+        conflict,
+        pending,
+        &estimate,
+        WRITE_BATCH_ESTIMATED_BYTES,
+    )
+    .await?;
+    pending.clear();
+    for ids in deletes.chunks(1000) {
+        E::delete_many()
+            .filter(pk.is_in(ids.iter().copied()))
+            .exec(db)
+            .await?;
+    }
+    deletes.clear();
+
+    Ok(())
+}
+
 /// Preserve the housing writer's byte budget. Only prune after every snapshot
 /// batch succeeds; one typed array bind also handles an empty snapshot.
 #[allow(clippy::too_many_arguments)]
@@ -110,22 +139,7 @@ async fn housing_snapshot<E: EntityTrait, K: Copy + Into<sea_orm::Value> + Send 
 where
     Vec<K>: Into<sea_orm::Value>,
 {
-    write_housing_batches::<E>(
-        db,
-        conflict,
-        pending,
-        &estimate,
-        WRITE_BATCH_ESTIMATED_BYTES,
-    )
-    .await?;
-    pending.clear();
-    for ids in deletes.chunks(1000) {
-        E::delete_many()
-            .filter(pk.is_in(ids.iter().copied()))
-            .exec(db)
-            .await?;
-    }
-    deletes.clear();
+    flush_pending::<E, _>(db, conflict, pending, deletes, pk, &estimate).await?;
 
     let mut seen = Vec::new();
     let mut chunk = Vec::new();
@@ -355,37 +369,16 @@ pub(crate) fn start_worker_dimension_description_state(
                         receive_metrics.record(1);
                         match msg {
                             SpacetimeUpdateMessages::Initial { data, database_name, .. } => {
-                                let mut local_messages = Vec::with_capacity(batch_size + 10);
-                                for entry in data {
-                                    let model = ::entity::dimension_description_state::ModelBuilder::new(entry)
-                                        .with_region(database_name)
-                                        .build();
-                                    if let Some(index) = local_messages.iter().position(|value: &::entity::dimension_description_state::ActiveModel| value.entity_id.as_ref() == &model.entity_id) {
-                                        local_messages.remove(index);
-                                    }
-                                    local_messages.push(model.into_active_model());
-                                    if local_messages.len() >= batch_size {
-                                        let insert = insert_many_dimension_description_state(
-                                            &global_app_state,
-                                            &on_conflict,
-                                            &mut local_messages,
-                                        )
-                                        .await;
-                                        if let Err(e) = insert {
-                                            tracing::error!("Error inserting DimensionDescriptionState: {}", e);
-                                        }
-                                    }
-                                }
-                                if !local_messages.is_empty() {
-                                    let insert = insert_many_dimension_description_state(
-                                        &global_app_state,
-                                        &on_conflict,
-                                        &mut local_messages,
-                                    )
-                                    .await;
-                                    if let Err(e) = insert {
-                                        tracing::error!("Error inserting DimensionDescriptionState: {}", e);
-                                    }
+                                use ::entity::dimension_description_state as table;
+                                let rows = data.into_iter().map(|entry| {
+                                    let row = table::ModelBuilder::new(entry).with_region(database_name).build();
+                                    (row.entity_id, row)
+                                });
+                                if let Err(error) = partial::apply::<table::Entity>(
+                                    &global_app_state.conn, &on_conflict, &mut messages, &mut messages_delete,
+                                    table::Column::EntityId, batch_size, rows, partial::dimension_description_state,
+                                ).await {
+                                    tracing::error!(%error, region = database_name, "Could not apply dimension_description_state snapshot");
                                 }
                             }
                             SpacetimeUpdateMessages::Insert { new, database_name, .. } => {
@@ -701,37 +694,16 @@ pub(crate) fn start_worker_permission_state(
                         receive_metrics.record(1);
                         match msg {
                             SpacetimeUpdateMessages::Initial { data, database_name, .. } => {
-                                let mut local_messages = Vec::with_capacity(batch_size + 10);
-                                for entry in data {
-                                    let model = ::entity::permission_state::ModelBuilder::new(entry)
-                                        .with_region(database_name)
-                                        .build();
-                                    if let Some(index) = local_messages.iter().position(|value: &::entity::permission_state::ActiveModel| value.entity_id.as_ref() == &model.entity_id) {
-                                        local_messages.remove(index);
-                                    }
-                                    local_messages.push(model.into_active_model());
-                                    if local_messages.len() >= batch_size {
-                                        let insert = insert_many_permission_state(
-                                            &global_app_state,
-                                            &on_conflict,
-                                            &mut local_messages,
-                                        )
-                                        .await;
-                                        if let Err(e) = insert {
-                                            tracing::error!("Error inserting PermissionState: {}", e);
-                                        }
-                                    }
-                                }
-                                if !local_messages.is_empty() {
-                                    let insert = insert_many_permission_state(
-                                        &global_app_state,
-                                        &on_conflict,
-                                        &mut local_messages,
-                                    )
-                                    .await;
-                                    if let Err(e) = insert {
-                                        tracing::error!("Error inserting PermissionState: {}", e);
-                                    }
+                                use ::entity::permission_state as table;
+                                let rows = data.into_iter().map(|entry| {
+                                    let row = table::ModelBuilder::new(entry).with_region(database_name).build();
+                                    (row.entity_id, row)
+                                });
+                                if let Err(error) = partial::apply::<table::Entity>(
+                                    &global_app_state.conn, &on_conflict, &mut messages, &mut messages_delete,
+                                    table::Column::EntityId, batch_size, rows, partial::permission_state,
+                                ).await {
+                                    tracing::error!(%error, region = database_name, "Could not apply permission_state snapshot");
                                 }
                             }
                             SpacetimeUpdateMessages::Insert { new, database_name, .. } => {
@@ -876,37 +848,16 @@ pub(crate) fn start_worker_portal_state(
                         receive_metrics.record(1);
                         match msg {
                             SpacetimeUpdateMessages::Initial { data, database_name, .. } => {
-                                let mut local_messages = Vec::with_capacity(batch_size + 10);
-                                for entry in data {
-                                    let model = ::entity::portal_state::ModelBuilder::new(entry)
-                                        .with_region(database_name)
-                                        .build();
-                                    if let Some(index) = local_messages.iter().position(|value: &::entity::portal_state::ActiveModel| value.entity_id.as_ref() == &model.entity_id) {
-                                        local_messages.remove(index);
-                                    }
-                                    local_messages.push(model.into_active_model());
-                                    if local_messages.len() >= batch_size {
-                                        let insert = insert_many_portal_state(
-                                            &global_app_state,
-                                            &on_conflict,
-                                            &mut local_messages,
-                                        )
-                                        .await;
-                                        if let Err(e) = insert {
-                                            tracing::error!("Error inserting PortalState: {}", e);
-                                        }
-                                    }
-                                }
-                                if !local_messages.is_empty() {
-                                    let insert = insert_many_portal_state(
-                                        &global_app_state,
-                                        &on_conflict,
-                                        &mut local_messages,
-                                    )
-                                    .await;
-                                    if let Err(e) = insert {
-                                        tracing::error!("Error inserting PortalState: {}", e);
-                                    }
+                                use ::entity::portal_state as table;
+                                let rows = data.into_iter().map(|entry| {
+                                    let row = table::ModelBuilder::new(entry).with_region(database_name).build();
+                                    (row.entity_id, row)
+                                });
+                                if let Err(error) = partial::apply::<table::Entity>(
+                                    &global_app_state.conn, &on_conflict, &mut messages, &mut messages_delete,
+                                    table::Column::EntityId, batch_size, rows, partial::portal_state,
+                                ).await {
+                                    tracing::error!(%error, region = database_name, "Could not apply portal_state snapshot");
                                 }
                             }
                             SpacetimeUpdateMessages::Insert { new, database_name, .. } => {
