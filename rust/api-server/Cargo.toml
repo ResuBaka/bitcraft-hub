@@ -36,7 +36,7 @@ anyhow = "1.0.105"
 clap = { version = "4.6.9", features = ["derive"] }
 axum-codec = { version = "0.0.20", features = ["serde", "json", "msgpack"] }
 # Keep the standalone api/benches/sdk-decode manifest on the same SDK revision.
-spacetimedb-sdk = { git = "https://github.com/ResuBaka/SpacetimeDB", rev = "31d899c4528968647062de0de8e5fcaa492fe88e", default-features = false, features = ["streaming-decompression", "native-small-gzip", "parallel-frame-decoding"] }
+spacetimedb-sdk = { git = "https://github.com/ResuBaka/SpacetimeDB", rev = "346fd88161c241720660a26926b29e706823927d", default-features = false, features = ["streaming-decompression", "native-small-gzip", "parallel-frame-decoding"] }
 ts-rs = "12.0.1"
 tracing = "0.1.44"
 chrono = "0.4.45"
