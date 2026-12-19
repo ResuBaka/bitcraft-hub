@@ -172,7 +172,7 @@ fn profile_claim_index_rebuild() {
     let mut index = SortedOverworld::new(rows);
     let before = index.bytes();
     let mut rng = Rng::new(987_654_321);
-    for i in 0..MAX_TILE_EDITS {
+    for _ in 0..MAX_TILE_EDITS {
         let id = ids[(rng.next_u64() as usize) % ids.len()];
         let Some(previous) = index.get(id) else {
             continue;
@@ -197,7 +197,7 @@ fn profile_claim_index_rebuild_heaptrack() {
     let mut index = SortedOverworld::new(rows);
     eprintln!("MARKER: retained_before_rebuild bytes={}", index.bytes());
     let mut rng = Rng::new(987_654_321);
-    for i in 0..MAX_TILE_EDITS {
+    for _ in 0..MAX_TILE_EDITS {
         let id = ids[(rng.next_u64() as usize) % ids.len()];
         let Some(previous) = index.get(id) else {
             continue;
@@ -223,4 +223,74 @@ fn profile_claim_index_rebuild_heaptrack() {
         read_vm_hwm_kb()
     );
     black_box(&index);
+}
+
+#[test]
+#[ignore = "profile: both initial callback orders including unrelated locations"]
+fn profile_claim_index_initial_join() {
+    use game_module::module_bindings::{ClaimTileState, LocationState};
+
+    for (count, unrelated, relative) in [
+        (365_667, 365_667, true),
+        (365_667, 365_667, false),
+        (30_000, 1_500_000, false),
+    ] {
+        let id = |i: usize| {
+            if relative {
+                // Permute within a u32 span crossing a high-byte boundary.
+                0xfeff_ffff_8123_4567 + u64::from((i as u32).wrapping_mul(0x9e37_79b9))
+            } else {
+                (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            }
+        };
+        let claims: Vec<_> = (0..count)
+            .map(|i| ClaimTileState {
+                entity_id: id(i),
+                claim_id: (i / 800) as u64,
+            })
+            .collect();
+        let mut locations: Vec<_> = (0..count + unrelated)
+            .map(|i| LocationState {
+                entity_id: id(i),
+                chunk_index: 0,
+                dimension: 1,
+                x: (i / 1000) as i32,
+                z: (i % 1000) as i32,
+            })
+            .collect();
+        let mut rng = Rng::new(987_654_321);
+        for i in (1..locations.len()).rev() {
+            locations.swap(i, rng.next_u64() as usize % (i + 1));
+        }
+
+        for claims_first in [true, false] {
+            let index = super::ClaimLocationSubscriptions::default();
+            index.reset(1);
+            index.finish_initial(1);
+            let start = Instant::now();
+            if claims_first {
+                index.claims_initial(1, &claims);
+                index.locations_initial(1, &locations);
+            } else {
+                index.locations_initial(1, &locations);
+                index.claims_initial(1, &claims);
+            }
+            let elapsed = start.elapsed();
+            index.update(1, |state| {
+                let super::Overworld::Ready(index) = &state.overworld else {
+                    panic!("join did not publish");
+                };
+                assert_eq!(index.rows(), count);
+                eprintln!(
+                    "claims={count} unrelated={unrelated} relative={relative} claims_first={claims_first} elapsed={elapsed:?} retained_bytes={}",
+                    index.bytes()
+                );
+                for (i, row) in claims.iter().enumerate().step_by(101) {
+                    let tile = index.get(row.entity_id).unwrap();
+                    assert_eq!(tile.claim, row.claim_id);
+                    assert_eq!(tile.coords, ((i / 1000) as i32, (i % 1000) as i32));
+                }
+            });
+        }
+    }
 }

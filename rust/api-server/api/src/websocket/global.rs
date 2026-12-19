@@ -52,7 +52,6 @@ pub(super) fn start(
     let token = config.spacetimedb.password.clone();
     let compression = config.spacetimedb.compression.into();
     initialize_connection_metrics(&database);
-    state.connection_state.insert(database.clone(), false);
     let stop = state.shutdown.stop.clone();
     state.shutdown.clone().spawn_connection(async move {
         let mut tries = 0;
@@ -68,21 +67,16 @@ pub(super) fn start(
                 None,
             ) {
                 Ok(ctx) => {
-                    let result = sync(
+                    sync(
                         &ctx,
+                        &timing,
                         &state,
                         stop.child_token(),
                         &mut db_ready,
                         &workers,
                         &usernames,
                     )
-                    .await;
-                    state.player_stats.invalidate_food(shared_tables::GLOBAL);
-                    state.player_stats.clear_tools(shared_tables::GLOBAL);
-                    state.player_equipment.begin_global_metadata();
-                    super::player_stats::changed(&state, None);
-                    super::player_stats::character_changed(&state, None, None);
-                    result
+                    .await
                 }
                 Err(error) => Err(error.into()),
             };
@@ -121,6 +115,7 @@ fn subscribe(ctx: &DbConnection, queries: Vec<String>) -> SubscriptionOutcome {
 
 async fn sync(
     ctx: &DbConnection,
+    timing: &ConnectionTiming,
     state: &AppState,
     stop: CancellationToken,
     db_ready: &mut tokio::sync::watch::Receiver<bool>,
@@ -129,6 +124,9 @@ async fn sync(
 ) -> anyhow::Result<()> {
     let drain = || run_connection_until_shutdown(ctx, ctx.run_async(), &stop);
     if !super::startup::wait_for_db(db_ready, drain(), &stop).await? {
+        return Ok(());
+    }
+    if !super::startup::wait_for_identity(timing, drain(), &stop).await? {
         return Ok(());
     }
     let staff = leaderboard_staff::listen(ctx, state.ranking_system.clone());

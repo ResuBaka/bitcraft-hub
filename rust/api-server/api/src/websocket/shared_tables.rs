@@ -340,6 +340,7 @@ macro_rules! metadata_listeners {
         paving.on_delete(move |_, row| target.set_tier(row.id, None));
         let state = state.clone();
         snapshot.finish.push(Box::new(move || {
+            state.player_equipment.finish_global_metadata();
             state.player_stats.finish_food(source);
             state
                 .player_stats

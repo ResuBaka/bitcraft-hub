@@ -1,4 +1,5 @@
 pub(crate) mod subscriptions;
+pub(crate) mod regions;
 mod construction_recipes;
 pub(super) mod atlas_players;
 pub(super) mod atlas_roads;
@@ -104,7 +105,6 @@ impl ConnectionTiming {
     }
 
     async fn wait_connected(&self) {
-        // Used only for the diagnostic path with no subscription callback.
         let notified = self.1.notified();
         if self.uptime().is_none() {
             notified.await;
@@ -152,8 +152,6 @@ fn connect_to_db<M: __sdk::SpacetimeModule>(
     timing: ConnectionTiming,
     region_number: Option<Region>,
 ) -> spacetimedb_sdk::Result<M::DbConnection> {
-    let tmp_global_app_state = global_app_state.clone();
-    let tmp_disconnect_global_app_state = global_app_state.clone();
     let tmp_db_name = db_name.to_owned();
     let tmp_disconnect_db_name = tmp_db_name.clone();
 
@@ -170,28 +168,13 @@ fn connect_to_db<M: __sdk::SpacetimeModule>(
                 .map(|duration| duration.as_secs_f64())
                 .unwrap_or(0.0);
             record_connection_metrics(&tmp_db_name, timestamp);
-
-            tmp_global_app_state
-                .connection_state
-                .insert(tmp_db_name.clone(), true);
         })
         .with_row_deduplication(true)
         // Register our `on_connect_error` callback, which will print a message, then exit the process.
         .on_connect_error(|_, err| tracing::warn!("Connection error: {err:?}"))
-        // Our `on_disconnect` callback, which will print a message, then exit the process.
         .on_disconnect(move |_ctx, err| {
-            if let Some(region_number) = region_number {
-                tmp_disconnect_global_app_state.claim_locations.invalidate(region_number);
-                tmp_disconnect_global_app_state.atlas_players.invalidate(region_number);
-                tmp_disconnect_global_app_state.atlas_roads.invalidate(region_number);
-                tmp_disconnect_global_app_state.player_stats.invalidate(region_number);
-                tmp_disconnect_global_app_state.player_equipment.invalidate(region_number);
-                tmp_disconnect_global_app_state.player_activity.invalidate(region_number);
-                player_activity::changed(&tmp_disconnect_global_app_state, None);
-                tmp_disconnect_global_app_state.player_stats.invalidate_food(region_number);
-                tmp_disconnect_global_app_state.player_stats.clear_tools(region_number);
-                player_stats::changed(&tmp_disconnect_global_app_state, None);
-                player_stats::character_changed(&tmp_disconnect_global_app_state, None, None);
+            if let Some(region) = region_number {
+                global_app_state.regions.disconnected(region, &global_app_state.tx);
             }
             metrics::gauge!(
                 "bitcraft_database_connected",
@@ -199,9 +182,6 @@ fn connect_to_db<M: __sdk::SpacetimeModule>(
             )
             .set(0);
 
-            tmp_disconnect_global_app_state
-                .connection_state
-                .insert(tmp_disconnect_db_name.clone(), false);
             if let Some(err) = err {
                 tracing::error!(
                     region = tmp_disconnect_db_name,
@@ -250,7 +230,7 @@ impl<R: Clone> ListenerRow<R> for R {
 }
 
 macro_rules! setup_spacetime_db_listeners {
-    ($ctx:expr, $db_table_method:ident, $tx_channel:ident, $state_type:ty, $database_name_expr:expr, $database_region:expr, $worker_name:expr $(, $initial_batch_rows:expr)?) => {
+    ($ctx:expr, $db_table_method:ident, $tx_channel:ident, $state_type:ty, $database_name_expr:expr, $database_region:expr, $worker_name:expr $(, $initial_batch_rows:expr)? $(; startup = $startup:ident)?) => {
         let table_name_str = stringify!($db_table_method);
         let database_name_runtime_string = $database_name_expr.to_string();
 
@@ -311,6 +291,12 @@ macro_rules! setup_spacetime_db_listeners {
                     return;
                 }
 
+                $(if let Some(permit) = $startup.upgrade() {
+                    initial_batches::send_admitted(
+                        $worker_name, &temp_tx, new, $database_region, permit,
+                    );
+                    return;
+                })?
                 initial_batches::send_initial(
                     $worker_name,
                     &temp_tx,
@@ -343,6 +329,41 @@ macro_rules! setup_spacetime_db_listeners {
 }
 
 use setup_spacetime_db_listeners;
+
+/// Optional table groups may complete in any order. Keep the region in sync
+/// mode until each has either applied or reported its own scoped failure.
+#[derive(Default)]
+pub(crate) struct OptionalSubscriptions(Vec<Arc<tokio::sync::Notify>>);
+
+impl OptionalSubscriptions {
+    pub(crate) fn subscribe<const N: usize>(
+        &mut self,
+        ctx: &DbConnection,
+        queries: [&'static str; N],
+        applied: impl FnOnce() + Send + 'static,
+        failed: impl FnOnce(Error) + Send + 'static,
+    ) {
+        let signal = Arc::new(tokio::sync::Notify::new());
+        self.0.push(signal.clone());
+        let error = signal.clone();
+        ctx.subscription_builder()
+            .on_applied(move |_| {
+                applied();
+                signal.notify_one();
+            })
+            .on_error(move |_, err| {
+                failed(err);
+                error.notify_one();
+            })
+            .subscribe(queries);
+    }
+
+    async fn finish(self) {
+        for signal in self.0 {
+            signal.notified().await;
+        }
+    }
+}
 
 async fn run_connection_until_shutdown(
     ctx: &impl DbContext,
@@ -402,7 +423,7 @@ async fn connect_to_db_logic(
     claim_event_tx: &tokio::sync::mpsc::Sender<entity::claim_event::ActiveModel>,
     craft_activity_tx: &UnboundedSender<entity::craft_activity::ActiveModel>,
     market_sales_tx: &UnboundedSender<entity::market_trade_history::ActiveModel>,
-    resource_health_tx: &UnboundedSender<SpacetimeUpdateMessages<ResourceHealthState>>,
+    resource_health_tx: &UnboundedSender<resource_health::Message>,
     placeables: &placeables::Workers,
     passive_craft_state_tx: &UnboundedSender<SpacetimeUpdateMessages<PassiveCraftState>>,
     shared: &shared_tables::Workers,
@@ -455,7 +476,7 @@ async fn connect_to_db_logic(
         database,
         config.spacetimedb_url(region_number).as_ref(),
         timing.clone(),
-        Some(region_number),
+        (!config.spacetimedb.skip_state_tables).then_some(region_number),
     )?;
 
     if !ctx.is_active() {
@@ -473,10 +494,15 @@ async fn connect_to_db_logic(
     if !startup::wait_for_db(db_ready, &mut connection, &connection_stop).await? {
         return Ok(());
     }
+    // A built socket is not yet authenticated. Keep the last snapshot through
+    // failed handshakes and the wait for a free regional snapshot slot.
+    if !startup::wait_for_identity(&timing, &mut connection, &connection_stop).await? {
+        return Ok(());
+    }
     let snapshot_wait = Instant::now();
     // Drive identity/disconnect callbacks even on the preconnected socket.
     // No table subscriptions are submitted until the snapshot slot is ours.
-    let snapshot = tokio::select! {
+    let snapshot = tokio::select! { biased;
         result = &mut connection => {
             result?;
             anyhow::ensure!(connection_stop.is_cancelled(), "Connection ended before subscribing");
@@ -487,9 +513,14 @@ async fn connect_to_db_logic(
             None => return connection.await,
         },
     };
-    tracing::debug!(region = database, wait_ms = snapshot_wait.elapsed().as_millis(), "WebSocket ready to subscribe");
+    let waited = snapshot_wait.elapsed();
+    metrics::histogram!("bitcraft_regional_snapshot_wait_seconds").record(waited.as_secs_f64());
+    tracing::debug!(region = database, wait_ms = waited.as_millis(), "WebSocket ready to subscribe");
 
     let has_global = !config.spacetimedb.database.trim().is_empty();
+    if !config.spacetimedb.skip_state_tables {
+        global_app_state.regions.syncing(region_number, &global_app_state.tx);
+    }
     global_app_state.claim_locations.reset(region_number);
     claim_locations::listen(&ctx, region_number, global_app_state.claim_locations.clone());
     global_app_state.player_stats.reset(region_number);
@@ -525,9 +556,14 @@ async fn connect_to_db_logic(
     let timer_tx = &placeables.timer;
     setup_spacetime_db_listeners!(ctx, placeable_state, placeable_tx, PlaceableState, database, region_number, "placeable_state");
     setup_spacetime_db_listeners!(ctx, placeable_growth_timer, timer_tx, GrowthTimer, database, region_number, "placeable_growth_timer");
+    let health_startup = if config.spacetimedb.wait_for_resource_health {
+        Arc::downgrade(&snapshot)
+    } else {
+        std::sync::Weak::new()
+    };
     setup_spacetime_db_listeners!(
         ctx, resource_health_state, resource_health_tx, ResourceHealthState,
-        database, region_number, "resource_health_state"
+        database, region_number, "resource_health_state"; startup = health_startup
     );
     crate::crafting::events::register_listeners(
         &ctx,
@@ -826,33 +862,19 @@ async fn connect_to_db_logic(
     let (initial_tx, initial_rx) = tokio::sync::oneshot::channel();
     let initial_completion = Arc::new(Mutex::new(Some(initial_tx)));
     let initial_failed = initial_completion.clone();
-    let claim_locations = global_app_state.claim_locations.clone();
+    let failure_stop = connection_stop.clone();
     let claim_locations_on_error = global_app_state.claim_locations.clone();
-    let atlas_players_on_applied = global_app_state.atlas_players.clone();
     let atlas_players_on_error = global_app_state.atlas_players.clone();
-    let atlas_roads_on_applied = global_app_state.atlas_roads.clone();
     let atlas_roads_on_error = global_app_state.atlas_roads.clone();
-    let claim_locations_enabled = !config.spacetimedb.skip_state_tables;
-    let equipment_on_applied = global_app_state.player_equipment.clone();
     let equipment_on_error = global_app_state.player_equipment.clone();
     let subscription_builder = ctx
         .subscription_builder()
         .on_applied(move |_ctx: &SubscriptionEventContext| {
-            if claim_locations_enabled {
-                claim_locations.finish_initial(region_number);
-                atlas_players_on_applied.ready(region_number);
-                atlas_roads_on_applied.ready(region_number);
-                equipment_on_applied.ready(region_number);
-            }
             if let Some(tx) = initial_completion.lock().unwrap().take() {
                 let _ = tx.send(Ok(()));
             }
         })
         .on_error(move |ctx: &ErrorContext, err: Error| {
-            claim_locations_on_error.invalidate(region_number);
-            atlas_players_on_error.invalidate(region_number);
-            atlas_roads_on_error.invalidate(region_number);
-            equipment_on_error.invalidate(region_number);
             tracing::warn!(
                 region = region_number,
                 "Subscription failed: {} {:?}",
@@ -860,7 +882,15 @@ async fn connect_to_db_logic(
                 ctx.event
             );
             if let Some(tx) = initial_failed.lock().unwrap().take() {
+                claim_locations_on_error.invalidate(region_number);
+                atlas_players_on_error.invalidate(region_number);
+                atlas_roads_on_error.invalidate(region_number);
+                equipment_on_error.invalidate(region_number);
                 let _ = tx.send(Err(anyhow::anyhow!("Initial subscription failed: {err}")));
+            } else {
+                // A failed live subscription cannot recover on this connection.
+                // Keep the published snapshot until the next attempt.
+                failure_stop.cancel();
             }
         });
     let mut queries = subscription_queries(
@@ -870,56 +900,51 @@ async fn connect_to_db_logic(
         config.spacetimedb.skip_state_tables,
         has_global,
     );
+    let mut optional = OptionalSubscriptions::default();
     if !config.spacetimedb.skip_state_tables {
-        crate::player_state::equipment::subscribe_presets(&ctx, region_number, &global_app_state);
-        let activity_on_applied = global_app_state.clone();
-        let activity_on_error = global_app_state.clone();
-        ctx.subscription_builder()
-            .on_applied(move |_: &SubscriptionEventContext| {
-                activity_on_applied.player_activity.ready(region_number);
-                player_activity::changed(&activity_on_applied, None);
-            })
-            .on_error(move |_: &ErrorContext, err: Error| {
-                activity_on_error.player_activity.invalidate(region_number);
-                player_activity::changed(&activity_on_error, None);
-                tracing::warn!(region = region_number, "Player activity subscription failed: {err}");
-            })
-            .subscribe([
+        crate::player_state::equipment::subscribe_presets(&ctx, region_number, &global_app_state, &mut optional);
+        let activity = global_app_state.clone();
+        optional.subscribe(
+            &ctx,
+            [
                 "SELECT player_action_state.* FROM player_action_state JOIN player_state ON player_state.entity_id = player_action_state.entity_id",
                 "SELECT * FROM mounting_state",
-            ]);
-        let stats_on_applied = global_app_state.clone();
-        let stats_on_error = global_app_state.clone();
-        ctx.subscription_builder()
-            .on_applied(move |_: &SubscriptionEventContext| {
-                stats_on_applied.player_stats.ready(region_number);
-                player_stats::changed(&stats_on_applied, None);
-            })
-            .on_error(move |_: &ErrorContext, err: Error| {
-                stats_on_error.player_stats.invalidate(region_number);
-                player_stats::changed(&stats_on_error, None);
-                player_stats::character_changed(&stats_on_error, None, None);
-                tracing::warn!(region = region_number, "Player stats subscription failed: {err}");
-            })
-            .subscribe([
+            ],
+            || {},
+            move |err| {
+                activity.player_activity.invalidate(region_number);
+                player_activity::changed(&activity, None);
+                tracing::warn!(region = region_number, "Player activity subscription failed: {err}");
+            },
+        );
+        let stats = global_app_state.clone();
+        optional.subscribe(
+            &ctx,
+            [
                 "SELECT health_state.* FROM health_state JOIN player_state ON player_state.entity_id = health_state.entity_id",
                 "SELECT stamina_state.* FROM stamina_state JOIN player_state ON player_state.entity_id = stamina_state.entity_id",
                 "SELECT active_buff_state.* FROM active_buff_state JOIN player_state ON player_state.entity_id = active_buff_state.entity_id",
-            ]);
-        let character_stats_on_applied = global_app_state.clone();
-        let character_stats_on_error = global_app_state.clone();
-        ctx.subscription_builder()
-            .on_applied(move |_: &SubscriptionEventContext| {
-                player_stats::changed(&character_stats_on_applied, None);
-                player_stats::character_changed(&character_stats_on_applied, None, None);
-            })
-            .on_error(move |_: &ErrorContext, err: Error| {
-                character_stats_on_error.player_stats.clear_character_stats(region_number);
-                player_stats::changed(&character_stats_on_error, None);
-                player_stats::character_changed(&character_stats_on_error, None, None);
+            ],
+            || {},
+            move |err| {
+                stats.player_stats.invalidate(region_number);
+                player_stats::changed(&stats, None);
+                player_stats::character_changed(&stats, None, None);
+                tracing::warn!(region = region_number, "Player stats subscription failed: {err}");
+            },
+        );
+        let character = global_app_state.clone();
+        optional.subscribe(
+            &ctx,
+            ["SELECT character_stats_state.* FROM character_stats_state JOIN player_state ON player_state.entity_id = character_stats_state.entity_id"],
+            || {},
+            move |err| {
+                character.player_stats.clear_character_stats(region_number);
+                player_stats::changed(&character, None);
+                player_stats::character_changed(&character, None, None);
                 tracing::warn!(region = region_number, "Player character stats subscription failed: {err}");
-            })
-            .subscribe(["SELECT character_stats_state.* FROM character_stats_state JOIN player_state ON player_state.entity_id = character_stats_state.entity_id"]);
+            },
+        );
     }
     let regional_metadata = (!has_global && !*remove_desc && !config.spacetimedb.skip_state_tables)
         .then(|| {
@@ -933,43 +958,40 @@ async fn connect_to_db_logic(
         subscription_builder.subscribe(queries);
     }
 
-    let tmp_disconnect_db_name = database.to_string().clone();
-    let tmp_disconnect_global_app_state = global_app_state.clone();
-
     // The SDK must keep processing events while we wait for subscriptions to apply.
-    let result = startup::run(
+    startup::run(
         connection,
         async {
             if has_subscription {
                 initial_rx
                     .await
                     .map_err(|_| anyhow::anyhow!("Initial subscription ended before applying"))??;
+                optional.finish().await;
+                anyhow::ensure!(!connection_stop.is_cancelled(), "Subscription stopped during sync");
+                // The SDK invokes on_applied *before* dispatching the initial rows.
+                // Only publish once the same poll has finished processing them.
+                global_app_state.claim_locations.finish_initial(region_number);
+                global_app_state.atlas_players.ready(region_number);
+                global_app_state.atlas_roads.ready(region_number);
+                global_app_state.player_equipment.ready(region_number);
+                global_app_state.player_activity.ready(region_number);
+                global_app_state.player_stats.ready(region_number);
                 if let Some(mut snapshot) = regional_metadata {
                     snapshot.finish();
                 }
-            } else {
-                timing.wait_connected().await;
+                global_app_state.regions.ready(region_number, &global_app_state.tx);
+                // Refresh subscribers after all initial row callbacks in this SDK poll.
+                player_activity::changed(&global_app_state, None);
+                player_stats::changed(&global_app_state, None);
+                player_stats::character_changed(&global_app_state, None, None);
             }
-            tracing::info!(region = database, "Connection startup complete; releasing startup slot");
+            tracing::info!(region = database, "Regional subscription ready");
             Ok::<(), anyhow::Error>(())
         },
         &connection_stop,
         snapshot,
     )
-    .await;
-
-    global_app_state.player_equipment.invalidate(region_number);
-    metrics::gauge!(
-        "bitcraft_database_connected",
-        &[("region", tmp_disconnect_db_name.clone())]
-    )
-    .set(0);
-
-    tmp_disconnect_global_app_state
-        .connection_state
-        .insert(tmp_disconnect_db_name.clone(), false);
-
-    result
+    .await
 }
 
 pub(crate) fn start_websocket_bitcraft_logic(
@@ -1114,7 +1136,8 @@ pub(crate) fn start_websocket_bitcraft_logic(
 
         let mut remove_desc = false;
 
-        let handshakes = Arc::new(tokio::sync::Semaphore::new(1));
+        let handshake_slots = usize::from(config.spacetimedb.handshake_slots.get());
+        let handshakes = Arc::new(tokio::sync::Semaphore::new(handshake_slots));
         let startup_slots = usize::from(config.spacetimedb.startup_slots.get());
         let snapshots = Arc::new(tokio::sync::Semaphore::new(startup_slots));
         let mut previous_startup = None;
@@ -1204,9 +1227,6 @@ pub(crate) fn start_websocket_bitcraft_logic(
                         .set(0);
 
                         let timing = ConnectionTiming::default();
-                        tmp_global_app_state
-                            .connection_state
-                            .insert(tmp_database.clone(), false);
 
                         let result = connect_to_db_logic(
                             tmp_global_app_state.clone(),
@@ -1249,6 +1269,11 @@ pub(crate) fn start_websocket_bitcraft_logic(
                         )
                         .await;
 
+                        // A failed build or a runner error may never invoke on_disconnect.
+                        metrics::gauge!("bitcraft_database_connected", "region" => tmp_database.clone()).set(0);
+                        if !tmp_conf.spacetimedb.skip_state_tables {
+                            tmp_global_app_state.regions.disconnected(region, &tmp_global_app_state.tx);
+                        }
                         if stop.is_cancelled() { break; }
 
                         if let Err(error) = result {
@@ -1543,6 +1568,7 @@ pub(crate) enum InboundWebSocketMessages {
 #[serde(tag = "t", content = "c")]
 pub(crate) enum OutboundWebSocketMessages {
     SubscribedTopics(Vec<String>),
+    RegionStatus(regions::RegionStatus),
     LeaderboardUpdated(crate::leaderboard::GetTop100Response),
     LeaderboardBoardUpdated(crate::leaderboard::live::LeaderboardBoardUpdate),
     LeaderboardBoardDelta(crate::leaderboard::live::LeaderboardBoardDelta),
@@ -1730,6 +1756,7 @@ impl OutboundWebSocketMessages {
     fn message_type(&self) -> &'static str {
         match self {
             Self::SubscribedTopics(..) => "SubscribedTopics",
+            Self::RegionStatus(..) => "RegionStatus",
             Self::LeaderboardUpdated(..) => "LeaderboardUpdated",
             Self::LeaderboardBoardUpdated(..) => "LeaderboardBoardUpdated",
             Self::LeaderboardBoardDelta(..) => "LeaderboardBoardDelta",
@@ -1781,6 +1808,7 @@ impl OutboundWebSocketMessages {
 
     pub fn topics(&self) -> Option<BroadcastTopics> {
         match self {
+            Self::RegionStatus(_) => Some(BroadcastTopics::new([(regions::TOPIC.into(), None)])),
             OutboundWebSocketMessages::LeaderboardUpdated(_) => Some(
                 BroadcastTopics::new([("leaderboard".into(), None)]),
             ),
@@ -2046,6 +2074,19 @@ mod tests {
         reconnect_delay, subscription_queries,
     };
     use serde_json::json;
+
+    #[tokio::test]
+    async fn regional_readiness_waits_for_out_of_order_optional_snapshots() {
+        let first = std::sync::Arc::new(tokio::sync::Notify::new());
+        let last = std::sync::Arc::new(tokio::sync::Notify::new());
+        let subscriptions = super::OptionalSubscriptions(vec![first.clone(), last.clone()]);
+        last.notify_one();
+        let ready = subscriptions.finish();
+        tokio::pin!(ready);
+        assert!(futures::poll!(ready.as_mut()).is_pending());
+        first.notify_one();
+        assert!(futures::poll!(ready.as_mut()).is_ready());
+    }
 
     #[test]
     fn connection_metrics_exist_before_connect_and_retain_last_timestamp() {

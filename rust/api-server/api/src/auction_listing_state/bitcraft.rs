@@ -41,6 +41,7 @@ pub(crate) fn start_worker_sell_order_state(
                         receive_metrics.record(1);
                         match msg {
                             SpacetimeUpdateMessages::Initial { data, database_name, .. } => {
+                                global_app_state.sell_order_state.retain_async(|_, row| row.region != database_name).await;
                                 data.into_par_iter().for_each(|value| {
                                     let model: ::entity::auction_listing_state::AuctionListingState = ::entity::auction_listing_state::AuctionListingStateBuilder::new(value).with_region(database_name.to_string().replace("bitcraft-live-", "").parse().unwrap()).build();
                                     let _ = global_app_state.tx.send(OutboundWebSocketMessages::InsertSellOrder(model.clone()));
@@ -144,6 +145,7 @@ pub(crate) fn start_worker_buy_order_state(
                         receive_metrics.record(1);
                         match msg {
                             SpacetimeUpdateMessages::Initial { data, database_name, .. } => {
+                                global_app_state.buy_order_state.retain_async(|_, row| row.region != database_name).await;
                                 data.into_par_iter().for_each(|value| {
                                     let model: ::entity::auction_listing_state::AuctionListingState = ::entity::auction_listing_state::AuctionListingStateBuilder::new(value).with_region(database_name.to_string().replace("bitcraft-live-", "").parse().unwrap()).build();
                                     let _ = global_app_state.tx.send(OutboundWebSocketMessages::InsertBuyOrder(model.clone()));

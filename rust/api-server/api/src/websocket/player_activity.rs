@@ -190,6 +190,14 @@ mod tests {
                 activity: Some(activity),
             } => {
                 assert_eq!(player_id.as_deref(), Some("42"));
+                assert_eq!(activity.region, 1);
+                state.regions.disconnected(1, &state.tx);
+                let last = crate::player_state::activity::player_snapshot(&state, 42).unwrap();
+                assert!(last.available);
+                assert_eq!(Some(last.server_time_ms), state.regions.disconnected_at_ms(1));
+                assert!(!super::super::regions::allow(&state, &OutboundWebSocketMessages::PlayerPresenceChanged {
+                    player_id: "42".into(), signed_in: false,
+                }));
                 let actions = activity.actions.unwrap();
                 assert_eq!(actions[0].action_type, "Extract");
                 assert_eq!(actions[0].recipe_id, Some(7));

@@ -1,26 +1,114 @@
-//! Mirror current node health, not a hit history. Only the write batch lives
-//! in API memory; subscribers bootstrap from Postgres and receive committed HP.
+//! Mirror current node health, not a hit history. Queue compact columns until
+//! reconciliation; subscribers bootstrap from Postgres and receive committed HP.
 use super::{
     BroadcastTopics, OutboundWebSocketMessages, SpacetimeUpdateMessages as Msg,
     WorkerReceiveMetrics,
     batched_worker::collect_db_batch,
+    initial_batches::InitialBatches,
     initial_sync,
     worker_channel::{UnboundedSender, shutdown_channel},
 };
 use crate::AppState;
+use crate::compact::{EntityIds, pack_blocks};
 use entity::resource_health_state::{Column, Entity, Model};
+use entity::shared::Region;
 use game_module::module_bindings::ResourceHealthState;
-use sea_orm::{DbErr, EntityTrait, IntoActiveModel, QueryFilter, sea_query::OnConflict};
+use sea_orm::{ConnectionTrait, DbBackend, DbErr, EntityTrait, QueryFilter, Statement};
 use std::{collections::HashMap, time::Duration};
+
+mod staged;
 
 const BATCH: usize = 3000;
 type Pending = HashMap<i64, Option<Model>>;
 
-fn row(region: entity::shared::Region, value: ResourceHealthState) -> Model {
+pub(super) enum Message {
+    Initial(Box<Initial>),
+    Upsert {
+        entity_id: u64,
+        region: Region,
+        health: i32,
+    },
+    Remove(u64),
+}
+
+pub(super) struct Initial {
+    region: Region,
+    blocks: Vec<Block>,
+    batches: Option<InitialBatches<ResourceHealthState>>,
+}
+
+struct Block {
+    ids: EntityIds,
+    health: Box<[i32]>,
+}
+
+impl Block {
+    fn pack(data: Vec<ResourceHealthState>) -> Vec<Self> {
+        pack_blocks(data, BATCH, |rows| Self {
+            ids: EntityIds::new(rows.iter().map(|row| row.entity_id)),
+            health: rows.iter().map(|row| row.health).collect(),
+        })
+    }
+
+    fn into_rows(self, region: Region) -> impl Iterator<Item = Model> + Send {
+        debug_assert_eq!(self.ids.len(), self.health.len());
+        self.ids
+            .decode()
+            .zip(self.health)
+            .map(move |(id, health)| row(region, id, health))
+    }
+}
+
+impl From<Msg<ResourceHealthState>> for Message {
+    fn from(msg: Msg<ResourceHealthState>) -> Self {
+        match msg {
+            Msg::Initial {
+                database_name: region,
+                data,
+                batches,
+            } => Message::Initial(Box::new(Initial {
+                region,
+                blocks: Block::pack(data),
+                batches,
+            })),
+            Msg::Insert {
+                new, database_name, ..
+            }
+            | Msg::Update {
+                new, database_name, ..
+            } => Message::Upsert {
+                entity_id: new.entity_id,
+                region: database_name,
+                health: new.health,
+            },
+            Msg::Remove { delete, .. } => Message::Remove(delete.entity_id),
+        }
+    }
+}
+
+fn upsert(rows: &[Model]) -> Statement {
+    let mut ids = Vec::with_capacity(rows.len());
+    let mut regions = Vec::with_capacity(rows.len());
+    let mut health = Vec::with_capacity(rows.len());
+    for row in rows {
+        ids.push(row.entity_id);
+        regions.push(row.region);
+        health.push(row.health);
+    }
+    Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "INSERT INTO resource_health_state (entity_id, region, health)
+         SELECT * FROM unnest($1::bigint[], $2::smallint[], $3::integer[])
+         ON CONFLICT (entity_id) DO UPDATE SET region = EXCLUDED.region, health = EXCLUDED.health",
+        [ids.into(), regions.into(), health.into()],
+    )
+}
+
+fn row(region: Region, entity_id: u64, health: i32) -> Model {
     Model {
-        entity_id: value.entity_id as i64,
+        entity_id: entity_id as i64,
         region,
-        health: value.health,
+        health,
     }
 }
 
@@ -34,30 +122,19 @@ fn notify(state: &AppState, id: Option<i64>, health: Option<i32>) {
     );
 }
 
-async fn flush(
-    state: &AppState,
-    conflict: &OnConflict,
-    pending: &mut Pending,
-) -> Result<(), DbErr> {
-    let mut writes = Vec::new();
+async fn flush(state: &AppState, pending: &mut Pending) -> Result<(), DbErr> {
+    let mut writes = Vec::with_capacity(pending.len());
     let mut deletes = Vec::new();
-    let mut updates = Vec::new();
     for (id, value) in pending.drain() {
         match value {
-            Some(model) => {
-                updates.push((id, model.health));
-                writes.push(model.into_active_model());
-            }
+            Some(model) => writes.push(model),
             None => deletes.push(id),
         }
     }
     if !writes.is_empty() {
-        Entity::insert_many(writes)
-            .on_conflict(conflict.clone())
-            .exec(&state.conn)
-            .await?;
-        for (id, hp) in updates {
-            notify(state, Some(id), Some(hp));
+        state.conn.execute_raw(upsert(&writes)).await?;
+        for model in writes {
+            notify(state, Some(model.entity_id), Some(model.health));
         }
     }
     if !deletes.is_empty() {
@@ -72,69 +149,51 @@ async fn flush(
     Ok(())
 }
 
-async fn persist(
-    state: &AppState,
-    conflict: &OnConflict,
-    pending: &mut Pending,
-    message: Msg<ResourceHealthState>,
-) -> Result<(), DbErr> {
+async fn persist(state: &AppState, pending: &mut Pending, message: Message) -> Result<(), DbErr> {
     match message {
-        Msg::Initial {
-            database_name: region,
-            data,
-            ..
-        } => {
-            flush(state, conflict, pending).await?;
-            initial_sync::reconcile::<Entity, _, _, _, _, _>(
-                &state.conn,
-                Column::Region,
+        Message::Initial(initial) => {
+            let Initial {
                 region,
-                conflict,
-                BATCH,
-                data.into_iter().map(|v| row(region, v)),
-                |r| r.entity_id,
-                |keys| initial_sync::bigint_keys_filter(Column::EntityId, keys),
-                |_, _| {},
-            )
-            .await?;
+                blocks,
+                batches,
+            } = *initial;
+            // Hold the regional slot until reconciliation and notification finish.
+            let _admission = batches.map(|batch| batch.start_processing());
+            flush(state, pending).await?;
+            staged::reconcile(&state.conn, region, blocks).await?;
             // Reconnect can change or remove a watched node without a live hit.
             notify(state, None, None);
         }
-        Msg::Insert {
-            new, database_name, ..
-        }
-        | Msg::Update {
-            new, database_name, ..
+        Message::Upsert {
+            entity_id,
+            region,
+            health,
         } => {
-            pending.insert(new.entity_id as i64, Some(row(database_name, new)));
+            let model = row(region, entity_id, health);
+            pending.insert(model.entity_id, Some(model));
         }
-        Msg::Remove { delete, .. } => {
-            pending.insert(delete.entity_id as i64, None);
+        Message::Remove(id) => {
+            pending.insert(id as i64, None);
         }
     }
     Ok(())
 }
 
-pub(super) fn start_worker(
-    state: AppState,
-    delay: Duration,
-) -> UnboundedSender<Msg<ResourceHealthState>> {
+pub(super) fn start_worker(state: AppState, delay: Duration) -> UnboundedSender<Message> {
     let (tx, mut rx) = shutdown_channel(&state.shutdown);
     state.shutdown.clone().spawn_worker(async move {
         let metrics = WorkerReceiveMetrics::new("resource_health_state");
-        let conflict = OnConflict::column(Column::EntityId)
-            .update_columns([Column::Region, Column::Health])
-            .to_owned();
+
         let mut batch = Vec::new();
         let mut pending = Pending::new();
         while collect_db_batch(&mut rx, &mut batch, BATCH, delay).await != 0 {
             metrics.record(batch.len());
             for msg in batch.drain(..) {
-                if let Err(error) = persist(&state, &conflict, &mut pending, msg).await {
+                if let Err(error) = persist(&state, &mut pending, msg).await {
                     tracing::error!(%error, "Could not reconcile resource health");
                 }
             }
-            if let Err(error) = flush(&state, &conflict, &mut pending).await {
+            if let Err(error) = flush(&state, &mut pending).await {
                 tracing::error!(%error, "Could not persist resource health");
             }
         }
@@ -143,11 +202,147 @@ pub(super) fn start_worker(
 }
 
 #[cfg(test)]
+#[test]
+fn compact_queue_preserves_order_and_full_width_values_across_blocks() {
+    assert!(size_of::<Message>() <= 16);
+    assert!(size_of::<Message>() < size_of::<Msg<ResourceHealthState>>());
+    assert!(Block::pack(Vec::new()).is_empty());
+
+    // A dense high-ID block, a wide block, and a partial final block.
+    let data: Vec<_> = (0..2 * BATCH + 1)
+        .map(|i| ResourceHealthState {
+            entity_id: if i < BATCH {
+                u64::MAX - i as u64
+            } else if i == BATCH {
+                0
+            } else {
+                (1_u64 << 48) + i as u64
+            },
+            health: [i32::MIN, 0, i32::MAX][i % 3],
+        })
+        .collect();
+    let Message::Initial(initial) = Message::from(Msg::Initial {
+        database_name: 7,
+        data: data.clone(),
+        batches: None,
+    }) else {
+        panic!("expected initial snapshot")
+    };
+    let Initial { region, blocks, .. } = *initial;
+    assert_eq!(region, 7);
+    assert_eq!(blocks.len(), 3);
+    let bytes = |block: &Block| block.ids.bytes() + size_of_val(&*block.health);
+    assert_eq!(bytes(&blocks[0]), 8 * BATCH);
+    assert_eq!(bytes(&blocks[1]), 12 * BATCH);
+    let mut rows = blocks.into_iter().flat_map(|block| block.into_rows(region));
+    for expected in data {
+        let model = rows.next().unwrap();
+        assert_eq!(model.entity_id as u64, expected.entity_id);
+        assert_eq!(model.health, expected.health);
+        assert_eq!(model.region, 7);
+    }
+    assert!(rows.next().is_none());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn live_upsert_coalesces_updates_and_notifies_after_flush() -> anyhow::Result<()> {
+    use sea_orm::{MockDatabase, MockExecResult, Value};
+
+    let db = MockDatabase::new(DbBackend::Postgres)
+        .append_exec_results([MockExecResult {
+            last_insert_id: 0,
+            rows_affected: 1,
+        }])
+        .into_connection();
+    let (out, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let state = AppState::new(db.clone(), out, Default::default());
+    let _watcher = state
+        .subscribe_test_client(&[("resource_health", Some(1)), ("resource_health", None)])
+        .await;
+    let tx = start_worker(state.clone(), Duration::from_secs(1));
+    let hp = |entity_id, health| ResourceHealthState { entity_id, health };
+    let send = |msg| tx.send(Message::from(msg)).unwrap();
+    send(Msg::Insert {
+        database_name: 14,
+        new: hp(1, 70),
+        event: None,
+    });
+    send(Msg::Update {
+        database_name: 8,
+        old: hp(1, 70),
+        new: hp(1, 42),
+        event: None,
+    });
+    state.shutdown.drain().await;
+
+    let log = db.into_transaction_log();
+    assert_eq!(log.len(), 1);
+    let live = &log[0].statements()[0];
+    assert!(
+        live.sql
+            .contains("unnest($1::bigint[], $2::smallint[], $3::integer[])")
+    );
+    assert!(!live.sql.contains("RETURNING"));
+    assert_eq!(
+        live.values.as_ref().unwrap().0,
+        [
+            Value::from(vec![1_i64]),
+            Value::from(vec![8_i16]),
+            Value::from(vec![42_i32])
+        ]
+    );
+    assert!(matches!(
+        events.try_recv()?,
+        OutboundWebSocketMessages::ResourceHealthChanged { target_id: Some(id), health: Some(42) } if id == "1"
+    ));
+    assert!(events.try_recv().is_err());
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn failed_live_flush_stops_before_snapshot_and_notification() {
+    use sea_orm::MockDatabase;
+    let db = MockDatabase::new(DbBackend::Postgres)
+        .append_exec_errors([DbErr::Custom("live".into())])
+        .into_connection();
+    let (out, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let state = AppState::new(db.clone(), out, Default::default());
+    let _watcher = state
+        .subscribe_test_client(&[("resource_health", Some(1)), ("resource_health", None)])
+        .await;
+    let mut pending = Pending::from([(
+        1,
+        Some(Model {
+            entity_id: 1,
+            region: 7,
+            health: 42,
+        }),
+    )]);
+
+    let snapshot = Msg::Initial {
+        database_name: 7,
+        data: vec![ResourceHealthState {
+            entity_id: 2,
+            health: 50,
+        }],
+        batches: None,
+    };
+    assert_eq!(
+        persist(&state, &mut pending, Message::from(snapshot)).await,
+        Err(DbErr::Custom("live".into()))
+    );
+    assert_eq!(db.into_transaction_log().len(), 1);
+    assert!(events.try_recv().is_err());
+}
+
+#[cfg(test)]
 #[tokio::test]
 #[ignore = "requires RESOURCE_HEALTH_TEST_URL; uses PostgreSQL temporary tables"]
 async fn mirrors_health_and_reconciles_despawned_nodes() -> anyhow::Result<()> {
     use migration::{Migrator, MigratorTrait, SchemaManager};
-    use sea_orm::{ConnectOptions, ConnectionTrait, Database};
+    use sea_orm::{ConnectOptions, Database, QueryOrder};
     let mut opts = ConnectOptions::new(std::env::var("RESOURCE_HEALTH_TEST_URL")?);
     opts.max_connections(1).set_schema_search_path("pg_temp");
     let db = Database::connect(opts).await?;
@@ -165,7 +360,11 @@ async fn mirrors_health_and_reconciles_despawned_nodes() -> anyhow::Result<()> {
     let state = AppState::new(db.clone(), out, Default::default());
     const ID: u64 = 9007199254740993;
     let _watcher = state
-        .subscribe_test_client(&[("resource_health", Some(ID as i64))])
+        .subscribe_test_client(&[
+            ("resource_health", Some(ID as i64)),
+            ("resource_health", Some(3)),
+            ("resource_health", None),
+        ])
         .await;
     let tx = start_worker(state.clone(), Duration::from_millis(1));
     let hp = |health| ResourceHealthState {
@@ -177,47 +376,73 @@ async fn mirrors_health_and_reconciles_despawned_nodes() -> anyhow::Result<()> {
         data,
         batches: None,
     };
-    tx.send(snapshot(14, vec![hp(100)])).unwrap();
-    tx.send(Msg::Update {
+    let other = |health| ResourceHealthState {
+        entity_id: 3,
+        health,
+    };
+    let send = |msg| tx.send(Message::from(msg)).unwrap();
+    send(snapshot(14, vec![hp(100), other(20)]));
+    send(Msg::Update {
         database_name: 14,
         old: hp(100),
         new: hp(42),
         event: None,
-    })
-    .unwrap();
+    });
+    send(Msg::Update {
+        database_name: 8,
+        old: other(20),
+        new: other(70_000),
+        event: None,
+    });
     // A snapshot is an ordering boundary for pending live updates.
-    tx.send(snapshot(
+    send(snapshot(
         7,
         vec![ResourceHealthState {
             entity_id: 2,
-            health: 100,
+            health: 101,
         }],
-    ))
-    .unwrap();
-    tx.send(Msg::Remove {
+    ));
+    send(Msg::Remove {
         database_name: 14,
         delete: hp(42),
         event: None,
-    })
-    .unwrap();
+    });
     state.shutdown.drain().await;
-    for expected in [Some(42), None] {
+    // Coalesced live writes may flush in either order. Both must be
+    // published between the two committed snapshot invalidations.
+    let mut live = Vec::new();
+    for index in 0..5 {
         let OutboundWebSocketMessages::ResourceHealthChanged { target_id, health } =
             events.try_recv()?
         else {
             panic!("expected a targeted HP update");
         };
-        assert_eq!(target_id, Some(ID.to_string()));
-        assert_eq!(health, expected);
+        match index {
+            0 | 3 => assert_eq!((target_id, health), (None, None)),
+            1 | 2 => live.push((target_id.unwrap().parse::<u64>()?, health)),
+            _ => assert_eq!((target_id, health), (Some(ID.to_string()), None)),
+        }
     }
+    live.sort_unstable();
+    assert_eq!(live, [(3, Some(70_000)), (ID, Some(42))]);
     assert!(events.try_recv().is_err());
     assert_eq!(
-        Entity::find().all(&db).await?,
-        vec![Model {
-            entity_id: 2,
-            region: 7,
-            health: 100
-        }]
+        Entity::find()
+            .order_by_asc(Column::EntityId)
+            .all(&db)
+            .await?,
+        vec![
+            Model {
+                entity_id: 2,
+                region: 7,
+                health: 101
+            },
+            Model {
+                entity_id: 3,
+                region: 8,
+                health: 70_000
+            }
+        ]
     );
     migration.down(&schema).await?;
     Ok(())

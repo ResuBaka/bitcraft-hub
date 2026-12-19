@@ -5,6 +5,8 @@ use super::worker_channel::UnboundedSender;
 use super::{SpacetimeUpdateMessages, send_worker_message};
 use futures::{Stream, stream};
 use sea_orm::DbErr;
+use std::{sync::Arc, time::Instant};
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 enum Part<T> {
@@ -12,12 +14,62 @@ enum Part<T> {
     Complete,
 }
 
-pub(crate) struct InitialBatches<T> {
+// Keep the initial-only state out of the inline size of every live message.
+pub(crate) struct InitialBatches<T>(Box<Source<T>>);
+
+enum Source<T> {
+    Chunks(Chunks<T>),
+    // The full vector (including an empty snapshot) is in Initial::data.
+    Admitted(Admission),
+}
+
+struct Admission {
+    _permit: Arc<OwnedSemaphorePermit>,
+    worker: &'static str,
+    queued_at: Instant,
+    started: Option<Instant>,
+}
+
+impl Drop for Admission {
+    fn drop(&mut self) {
+        if let Some(started) = self.started {
+            metrics::histogram!("worker_initial_processing_seconds", "worker" => self.worker)
+                .record(started.elapsed().as_secs_f64());
+        }
+    }
+}
+
+impl<T> InitialBatches<T> {
+    fn chunks(rx: UnboundedReceiver<Part<T>>, worker: &'static str) -> Self {
+        Self(Box::new(Source::Chunks(Chunks { rx, worker })))
+    }
+
+    /// Keep the returned guard through the worker's final writes and notification.
+    #[must_use]
+    pub(super) fn start_processing(mut self) -> Self {
+        if let Source::Admitted(admission) = self.0.as_mut() {
+            let now = Instant::now();
+            admission.started = Some(now);
+            metrics::histogram!("worker_initial_queue_seconds", "worker" => admission.worker)
+                .record(now.duration_since(admission.queued_at).as_secs_f64());
+        }
+        self
+    }
+
+    async fn next(&mut self) -> Result<Option<Vec<T>>, DbErr> {
+        match self.0.as_mut() {
+            Source::Chunks(chunks) => chunks.next().await,
+            Source::Admitted(_) => Ok(None),
+        }
+    }
+}
+
+struct Chunks<T> {
     rx: UnboundedReceiver<Part<T>>,
     worker: &'static str,
 }
 
-impl<T> InitialBatches<T> {
+impl<T> Chunks<T> {
     async fn next(&mut self) -> Result<Option<Vec<T>>, DbErr> {
         match self.rx.recv().await {
             Some(Part::Rows(rows)) => {
@@ -37,7 +89,7 @@ impl<T> InitialBatches<T> {
     }
 }
 
-impl<T> Drop for InitialBatches<T> {
+impl<T> Drop for Chunks<T> {
     fn drop(&mut self) {
         // Stop the producer first; account for queued batches discarded on a
         // reconciliation error rather than reporting them as a permanent queue.
@@ -48,6 +100,30 @@ impl<T> Drop for InitialBatches<T> {
             }
         }
     }
+}
+
+pub(super) fn send_admitted<T>(
+    worker: &'static str,
+    tx: &UnboundedSender<impl From<SpacetimeUpdateMessages<T>>>,
+    data: Vec<T>,
+    database_name: entity::shared::Region,
+    permit: Arc<OwnedSemaphorePermit>,
+) {
+    let admission = Admission {
+        _permit: permit,
+        worker,
+        queued_at: Instant::now(),
+        started: None,
+    };
+    send_worker_message(
+        worker,
+        tx,
+        SpacetimeUpdateMessages::Initial {
+            data,
+            database_name,
+            batches: Some(InitialBatches(Box::new(Source::Admitted(admission)))),
+        },
+    );
 }
 
 pub(crate) fn send_initial<T: Send + 'static>(
@@ -77,10 +153,7 @@ pub(crate) fn send_initial<T: Send + 'static>(
         SpacetimeUpdateMessages::Initial {
             data: Vec::new(),
             database_name: region,
-            batches: Some(InitialBatches {
-                rx: batch_rx,
-                worker,
-            }),
+            batches: Some(InitialBatches::chunks(batch_rx, worker)),
         },
     );
     // This deliberately leaves queues unbounded for the first A/B experiment.
@@ -135,6 +208,35 @@ pub(crate) fn rows<T: Send>(
 mod tests {
     use super::*;
     use futures::TryStreamExt;
+
+    #[tokio::test]
+    async fn failed_reconciliation_and_sealed_input_both_release_admission() {
+        use sea_orm::sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+        use std::time::Duration;
+        use tokio::sync::Semaphore;
+
+        // Fail acquisition on the staged COPY path without a running database.
+        let pool = PgPoolOptions::new().connect_lazy_with(PgConnectOptions::new());
+        pool.close().await;
+        let (out, _events) = unbounded_channel();
+        let state = crate::AppState::new(pool.into(), out, Default::default());
+        let tx =
+            super::super::resource_health::start_worker(state.clone(), Duration::from_secs(60));
+        let gate = Arc::new(Semaphore::new(1));
+        let send = || {
+            let permit = Arc::new(gate.clone().try_acquire_owned().unwrap());
+            send_admitted("resource_health_state", &tx, Vec::new(), 7, permit);
+        };
+        send();
+        assert_eq!(gate.available_permits(), 0);
+        // Sealing wakes the batching worker, even with a long flush delay.
+        tokio::time::timeout(Duration::from_secs(2), state.shutdown.drain())
+            .await
+            .unwrap();
+        assert_eq!(gate.available_permits(), 1);
+        send();
+        assert_eq!(gate.available_permits(), 1);
+    }
 
     #[tokio::test]
     async fn owned_payloads_move_without_cloning_and_full_vectors_transfer_unchanged() {
@@ -259,7 +361,7 @@ mod tests {
         let (tx, rx) = unbounded_channel();
         tx.send(Part::Rows(vec![1])).ok().unwrap();
         drop(tx);
-        let source = rows(vec![], Some(InitialBatches { rx, worker: "test" }));
+        let source = rows(vec![], Some(InitialBatches::chunks(rx, "test")));
         futures::pin_mut!(source);
         assert_eq!(source.try_next().await.unwrap(), Some(1));
         assert!(source.try_next().await.is_err());
@@ -296,7 +398,7 @@ mod tests {
     #[tokio::test]
     async fn dropping_reconciliation_drops_remaining_chunks() {
         let (tx, rx) = unbounded_channel();
-        let source = InitialBatches { rx, worker: "test" };
+        let source = InitialBatches::chunks(rx, "test");
         drop(source);
         assert!(tx.send(Part::Rows(vec![1])).is_err());
     }
@@ -340,7 +442,7 @@ mod tests {
             }])
             .into_connection();
         let (tx, rx) = unbounded_channel();
-        let source = rows(vec![], Some(InitialBatches { rx, worker: "test" }));
+        let source = rows(vec![], Some(InitialBatches::chunks(rx, "test")));
         let (seen_tx, mut seen_rx) = unbounded_channel();
         let connection = db.clone();
         let task = tokio::spawn(async move {
@@ -403,7 +505,7 @@ mod tests {
             7,
             &conflict(),
             1,
-            rows(vec![], Some(InitialBatches { rx, worker: "test" })),
+            rows(vec![], Some(InitialBatches::chunks(rx, "test"))),
             |model| (model.entity_id, model.id),
             filter,
             |_, _| {},

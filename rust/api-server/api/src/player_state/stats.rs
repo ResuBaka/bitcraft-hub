@@ -269,9 +269,6 @@ impl PlayerStats {
             ..Default::default()
         };
     }
-    pub fn clear_tools(&self, region: Region) {
-        self.update_tools(region, |index| *index = ToolIndex::default());
-    }
     pub fn update_tools(&self, region: Region, update: impl FnOnce(&mut ToolIndex)) {
         let mut index = self.tools.write();
         if index.region == Some(region) {
@@ -375,12 +372,6 @@ impl PlayerStats {
             index.ready = true;
         }
     }
-    pub fn invalidate_food(&self, region: Region) {
-        let mut index = self.food_buffs.write();
-        if index.region == Some(region) {
-            *index = FoodBuffIndex::default();
-        }
-    }
     pub fn snapshot(&self, region: Region, id: u64, signed_in: bool) -> StatsSnapshot {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -389,7 +380,7 @@ impl PlayerStats {
         self.snapshot_at(region, id, signed_in, now)
     }
 
-    fn snapshot_at(&self, region: Region, id: u64, signed_in: bool, now: i64) -> StatsSnapshot {
+    pub(super) fn snapshot_at(&self, region: Region, id: u64, signed_in: bool, now: i64) -> StatsSnapshot {
         let regions = self.regions.read();
         let descriptions = self.buff_desc.read();
         let types = self.buff_types.read();
@@ -761,11 +752,11 @@ mod tests {
         });
         assert!(stats.tool_powers().is_none());
         stats.update_tools(1, |index| index.ready = true);
-        stats.clear_tools(2);
+        stats.update_tools(2, |index| index.ready = false);
         let result = stats.tool_powers().unwrap();
         assert_eq!(result.slots_by_skill[&(SkillType::Mining as i32)], 3);
         assert_eq!(result.power_by_item[&842], 23);
-        stats.clear_tools(1);
+        stats.begin_tools(1);
         assert!(stats.tool_powers().is_none());
     }
 

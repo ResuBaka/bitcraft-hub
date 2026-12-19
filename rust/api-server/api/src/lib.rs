@@ -159,21 +159,22 @@ async fn serve_with_shutdown(
             if !config.spacetimedb.skip_state_tables {
                 state.ranking_system.await_staff_snapshot();
                 if !has_global {
-                    tracing::warn!("Set spacetimedb.database to the global database to enable leaderboards");
+                    tracing::warn!(
+                        "Set spacetimedb.database to the global database to enable leaderboards"
+                    );
                 }
             }
             broadcaster = Some(tokio::spawn(broadcast_message(state.clone(), rx)));
 
             let tmp_config = config.clone();
 
-            config
-                .spacetimedb
-                .regional_databases()
-                .for_each(|connection_state| {
-                    state
-                        .connection_state
-                        .insert(connection_state.clone(), false);
-                });
+            if !config.spacetimedb.skip_state_tables {
+                for database in config.spacetimedb.regional_databases() {
+                    if let Ok(region) = database.split('-').next_back().unwrap_or_default().parse() {
+                        state.regions.syncing(region, &state.tx);
+                    }
+                }
+            }
 
             websocket::start_websocket_bitcraft_logic(tmp_config, state.clone(), db_ready);
         }
@@ -1223,6 +1224,7 @@ fn create_app(config: &Config, state: AppState, prometheus: PrometheusHandle) ->
 
     Router::new()
         .route("/websocket", any(websocket_handler))
+        .route("/api/bitcraft/region-status", axum::routing::get(websocket::regions::status))
         // .route(
         //     "/locations",
         //     axum_codec::routing::get(locations::list_locations).into(),
@@ -1467,7 +1469,7 @@ struct AppState {
     tech_tier_research_map: TechTierResearchMap,
     conn: DatabaseConnection,
     tx: websocket::subscriptions::OutboundSender,
-    connection_state: Arc<dashmap::DashMap<String, bool>>,
+    regions: Arc<websocket::regions::Regions>,
     clients_state: Arc<ClientsState>,
     mobile_entity_state: Arc<dashmap::DashMap<u64, entity::mobile_entity_state::Model>>,
     atlas_players: Arc<websocket::atlas_players::AtlasPlayers>,
@@ -1554,7 +1556,7 @@ impl AppState {
             conn,
             tx,
             metrics_registry,
-            connection_state: Arc::new(dashmap::DashMap::new()),
+            regions: Arc::default(),
             player_state: Arc::new(dashmap::DashMap::new()),
             player_stats: Arc::new(player_state::stats::PlayerStats::default()),
             player_equipment: Arc::default(),

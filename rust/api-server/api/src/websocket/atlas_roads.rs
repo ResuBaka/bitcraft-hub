@@ -1,14 +1,15 @@
 use crate::AppState;
 use crate::world_map::RegionFilter;
 use axum::{
-    Json,
+    body::Bytes,
     extract::{Query, State},
     http::{StatusCode, header},
     response::IntoResponse,
 };
 use entity::shared::Region;
 use game_module::module_bindings::*;
-use indexmap::IndexMap;
+use hashlink::LinkedHashMap;
+use indexmap::IndexSet;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use spacetimedb_sdk::{Event, Table, TableWithPrimaryKey};
@@ -20,22 +21,233 @@ const MAX_CELL: i32 = 96_000;
 const MAX_RESULTS: usize = 16_000;
 const MAX_PENDING: usize = 2048;
 type Cell = (i32, i32);
-type TypedCell = (Cell, i32);
+
+// Only the upstream join indexes use the fast hasher. Request maps keep RandomState.
+type RoadHasher = foldhash::fast::RandomState;
+type RoadMap<K, V> = HashMap<K, V, RoadHasher>;
+
+// The snapshot joins over a million locations by ID in a single hash table.
+// Once joined, group nearby IDs into small sorted pages. No truncation: the
+// page key owns every bit above the offset, including cross-region prefixes.
+#[derive(Default)]
+struct PavingIndex {
+    joining: RoadMap<u64, Paving>,
+    pages: RoadMap<u64, Vec<(u32, Paving)>>,
+}
+
+impl PavingIndex {
+    fn split(id: u64) -> (u64, u32) {
+        const PAGE_BITS: u32 = 18;
+        (id >> PAGE_BITS, (id & ((1 << PAGE_BITS) - 1)) as u32)
+    }
+
+    fn compact(&mut self) {
+        for (id, paving) in std::mem::take(&mut self.joining) {
+            let (page, offset) = Self::split(id);
+            self.pages.entry(page).or_default().push((offset, paving));
+        }
+        for rows in self.pages.values_mut() {
+            rows.sort_unstable_by_key(|r| r.0);
+            rows.shrink_to_fit();
+        }
+    }
+
+    fn get_mut(&mut self, id: u64) -> Option<&mut Paving> {
+        if self.pages.is_empty() {
+            return self.joining.get_mut(&id);
+        }
+        let (page, offset) = Self::split(id);
+        let rows = self.pages.get_mut(&page)?;
+        let i = rows.binary_search_by_key(&offset, |r| r.0).ok()?;
+        Some(&mut rows[i].1)
+    }
+
+    fn insert_if_absent(&mut self, id: u64, tile_type_id: i32) -> &mut Paving {
+        if self.pages.is_empty() {
+            return self.joining.entry(id).or_insert(Paving::new(tile_type_id));
+        }
+        let (page, offset) = Self::split(id);
+        let rows = self.pages.entry(page).or_default();
+        let i = rows
+            .binary_search_by_key(&offset, |r| r.0)
+            .unwrap_or_else(|i| {
+                rows.insert(i, (offset, Paving::new(tile_type_id)));
+                i
+            });
+        &mut rows[i].1
+    }
+
+    fn remove(&mut self, id: u64) -> Option<Paving> {
+        if self.pages.is_empty() {
+            return self.joining.remove(&id);
+        }
+        let (page, offset) = Self::split(id);
+        let rows = self.pages.get_mut(&page)?;
+        let i = rows.binary_search_by_key(&offset, |r| r.0).ok()?;
+        let (_, paving) = rows.remove(i);
+        if rows.is_empty() {
+            self.pages.remove(&page);
+        }
+        Some(paving)
+    }
+}
 
 struct Paving {
     tile_type_id: i32,
-    cell: Option<Cell>,
+    packed: (i16, i16),
+}
+
+impl Paving {
+    // For this marker, look in wide_cells. No entry means unlocated;
+    // a real (-1, -1) is stored there just like an out-of-range coordinate.
+    const INDIRECT: (i16, i16) = (-1, -1);
+
+    fn new(tile_type_id: i32) -> Self {
+        Self {
+            tile_type_id,
+            packed: Self::INDIRECT,
+        }
+    }
+
+    fn cell(&self, id: u64, wide_cells: &RoadMap<u64, Cell>) -> Option<Cell> {
+        match self.packed {
+            Self::INDIRECT => wide_cells.get(&id).copied(),
+            (x, z) => Some((i32::from(x), i32::from(z))),
+        }
+    }
+
+    // Called only for an unlocated row, including after clearing its old cell.
+    fn place(&mut self, id: u64, (x, z): Cell, wide_cells: &mut RoadMap<u64, Cell>) {
+        if let (Ok(x), Ok(z)) = (i16::try_from(x), i16::try_from(z))
+            && (x, z) != Self::INDIRECT
+        {
+            self.packed = (x, z);
+        } else {
+            wide_cells.insert(id, (x, z));
+        }
+    }
+
+    fn replace_cell(
+        &mut self,
+        id: u64,
+        location: Option<Cell>,
+        wide_cells: &mut RoadMap<u64, Cell>,
+    ) -> Option<Cell> {
+        let before = self.cell(id, wide_cells);
+        if before != location {
+            if self.packed == Self::INDIRECT && before.is_some() {
+                wide_cells.remove(&id);
+            }
+            self.packed = Self::INDIRECT;
+            if let Some(cell) = location {
+                self.place(id, cell, wide_cells);
+            }
+        }
+        before
+    }
+}
+
+#[derive(Default)]
+struct ChunkCounts<T> {
+    // Sorted, unique (offset, material) pairs. Nearly every cell occurs once;
+    // only overlaps need a counter beyond the first copy.
+    by_chunk: RoadMap<Cell, Vec<(u16, T)>>,
+    extra: RoadMap<(Cell, T), u32>,
+}
+
+fn local((x, z): Cell) -> u16 {
+    const _: () = assert!(CHUNK * CHUNK <= u16::MAX as i32 + 1);
+    (z.rem_euclid(CHUNK) * CHUNK + x.rem_euclid(CHUNK)) as u16
+}
+
+fn global(key: Cell, offset: u16) -> Cell {
+    // The chunk origin can be below i32::MIN even for a valid cell.
+    let width = i64::from(CHUNK);
+    let offset = i64::from(offset);
+    (
+        (i64::from(key.0) * width + offset % width) as i32,
+        (i64::from(key.1) * width + offset / width) as i32,
+    )
+}
+
+impl<T: Copy + Ord + std::hash::Hash> ChunkCounts<T> {
+    fn load(&mut self, key: Cell, mut pairs: Vec<(u16, T)>) {
+        debug_assert!(!self.by_chunk.contains_key(&key));
+        pairs.sort_unstable();
+        pairs.dedup_by(|a, b| {
+            if a != b {
+                return false;
+            }
+            *self.extra.entry((global(key, a.0), a.1)).or_default() += 1;
+            true
+        });
+        pairs.shrink_to_fit();
+        self.by_chunk.insert(key, pairs);
+    }
+
+    fn add(&mut self, cell: Cell, material: T) {
+        let pairs = self.by_chunk.entry(chunk(cell)).or_default();
+        let pair = (local(cell), material);
+        match pairs.binary_search(&pair) {
+            Ok(_) => *self.extra.entry((cell, material)).or_default() += 1,
+            Err(i) => pairs.insert(i, pair),
+        }
+    }
+
+    fn remove(&mut self, cell: Cell, material: T) {
+        if let Some(count) = self.extra.get_mut(&(cell, material)) {
+            *count -= 1;
+            if *count == 0 {
+                self.extra.remove(&(cell, material));
+            }
+            return;
+        }
+        let key = chunk(cell);
+        if let Some(pairs) = self.by_chunk.get_mut(&key)
+            && let Ok(i) = pairs.binary_search(&(local(cell), material))
+        {
+            pairs.remove(i);
+            if pairs.is_empty() {
+                self.by_chunk.remove(&key);
+            }
+        }
+    }
+
+    fn cells(&self, key: Cell) -> impl Iterator<Item = (Cell, T)> {
+        self.by_chunk
+            .get(&key)
+            .into_iter()
+            .flatten()
+            .map(move |&(offset, material)| (global(key, offset), material))
+    }
+
+    #[cfg(test)]
+    fn count(&self, cell: Cell, material: T) -> u32 {
+        assert!(
+            self.by_chunk[&chunk(cell)]
+                .binary_search(&(local(cell), material))
+                .is_ok()
+        );
+        1 + self.extra.get(&(cell, material)).copied().unwrap_or(0)
+    }
 }
 
 #[derive(Default)]
 struct RegionRoads {
     ready: bool,
+    revision: u64,
     subscription_applied: bool,
     paving_loaded: bool,
     locations_loaded: bool,
-    paved: HashMap<u64, Paving>,
-    chunks: HashMap<Cell, HashMap<TypedCell, u32>>,
-    pending: IndexMap<u64, Cell>,
+    paved: PavingIndex,
+    wide_cells: RoadMap<u64, Cell>,
+    types: IndexSet<i32, RoadHasher>,
+    chunks: ChunkCounts<u16>,
+    wide_chunks: ChunkCounts<i32>,
+    staged: Vec<(u64, Cell)>,
+    initial_locations: RoadMap<u64, Cell>,
+    // A linked FIFO avoids shifting the entire live window at each eviction.
+    pending: LinkedHashMap<u64, Cell, RoadHasher>,
 }
 
 fn chunk((x, z): Cell) -> Cell {
@@ -59,70 +271,183 @@ fn keep_nearest(tiles: &mut HashMap<Cell, i32>, center: Cell) -> (i64, Cell) {
     cutoff
 }
 
+// Slots are stable for the region's lifetime. Once full, keep looking up
+// known materials, but store new ones at full width in wide_chunks.
+fn intern_type(types: &mut IndexSet<i32, RoadHasher>, id: i32) -> Option<u16> {
+    let index = if types.len() <= usize::from(u16::MAX) {
+        types.insert_full(id).0
+    } else {
+        types.get_index_of(&id)?
+    };
+    u16::try_from(index).ok()
+}
+
 impl RegionRoads {
-    fn finish_initial(&mut self) {
-        if !self.ready && self.subscription_applied && self.paving_loaded && self.locations_loaded {
-            self.pending = IndexMap::new();
-            self.ready = true;
+    fn load_paving<'a>(&mut self, rows: impl Iterator<Item = &'a PavedTileState> + Clone) {
+        if !self.ready && self.paved.joining.is_empty() && self.initial_locations.is_empty() {
+            // No earlier changes to reconcile. Locations, if any, are still staged.
+            self.paved
+                .joining
+                .reserve(rows.clone().filter_map(standalone_type).count());
+            self.paved.joining.extend(
+                rows.filter_map(|row| Some((row.entity_id, Paving::new(standalone_type(row)?)))),
+            );
+        } else {
+            for row in rows {
+                self.set_paved(row.entity_id, standalone_type(row));
+            }
         }
+        self.paving_loaded = true;
+        if !self.staged.is_empty() {
+            let staged = std::mem::take(&mut self.staged);
+            self.join_locations(staged.into_iter());
+        }
+        self.finish_initial();
+    }
+
+    fn load_locations<'a>(&mut self, rows: impl Iterator<Item = &'a LocationState> + Clone) {
+        let locations = rows.filter_map(|row| location(row).map(|cell| (row.entity_id, cell)));
+        if !self.ready
+            && !self.paving_loaded
+            && self.paved.joining.is_empty()
+            && self.initial_locations.is_empty()
+        {
+            // Locations usually arrive first. A linear buffer avoids building
+            // and draining a second hash table larger than the paving index.
+            self.staged.reserve_exact(locations.clone().count());
+            self.staged.extend(locations);
+        } else if self.paving_loaded
+            && !self.locations_loaded
+            && !self.ready
+            && self.chunks.by_chunk.is_empty()
+            && self.wide_chunks.by_chunk.is_empty()
+        {
+            self.join_locations(locations);
+        } else {
+            // Early callbacks may already have populated counts.
+            for (id, cell) in locations {
+                self.set_location(id, Some(cell));
+            }
+        }
+        self.locations_loaded = true;
+        self.finish_initial();
+    }
+
+    fn join_locations(&mut self, locations: impl Iterator<Item = (u64, Cell)>) {
+        // Resolve repeated IDs before counting. Only the last surface location
+        // for each piece of paving contributes, even across subscription joins.
+        for (id, cell) in locations {
+            if let Some(paving) = self.paved.get_mut(id) {
+                paving.replace_cell(id, Some(cell), &mut self.wide_cells);
+            }
+        }
+
+        // Group compact keys first, then sort and deduplicate one chunk at a
+        // time. Live edits only shift entries within their own chunk.
+        let mut chunks = RoadMap::<Cell, Vec<(u16, u16)>>::default();
+        for (&id, paving) in &self.paved.joining {
+            let Some(cell) = paving.cell(id, &self.wide_cells) else {
+                continue;
+            };
+            if let Some(slot) = intern_type(&mut self.types, paving.tile_type_id) {
+                chunks
+                    .entry(chunk(cell))
+                    .or_default()
+                    .push((local(cell), slot));
+            } else {
+                self.wide_chunks.add(cell, paving.tile_type_id);
+            }
+        }
+        self.chunks.by_chunk.reserve(chunks.len());
+        for (key, keys) in chunks {
+            self.chunks.load(key, keys);
+        }
+    }
+
+    // Only interleaved updates need keyed access before paving arrives.
+    fn index_staged(&mut self) {
+        if !self.staged.is_empty() {
+            self.initial_locations
+                .extend(std::mem::take(&mut self.staged));
+        }
+    }
+
+    fn finish_initial(&mut self) {
+        if !self.ready && self.paving_loaded {
+            // Unmatched snapshot rows can be discarded even if on_applied is late.
+            self.initial_locations = RoadMap::default();
+            self.ready = self.subscription_applied && self.locations_loaded;
+            if self.ready {
+                self.paved.compact();
+            }
+        }
+    }
+
+    fn take_pending(&mut self, id: u64) -> Option<Cell> {
+        if self.ready {
+            self.pending.remove(&id)
+        } else {
+            self.index_staged();
+            self.initial_locations.remove(&id)
+        }
+    }
+
+    fn type_slot(&self, id: i32) -> Option<u16> {
+        self.types
+            .get_index_of(&id)
+            .and_then(|i| u16::try_from(i).ok())
     }
 
     fn add_cell(&mut self, cell: Cell, tile_type_id: i32) {
-        *self
-            .chunks
-            .entry(chunk(cell))
-            .or_default()
-            .entry((cell, tile_type_id))
-            .or_default() += 1;
-    }
-
-    fn remove_cell(&mut self, cell: Cell, tile_type_id: i32) {
-        let key = chunk(cell);
-        if let Some(counts) = self.chunks.get_mut(&key) {
-            let typed_cell = (cell, tile_type_id);
-            if let Some(count) = counts.get_mut(&typed_cell) {
-                *count -= 1;
-                if *count == 0 {
-                    counts.remove(&typed_cell);
-                }
-            }
-            if counts.is_empty() {
-                self.chunks.remove(&key);
-            }
+        self.revision = self.revision.wrapping_add(1);
+        if let Some(slot) = intern_type(&mut self.types, tile_type_id) {
+            self.chunks.add(cell, slot);
+        } else {
+            self.wide_chunks.add(cell, tile_type_id);
         }
     }
 
+    fn remove_cell(&mut self, cell: Cell, tile_type_id: i32) {
+        self.revision = self.revision.wrapping_add(1);
+        if let Some(slot) = self.type_slot(tile_type_id) {
+            self.chunks.remove(cell, slot);
+        } else {
+            self.wide_chunks.remove(cell, tile_type_id);
+        }
+    }
+
+    fn cells_in_chunk(&self, key: Cell) -> impl Iterator<Item = (Cell, i32)> {
+        self.chunks
+            .cells(key)
+            .map(|(cell, slot)| (cell, self.types[usize::from(slot)]))
+            .chain(self.wide_chunks.cells(key))
+    }
+
     fn set_paved(&mut self, id: u64, tile_type_id: Option<i32>) {
+        let pending = self.take_pending(id);
         if let Some(tile_type_id) = tile_type_id {
-            let paving = self.paved.entry(id).or_insert(Paving {
-                tile_type_id,
-                cell: None,
-            });
+            // Only IDs absent from paved can have a pending location.
+            let paving = self.paved.insert_if_absent(id, tile_type_id);
             let previous = std::mem::replace(&mut paving.tile_type_id, tile_type_id);
-            if previous != tile_type_id
-                && let Some(cell) = paving.cell
+            if let Some(cell) = pending {
+                paving.place(id, cell, &mut self.wide_cells);
+                self.add_cell(cell, tile_type_id);
+            } else if previous != tile_type_id
+                && let Some(cell) = paving.cell(id, &self.wide_cells)
             {
                 self.remove_cell(cell, previous);
                 self.add_cell(cell, tile_type_id);
             }
-            if let Some(cell) = self.pending.swap_remove(&id) {
-                self.set_location(id, Some(cell));
-            }
-        } else {
-            self.pending.swap_remove(&id);
-            if let Some(Paving {
-                tile_type_id,
-                cell: Some(cell),
-            }) = self.paved.remove(&id)
-            {
-                self.remove_cell(cell, tile_type_id);
-            }
+        } else if let Some(mut paving) = self.paved.remove(id)
+            && let Some(cell) = paving.replace_cell(id, None, &mut self.wide_cells)
+        {
+            self.remove_cell(cell, paving.tile_type_id);
         }
     }
 
     fn set_location(&mut self, id: u64, location: Option<Cell>) {
-        if let Some(paving) = self.paved.get_mut(&id) {
-            let before = std::mem::replace(&mut paving.cell, location);
+        if let Some(paving) = self.paved.get_mut(id) {
+            let before = paving.replace_cell(id, location, &mut self.wide_cells);
             let tile_type_id = paving.tile_type_id;
             if before == location {
                 return;
@@ -134,29 +459,99 @@ impl RegionRoads {
                 self.add_cell(cell, tile_type_id);
             }
         } else if let Some(cell) = location {
-            if !self.paving_loaded || self.ready {
-                // A location callback can precede its paving row. During live
-                // updates retain only a small rolling window of unmatched rows.
-                self.pending.insert(id, cell);
-                if self.ready && self.pending.len() > MAX_PENDING {
-                    self.pending.shift_remove_index(0);
+            if self.ready {
+                // An update changes the cell without refreshing its position.
+                self.pending.replace(id, cell);
+                if self.pending.len() > MAX_PENDING {
+                    self.pending.pop_front();
                 }
+            } else if !self.paving_loaded {
+                self.index_staged();
+                self.initial_locations.insert(id, cell);
             }
         } else {
-            self.pending.swap_remove(&id);
+            self.take_pending(id);
         }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct RoadView {
+    bounds: Viewport,
+    visible: Viewport,
+    center: Cell,
+    overview: bool,
+    filter: RegionFilter,
+}
+
+// Never hold this lock while reading the atlas. A render crossing a mutation
+// may satisfy its original request but must not repopulate the new generation.
+#[derive(Default)]
+struct ViewCache {
+    generation: u64,
+    entries: std::collections::VecDeque<(RoadView, Bytes)>,
+}
+
+impl ViewCache {
+    fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.entries.clear();
+    }
+
+    fn insert(&mut self, generation: u64, view: RoadView, body: Bytes) {
+        const MAX_BYTES: usize = 2 * 1024 * 1024;
+        if generation != self.generation
+            || body.len() > MAX_BYTES
+            || self.entries.iter().any(|(key, _)| *key == view)
+        {
+            return;
+        }
+        let mut size = body.len() + self.entries.iter().map(|(_, b)| b.len()).sum::<usize>();
+        while self.entries.len() >= 8 || size > MAX_BYTES {
+            size -= self.entries.pop_front().unwrap().1.len();
+        }
+        self.entries.push_back((view, body));
     }
 }
 
 #[derive(Default)]
 pub(crate) struct AtlasRoads {
+    views: RwLock<ViewCache>,
     regions: RwLock<HashMap<Region, RegionRoads>>,
     tiers: RwLock<HashMap<i32, i32>>,
 }
 
 impl AtlasRoads {
+    async fn render(self: &Arc<Self>, view: RoadView) -> Result<Bytes, StatusCode> {
+        let generation = {
+            let cache = self.views.read();
+            if let Some((_, body)) = cache.entries.iter().find(|(k, _)| *k == view) {
+                return Ok(body.clone());
+            }
+            cache.generation
+        };
+        let atlas = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let roads = atlas.describe(atlas.viewport_for_regions(
+                view.bounds,
+                view.visible,
+                view.center,
+                view.overview,
+                &view.filter,
+            ));
+            let body = serde_json::to_vec(&roads).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let body = Bytes::from(body.into_boxed_slice());
+            atlas.views.write().insert(generation, view, body.clone());
+            Ok(body)
+        })
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    }
+
     pub(super) fn replace_tiers(&self, tiers: impl IntoIterator<Item = (i32, i32)>) {
-        *self.tiers.write() = tiers.into_iter().collect();
+        let mut current = self.tiers.write();
+        *current = tiers.into_iter().collect();
+        self.views.write().invalidate();
     }
 
     pub(super) fn set_tier(&self, id: i32, tier: Option<i32>) {
@@ -166,6 +561,7 @@ impl AtlasRoads {
         } else {
             tiers.remove(&id);
         }
+        self.views.write().invalidate();
     }
 
     fn describe(&self, mut roads: Roads) -> Roads {
@@ -180,7 +576,11 @@ impl AtlasRoads {
 
     fn update(&self, region: Region, f: impl FnOnce(&mut RegionRoads)) {
         if let Some(roads) = self.regions.write().get_mut(&region) {
+            let previous = (roads.ready, roads.revision);
             f(roads);
+            if previous != (roads.ready, roads.revision) {
+                self.views.write().invalidate();
+            }
         }
     }
 
@@ -192,7 +592,9 @@ impl AtlasRoads {
     }
 
     pub(crate) fn invalidate(&self, region: Region) {
-        self.regions.write().remove(&region);
+        let mut regions = self.regions.write();
+        regions.remove(&region);
+        self.views.write().invalidate();
     }
 
     pub(crate) fn planner_paving(
@@ -235,8 +637,8 @@ impl AtlasRoads {
         let regions = self.regions.read();
         let roads = regions.get(&region).filter(|r| r.ready)?;
         let mut paving = HashMap::<Cell, i32>::new();
-        for group in chunks.into_iter().filter_map(|c| roads.chunks.get(&c)) {
-            for &(cell, id) in group.keys() {
+        for chunk in chunks {
+            for (cell, id) in roads.cells_in_chunk(chunk) {
                 if include(cell) {
                     paving
                         .entry(cell)
@@ -277,10 +679,7 @@ impl AtlasRoads {
                 break;
             }
             for region in &ready {
-                let Some(cells) = region.chunks.get(&chunk) else {
-                    continue;
-                };
-                for &(cell, tile_type_id) in cells.keys() {
+                for (cell, tile_type_id) in region.cells_in_chunk(chunk) {
                     if !bounds.contains(cell)
                         || center
                             .zip(cutoff)
@@ -327,10 +726,7 @@ impl AtlasRoads {
         {
             for x in min.0..=max.0 {
                 for z in min.1..=max.1 {
-                    let Some(cells) = region.chunks.get(&(x, z)) else {
-                        continue;
-                    };
-                    for &((x, z), id) in cells.keys() {
+                    for ((x, z), id) in region.cells_in_chunk((x, z)) {
                         if !bounds.contains((x, z)) {
                             continue;
                         }
@@ -406,20 +802,14 @@ fn standalone_type(row: &PavedTileState) -> Option<i32> {
 }
 
 pub(super) fn listen(ctx: &DbConnection, region: Region, atlas: Arc<AtlasRoads>) {
-    atlas.regions.write().insert(region, RegionRoads::default());
+    {
+        let mut regions = atlas.regions.write();
+        regions.insert(region, RegionRoads::default());
+        atlas.views.write().invalidate();
+    }
     let paving = ctx.db.paved_tile_state();
     let target = atlas.clone();
-    paving.on_initial_rows(move |_, rows| {
-        target.update(region, |r| {
-            r.paved.reserve(rows.iter().size_hint().0);
-            for row in rows.iter() {
-                r.set_paved(row.entity_id, standalone_type(row));
-            }
-            r.paving_loaded = true;
-            r.pending = IndexMap::new();
-            r.finish_initial();
-        })
-    });
+    paving.on_initial_rows(move |_, rows| target.update(region, |r| r.load_paving(rows.iter())));
     let target = atlas.clone();
     paving.on_insert(move |ctx, row| {
         if !matches!(ctx.event, Event::SubscribeApplied) {
@@ -435,17 +825,8 @@ pub(super) fn listen(ctx: &DbConnection, region: Region, atlas: Arc<AtlasRoads>)
 
     let locations = ctx.db.location_state();
     let target = atlas.clone();
-    locations.on_initial_rows(move |_, rows| {
-        target.update(region, |r| {
-            for row in rows.iter() {
-                if let Some(cell) = location(row) {
-                    r.set_location(row.entity_id, Some(cell));
-                }
-            }
-            r.locations_loaded = true;
-            r.finish_initial();
-        })
-    });
+    locations
+        .on_initial_rows(move |_, rows| target.update(region, |r| r.load_locations(rows.iter())));
     let target = atlas.clone();
     locations.on_insert(move |ctx, row| {
         if !matches!(ctx.event, Event::SubscribeApplied) {
@@ -602,18 +983,378 @@ pub(crate) async fn get(
 ) -> Result<impl IntoResponse, StatusCode> {
     let (bounds, visible, center) = query.viewports().ok_or(StatusCode::BAD_REQUEST)?;
     let filter = RegionFilter::parse(query.regions.as_deref())?;
-    let roads = tokio::task::spawn_blocking(move || {
-        let atlas = &state.atlas_roads;
-        atlas.describe(atlas.viewport_for_regions(bounds, visible, center, query.overview, &filter))
-    })
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(([(header::CACHE_CONTROL, "public, max-age=15")], Json(roads)))
+    let body = state
+        .atlas_roads
+        .render(RoadView {
+            bounds,
+            visible,
+            center,
+            overview: query.overview,
+            filter,
+        })
+        .await?;
+    Ok((
+        [
+            (header::CACHE_CONTROL, "public, max-age=15"),
+            (header::CONTENT_TYPE, "application/json"),
+        ],
+        body,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl RegionRoads {
+        fn paved_cell(&mut self, id: u64) -> Option<Cell> {
+            self.paved.get_mut(id).unwrap().cell(id, &self.wide_cells)
+        }
+
+        fn count(&self, cell: Cell, id: i32) -> u32 {
+            match self.type_slot(id) {
+                Some(slot) => self.chunks.count(cell, slot),
+                None => self.wide_chunks.count(cell, id),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cached_views_follow_readiness_live_edits_tiers_and_disconnect() {
+        let atlas = Arc::new(AtlasRoads::default());
+        let bounds = Viewport {
+            min_x: 0,
+            min_z: 0,
+            max_x: 200,
+            max_z: 200,
+        };
+        let view = || RoadView {
+            bounds,
+            visible: bounds,
+            center: bounds.center(),
+            overview: false,
+            filter: RegionFilter::default(),
+        };
+        atlas.regions.write().insert(7, RegionRoads::default());
+        atlas.update(7, |r| {
+            r.load_locations([surface_location(1)].iter());
+            r.load_paving([paving(1)].iter());
+        });
+        let empty = atlas.render(view()).await.unwrap();
+        let initial = atlas.views.read().generation;
+        atlas.ready(7);
+        atlas.views.write().insert(initial, view(), empty.clone());
+        let first = atlas.render(view()).await.unwrap();
+        assert_ne!(first, empty);
+        atlas.update(7, |r| r.set_location(100, Some((8, 8))));
+        assert_eq!(atlas.render(view()).await.unwrap().as_ptr(), first.as_ptr());
+        let mut other = view();
+        other.filter = RegionFilter::parse(Some("8")).unwrap();
+        assert_eq!(atlas.render(other).await.unwrap(), empty);
+        atlas.set_tier(11, Some(4));
+        let tiered = atlas.render(view()).await.unwrap();
+        assert_ne!(tiered, first);
+        atlas.replace_tiers([]);
+        assert_eq!(atlas.render(view()).await.unwrap(), first);
+        atlas.update(7, |r| r.set_location(1, Some((91, 4))));
+        assert_ne!(atlas.render(view()).await.unwrap(), first);
+        atlas.update(7, |r| r.set_paved(1, None));
+        assert_eq!(atlas.render(view()).await.unwrap(), empty);
+        atlas.update(7, |r| r.set_paved(100, Some(4)));
+        assert_ne!(atlas.render(view()).await.unwrap(), empty);
+        atlas.invalidate(7);
+        assert_eq!(atlas.render(view()).await.unwrap(), empty);
+    }
+
+    fn surface_location(entity_id: u64) -> LocationState {
+        LocationState {
+            entity_id,
+            chunk_index: 0,
+            x: 96,
+            z: 5,
+            dimension: 1,
+        }
+    }
+
+    fn paving(entity_id: u64) -> PavedTileState {
+        PavedTileState {
+            entity_id,
+            tile_type_id: 11,
+            related_entity_id: 0,
+        }
+    }
+
+    #[test]
+    fn compact_paving_keeps_full_ids_and_edits_across_page_boundaries() {
+        let ids = [0, (1 << 18) - 1, 1 << 18, 1 << 48, u64::MAX];
+        let mut r = RegionRoads {
+            subscription_applied: true,
+            ..Default::default()
+        };
+        r.load_locations(ids.map(surface_location).iter());
+        r.load_paving(ids.map(paving).iter());
+        assert_eq!(r.count((96, 5), 11), 5);
+        for id in ids {
+            assert_eq!(r.paved_cell(id), Some((96, 5)));
+            r.set_location(id, Some((i32::MIN, 5)));
+            r.set_paved(id, Some(i32::MAX));
+            assert_eq!(r.paved_cell(id), Some((i32::MIN, 5)));
+            r.set_paved(id, None);
+            assert!(r.wide_cells.is_empty());
+        }
+        assert!(r.chunks.by_chunk.is_empty());
+        r.set_location(u64::MAX, Some((0, 0)));
+        r.set_paved(u64::MAX, Some(-10));
+        assert_eq!(r.count((0, 0), -10), 1);
+    }
+
+    #[test]
+    fn initial_join_in_either_order_keeps_overlaps_beyond_the_live_window() {
+        let locations: Vec<_> = (0..=MAX_PENDING as u64).map(surface_location).collect();
+        let related = PavedTileState {
+            related_entity_id: 42,
+            ..paving(1)
+        };
+        let tiles = [paving(0), related, paving(MAX_PENDING as u64)];
+        let cell = (96, 5);
+        for locations_first in [true, false] {
+            let mut r = RegionRoads::default();
+            if locations_first {
+                r.load_locations(locations.iter());
+                assert!(r.pending.is_empty());
+                r.load_paving(tiles.iter());
+            } else {
+                r.load_paving(tiles.iter());
+                r.load_locations(locations.iter());
+            }
+            assert!(!r.ready);
+            assert_eq!(r.staged.capacity(), 0);
+            assert_eq!(r.initial_locations.capacity(), 0);
+            assert!(r.paved.get_mut(1).is_none());
+            assert_eq!(r.count(cell, 11), 2);
+            r.subscription_applied = true;
+            r.finish_initial();
+            assert!(r.ready);
+            r.set_paved(0, None);
+            assert_eq!(r.count(cell, 11), 1);
+            r.set_paved(2, Some(11)); // a discarded snapshot location
+            assert_eq!(r.paved_cell(2), None);
+        }
+    }
+
+    #[test]
+    fn snapshot_counts_only_the_final_location_of_each_paved_entity() {
+        let tiles = [paving(1), paving(2)];
+        let old = LocationState {
+            x: i32::MIN,
+            ..surface_location(1)
+        };
+        let locations = [
+            old,
+            surface_location(1),
+            surface_location(2),
+            surface_location(2),
+        ];
+        for locations_first in [true, false] {
+            let mut r = RegionRoads {
+                subscription_applied: true,
+                ..Default::default()
+            };
+            if locations_first {
+                r.load_locations(locations.iter());
+                r.load_paving(tiles.iter());
+            } else {
+                r.load_paving(tiles.iter());
+                r.load_locations(locations.iter());
+            }
+            assert!(r.ready);
+            assert!(r.wide_cells.is_empty());
+            assert_eq!(r.chunks.by_chunk.len(), 1);
+            assert_eq!(r.count((96, 5), 11), 2);
+            r.set_location(2, None);
+            r.set_paved(1, None);
+            assert!(r.chunks.by_chunk.is_empty());
+        }
+    }
+
+    #[test]
+    fn changes_between_location_and_paving_snapshots_override_staged_rows() {
+        let mut r = RegionRoads {
+            subscription_applied: true,
+            ..Default::default()
+        };
+        r.load_locations([1, 2, 3, 4].map(surface_location).iter());
+        r.set_location(1, Some((-1, -1)));
+        r.set_location(2, None);
+        r.set_paved(3, None);
+        r.set_paved(4, Some(99));
+        r.load_paving([1, 2, 3, 4].map(paving).iter());
+        assert!(r.ready);
+        assert_eq!(r.paved_cell(1), Some((-1, -1)));
+        assert_eq!(r.paved_cell(2), None);
+        assert_eq!(r.paved_cell(3), None);
+        assert_eq!(r.count((96, 5), 11), 1);
+        assert_eq!(r.cells_in_chunk((1, 0)).count(), 1);
+        assert!(r.initial_locations.is_empty());
+    }
+
+    #[test]
+    fn escaped_locations_survive_moves_and_are_cleared_on_delete() {
+        let id = u64::MAX;
+        let mut r = RegionRoads {
+            ready: true,
+            ..Default::default()
+        };
+        r.set_location(id, Some((-1, -1)));
+        r.set_paved(id, Some(i32::MIN));
+        assert_eq!(r.paved_cell(id), Some((-1, -1)));
+        r.set_paved(id, Some(i32::MAX));
+        assert_eq!(r.count((-1, -1), i32::MAX), 1);
+        for cell in [
+            (i32::MIN, i32::MAX),
+            (i32::MAX, i32::MIN),
+            (-97, -96),
+            (i32::from(i16::MIN), i32::from(i16::MAX)),
+        ] {
+            r.set_location(id, Some(cell));
+            r.set_location(id, Some(cell));
+            assert_eq!(r.paved_cell(id), Some(cell));
+            assert_eq!(r.chunks.by_chunk.len(), 1);
+            assert_eq!(r.count(cell, i32::MAX), 1);
+            assert_eq!(r.cells_in_chunk(chunk(cell)).next(), Some((cell, i32::MAX)));
+        }
+        assert!(r.wide_cells.is_empty());
+        r.set_location(id, Some((-1, -1)));
+        r.set_location(id, None);
+        assert_eq!(r.paved_cell(id), None);
+        r.set_location(id, Some((0, 32_768)));
+        r.set_paved(id, None);
+        r.set_paved(id, Some(11));
+        assert_eq!(r.paved_cell(id), None);
+        assert!(r.wide_cells.is_empty());
+        assert!(r.chunks.by_chunk.is_empty());
+    }
+
+    #[test]
+    fn full_type_dictionary_keeps_overflow_materials_distinct_on_live_edits() {
+        let atlas = AtlasRoads::default();
+        let mut r = RegionRoads {
+            ready: true,
+            ..Default::default()
+        };
+        let last = i32::from(u16::MAX);
+        for material in 0..=last {
+            r.add_cell((0, 0), material);
+        }
+        let cell = (40_000, 95);
+        for (id, material) in [(1, last), (2, i32::MIN), (3, i32::MIN), (4, i32::MAX)] {
+            r.set_paved(id, Some(material));
+            r.set_location(id, Some(cell));
+        }
+        assert_eq!(r.count(cell, i32::MIN), 2);
+        r.set_paved(2, None);
+        atlas.regions.write().insert(7, r);
+        let bounds = Viewport {
+            min_x: cell.0,
+            max_x: cell.0,
+            min_z: cell.1,
+            max_z: cell.1,
+        };
+        let check = |material| {
+            assert_eq!(
+                atlas.planner_paving(7, &[cell].into_iter().collect()),
+                Some(HashMap::from([(cell, material)]))
+            );
+            assert_eq!(
+                atlas.viewport(bounds, bounds, cell, false).runs,
+                [(cell.0, cell.0, cell.1, material)]
+            );
+        };
+        check(i32::MIN);
+        atlas.update(7, |r| r.set_paved(3, Some(last)));
+        check(last);
+        atlas.update(7, |r| {
+            r.set_paved(1, None);
+            r.set_location(3, None);
+        });
+        check(i32::MAX);
+        atlas.update(7, |r| {
+            r.set_paved(4, None);
+            assert!(r.wide_chunks.by_chunk.is_empty());
+            assert_eq!(r.cells_in_chunk(chunk(cell)).count(), 0);
+        });
+    }
+
+    #[test]
+    fn overlap_counts_exceed_the_compact_key_range() {
+        let mut r = RegionRoads::default();
+        for _ in 0..=u16::MAX {
+            r.add_cell((95, 95), 11);
+        }
+        assert_eq!(r.count((95, 95), 11), 65_536);
+        r.remove_cell((95, 95), 11);
+        assert_eq!(r.count((95, 95), 11), 65_535);
+    }
+
+    #[test]
+    fn live_locations_evict_the_oldest_unmatched_row() {
+        let mut r = RegionRoads {
+            subscription_applied: true,
+            ..Default::default()
+        };
+        r.load_paving([].iter());
+        r.load_locations([].iter());
+        for id in 0..MAX_PENDING as u64 {
+            r.set_location(id, Some((96, 5)));
+        }
+        // Removing a middle entry must not move the newest entry ahead
+        // of older ones. Updating a location keeps its original age.
+        r.set_location(0, Some((10, 5)));
+        r.set_location(2, None);
+        for id in MAX_PENDING as u64..MAX_PENDING as u64 + 4 {
+            r.set_location(id, Some((96, 5)));
+        }
+        assert_eq!(r.pending.len(), MAX_PENDING);
+        for id in 0..=3 {
+            r.set_paved(id, Some(11));
+            assert_eq!(r.paved_cell(id), None);
+        }
+        for id in [4, MAX_PENDING as u64 - 1] {
+            r.set_paved(id, Some(11));
+            assert_eq!(r.paved_cell(id), Some((96, 5)));
+        }
+    }
+
+    #[test]
+    fn early_changes_and_reconnect_do_not_resurrect_staged_locations() {
+        let atlas = AtlasRoads::default();
+        atlas.regions.write().insert(7, RegionRoads::default());
+        atlas.ready(7);
+        atlas.update(7, |r| r.load_locations([surface_location(1)].iter()));
+        atlas.invalidate(7);
+        atlas.update(7, |r| r.load_paving([paving(1)].iter()));
+        assert!(atlas.regions.read().is_empty());
+
+        atlas.regions.write().insert(7, RegionRoads::default());
+        atlas.ready(7);
+        atlas.update(7, |r| {
+            r.set_paved(2, Some(15));
+            r.load_locations([2, 3, 4].map(surface_location).iter());
+            r.set_location(3, None);
+            r.set_paved(4, None);
+            r.set_location(5, Some((1, 2)));
+            r.set_location(5, Some((2, 3)));
+            assert!(!r.ready);
+            r.load_paving([1, 2, 3, 4, 5].map(paving).iter());
+            assert!(r.ready);
+            assert_eq!(r.paved_cell(1), None);
+            assert_eq!(r.paved_cell(3), None);
+            assert_eq!(r.paved_cell(4), None);
+            assert_eq!(r.paved_cell(5), Some((2, 3)));
+            assert_eq!(r.cells_in_chunk((1, 0)).count(), 1);
+            assert_eq!(r.count((96, 5), 11), 1);
+        });
+    }
 
     #[test]
     fn large_prefetch_falls_back_to_the_visible_area_without_truncating_it() {

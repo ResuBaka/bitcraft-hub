@@ -71,6 +71,7 @@ pub(crate) struct ActivityAction {
 
 #[derive(Clone, Debug, Serialize, Deserialize, TS)]
 pub(crate) struct ActivitySnapshot {
+    pub region: Region,
     pub player_id: String,
     pub available: bool,
     pub signed_in: bool,
@@ -189,6 +190,7 @@ impl PlayerActivity {
         let regions = self.regions.read();
         let state = regions.get(&region).filter(|state| state.ready);
         ActivitySnapshot {
+            region,
             player_id: player.to_string(),
             available: state.is_some(),
             signed_in,
@@ -246,14 +248,14 @@ pub(crate) fn player_snapshot(state: &crate::AppState, id: u64) -> Option<Activi
         (player.region, player.signed_in)
     };
     let walking = state.mobile_entity_state.get(&id).map(|row| row.is_walking);
-    Some(
-        state
-            .player_activity
-            .snapshot(region, id, signed_in, walking, |entity| {
-                let row = state.deployable_state.get(&i64::try_from(entity).ok()?)?;
-                (row.region == region).then_some(row.deployable_description_id)
-            }),
-    )
+    let mut snapshot = state.player_activity.snapshot(region, id, signed_in, walking, |entity| {
+        let row = state.deployable_state.get(&i64::try_from(entity).ok()?)?;
+        (row.region == region).then_some(row.deployable_description_id)
+    });
+    if let Some(at) = state.regions.disconnected_at_ms(region) {
+        snapshot.server_time_ms = at;
+    }
+    Some(snapshot)
 }
 
 #[cfg(test)]

@@ -124,20 +124,41 @@ statements, they commit together or all roll back.
 
 #### WebSocket startup
 
-After migrations, the API opens its configured global and first regional
-SpacetimeDB connections while `fill_state_from_db` loads caches and rankings
+After migrations, the API opens the global SpacetimeDB connection and up to
+`handshake_slots` regional connections while `fill_state_from_db` loads caches and rankings
 from PostgreSQL. The sockets process handshake and disconnect events during
 that load. Table subscriptions and HTTP serving start only after the load
 succeeds, so live updates cannot be overwritten by the startup reads.
 
-Set `startup_slots` under `[spacetimedb]` (or
-`BITCRAFT_HUB_API__SPACETIMEDB__STARTUP_SLOTS`) to limit how many regional
-initial snapshots can load at once. The default is `1`. For example, with
-`startup_slots = 3`, three regions can load snapshots while one more WebSocket
-connects and waits to subscribe. First attempts start in configuration order;
-reconnects share the same slots. A region releases its slot when the SDK
-reports its snapshot applied or the attempt ends. Established connections and
-the global connection do not count toward the limit.
+Two positive limits under `[spacetimedb]` control regional startup. Both default to `1`:
+
+- `handshake_slots` (`BITCRAFT_HUB_API__SPACETIMEDB__HANDSHAKE_SLOTS`) limits
+  how many regions can connect or wait for a snapshot slot at once.
+- `startup_slots` (`BITCRAFT_HUB_API__SPACETIMEDB__STARTUP_SLOTS`) limits
+  how many regional initial snapshots can load at once.
+
+With `handshake_slots = 2` and `startup_slots = 3`, three regions can load
+snapshots while two more connect and wait to subscribe. First attempts acquire
+handshake slots in configuration order. Reconnects share both limits. By default,
+a region releases its snapshot slot when the SDK reports its snapshot applied
+or the attempt ends. The global connection uses no regional slots.
+
+A regional disconnect preserves its last in-memory snapshot. The API pauses
+live player updates for that region and excludes its stale claim index from XP
+attribution. A retry resets the region only after authentication and snapshot
+admission, just before subscribing. Data can be briefly unavailable while the
+replacement loads. If that load fails, the previous snapshot is already gone.
+
+`GET /api/bitcraft/region-status` and the `region_status` WebSocket topic return
+the same lists of `disconnected` and `syncing` region numbers. Subscribers get
+a `RegionStatus` event immediately and on changes. Without this feed, visible
+browser tabs check the HTTP endpoint every 30 seconds.
+
+On memory-constrained hosts, set `wait_for_resource_health = true` under
+`[spacetimedb]` to hold each slot until the worker also finishes any initial
+resource-health snapshot queued by that attempt. This bounds concurrent
+snapshots but can delay **all tables** in later regions by minutes during a
+cold backfill. Subscribed regions continue processing live events.
 
 When `[spacetimedb].database` is set, the global connection supplies the shared
 description tables (including equipment, tools, food and buffs), player names,

@@ -1,4 +1,4 @@
-//! Pipeline one regional WebSocket handshake ahead of the active initial snapshots.
+//! Pipeline regional WebSocket handshakes ahead of active initial snapshots.
 use std::{future::Future, sync::Arc};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
@@ -30,6 +30,23 @@ pub(super) async fn wait_for_db(
     Ok(false)
 }
 
+/// Drive the SDK until the server confirms the identity. A failed attempt
+/// must never reach listener registration, which resets the regional caches.
+pub(super) async fn wait_for_identity(
+    timing: &super::ConnectionTiming,
+    connection: impl Future<Output = anyhow::Result<()>>,
+    stop: &CancellationToken,
+) -> anyhow::Result<bool> {
+    tokio::select! { biased;
+        result = connection => {
+            result?;
+            anyhow::ensure!(stop.is_cancelled(), "Connection ended before authentication");
+            Ok(false)
+        }
+        _ = timing.wait_connected() => Ok(true),
+    }
+}
+
 pub(super) async fn wait_previous(
     previous: Option<tokio::sync::oneshot::Receiver<()>>,
     stop: &CancellationToken,
@@ -57,19 +74,24 @@ pub(super) async fn admit_snapshot(
     handshake: OwnedSemaphorePermit,
     snapshots: &Arc<Semaphore>,
     stop: &CancellationToken,
-) -> Option<OwnedSemaphorePermit> {
+) -> Option<Arc<OwnedSemaphorePermit>> {
     // Keep the handshake slot while waiting: otherwise every later region
     // could open an idle socket behind one slow snapshot.
     let snapshot = acquire(snapshots, stop).await;
     drop(handshake);
-    snapshot
+    snapshot.map(Arc::new)
 }
 
+/// The driver owns one reference through subscription readiness (or disconnect).
+/// The SDK's apply_update dispatches on_applied and owned initial rows synchronously
+/// in the same poll of run_async. This select therefore cannot release the driver
+/// reference between callbacks, regardless of their order. A table listener can
+/// upgrade a weak reference for the queued work without pinning a slot if absent.
 pub(super) async fn run<F, R>(
     connection: F,
     ready: R,
     stop: &CancellationToken,
-    permit: OwnedSemaphorePermit,
+    permit: Arc<OwnedSemaphorePermit>,
 ) -> anyhow::Result<()>
 where
     F: Future<Output = anyhow::Result<()>>,
@@ -105,6 +127,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::websocket::{SpacetimeUpdateMessages as Msg, initial_batches, worker_channel};
     use tokio::sync::oneshot;
     use tokio::time::Duration;
 
@@ -130,6 +153,18 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn failed_or_pending_identity_never_opens_the_snapshot_gate() {
+        let timing = super::super::ConnectionTiming::default();
+        let stop = CancellationToken::new();
+        let attempt = wait_for_identity(&timing, std::future::pending(), &stop);
+        tokio::pin!(attempt);
+        assert!(futures::poll!(attempt.as_mut()).is_pending());
+        assert!(wait_for_identity(&timing, async { Ok(()) }, &stop).await.is_err());
+        timing.connected();
+        assert!(attempt.await.unwrap());
     }
 
     #[tokio::test]
@@ -194,9 +229,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn callback_success_releases_slot_while_connection_keeps_running() {
+    async fn absent_snapshot_releases_slot_while_connection_keeps_running() {
         let gate = Arc::new(Semaphore::new(1));
-        let permit = gate.clone().acquire_owned().await.unwrap();
+        let permit = Arc::new(gate.clone().acquire_owned().await.unwrap());
+        let listener = Arc::downgrade(&permit);
         let (applied, ready) = oneshot::channel();
         let (disconnected, finished) = oneshot::channel();
         let stop = CancellationToken::new();
@@ -222,6 +258,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        assert!(listener.upgrade().is_none());
         assert!(
             !task.is_finished(),
             "startup must not wait for the established connection to end"
@@ -232,9 +269,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn queued_snapshot_holds_slot_through_processing_in_either_callback_order() {
+        let gate = Arc::new(Semaphore::new(1));
+        for (applied_first, rows) in [(true, vec![1, 2]), (false, vec![])] {
+            let permit = Arc::new(gate.clone().try_acquire_owned().unwrap());
+            let listener = Arc::downgrade(&permit);
+            let (tx, mut rx) = worker_channel::unbounded_channel();
+            let (applied, ready) = oneshot::channel();
+            let (live, update) = oneshot::channel();
+            let stop = CancellationToken::new();
+            let driver = async {
+                let enqueue = || {
+                    initial_batches::send_admitted(
+                        "test",
+                        &tx,
+                        rows.clone(),
+                        7,
+                        listener.upgrade().unwrap(),
+                    );
+                };
+                if !applied_first {
+                    enqueue();
+                }
+                applied.send(()).unwrap();
+                if applied_first {
+                    enqueue();
+                }
+                update.await?;
+                tx.send(Msg::Insert {
+                    event: None,
+                    new: 3,
+                    database_name: 7,
+                })
+                .unwrap();
+                stop.cancelled().await;
+                Ok(())
+            };
+            let connection = run(driver, async { Ok(ready.await?) }, &stop, permit);
+            tokio::pin!(connection);
+            assert!(futures::poll!(connection.as_mut()).is_pending());
+            live.send(()).unwrap();
+            assert!(futures::poll!(connection.as_mut()).is_pending());
+            assert_eq!(gate.available_permits(), 0);
+
+            // Stopping producers must not wait on a worker that drains after sealing.
+            stop.cancel();
+            connection.await.unwrap();
+            assert_eq!(gate.available_permits(), 0);
+            let Msg::Initial { data, batches, .. } = rx.try_recv().unwrap() else {
+                panic!("expected initial before live update");
+            };
+            let processing = batches.unwrap().start_processing();
+            assert_eq!(data, rows);
+            drop(data);
+            assert!(matches!(rx.try_recv(), Ok(Msg::Insert { new: 3, .. })));
+            assert!(
+                gate.try_acquire().is_err(),
+                "reconciliation still in progress"
+            );
+            drop(processing);
+            assert_eq!(gate.available_permits(), 1);
+        }
+    }
+
+    #[tokio::test]
     async fn failed_subscription_drains_before_releasing_slot_for_other_regions() {
         let gate = Arc::new(Semaphore::new(1));
-        let permit = gate.clone().acquire_owned().await.unwrap();
+        let permit = Arc::new(gate.clone().acquire_owned().await.unwrap());
         let stop = CancellationToken::new();
         let mut drained = false;
         let error = run(
@@ -258,7 +359,7 @@ mod tests {
     #[tokio::test]
     async fn early_disconnect_is_not_initial_success() {
         let gate = Arc::new(Semaphore::new(1));
-        let permit = gate.clone().acquire_owned().await.unwrap();
+        let permit = Arc::new(gate.clone().acquire_owned().await.unwrap());
         let stop = CancellationToken::new();
         assert!(
             run(async { Ok(()) }, std::future::pending(), &stop, permit)
@@ -271,7 +372,7 @@ mod tests {
     #[tokio::test]
     async fn sdk_driver_is_polled_while_waiting_for_its_callback() {
         let gate = Arc::new(Semaphore::new(1));
-        let permit = gate.clone().acquire_owned().await.unwrap();
+        let permit = Arc::new(gate.clone().acquire_owned().await.unwrap());
         let stop = CancellationToken::new();
         let (applied, ready) = oneshot::channel();
         let driven = std::cell::Cell::new(false);
@@ -322,7 +423,7 @@ mod tests {
     #[tokio::test]
     async fn shutdown_before_initial_callback_drains_without_reporting_failure() {
         let gate = Arc::new(Semaphore::new(1));
-        let permit = gate.clone().acquire_owned().await.unwrap();
+        let permit = Arc::new(gate.clone().acquire_owned().await.unwrap());
         let stop = CancellationToken::new();
         stop.cancel();
         run(async { Ok(()) }, std::future::pending(), &stop, permit)

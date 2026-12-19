@@ -200,7 +200,11 @@ async fn player_stats(
     Path(id): Path<i64>,
 ) -> Result<axum_codec::Codec<stats::StatsSnapshot>, (StatusCode, &'static str)> {
     let player = state.player_state.get(&id).ok_or((StatusCode::NOT_FOUND, "Player not found"))?;
-    Ok(axum_codec::Codec(state.player_stats.snapshot(player.region, id as u64, player.signed_in)))
+    let stats = match state.regions.disconnected_at_ms(player.region) {
+        Some(at) => state.player_stats.snapshot_at(player.region, id as u64, player.signed_in, (at / 1000) as i64),
+        None => state.player_stats.snapshot(player.region, id as u64, player.signed_in),
+    };
+    Ok(axum_codec::Codec(stats))
 }
 
 async fn player_character_stats(
