@@ -4,9 +4,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Serialize, Deserialize)]
 #[sea_orm(table_name = "craft_activity")]
 pub struct Model {
-    #[sea_orm(primary_key)]
+    #[sea_orm(primary_key, auto_increment = false)]
     pub id: i64,
     pub region: crate::shared::Region,
+    #[sea_orm(primary_key, auto_increment = false)]
     pub timestamp: DateTimeWithTimeZone,
     /// 0 = craft hit, 1 = craft completion.
     pub event_type: i16,

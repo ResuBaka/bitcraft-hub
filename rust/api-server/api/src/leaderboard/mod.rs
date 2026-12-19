@@ -447,15 +447,15 @@ async fn query_experience_history(
     let timing = scale.timing();
     let interval = timing.interval;
     let rolling = matches!(scale, ExperienceHistoryScale::Hour);
-    let (table, time_column, xp_expression, lookback, default_days, max_days) = match (scale, filtered) {
-        (ExperienceHistoryScale::Hour, false) => ("player_experience_history", "recorded_at", "experience::bigint - previous_experience::bigint", "hours", 1, 1),
-        (ExperienceHistoryScale::Day, false) => ("player_xp_30m", "bucket", "experience_gained", "days", 1, 30),
-        (ExperienceHistoryScale::Week, false) => ("player_xp_30m", "bucket", "experience_gained", "days", 7, 30),
-        (ExperienceHistoryScale::Month, false) => ("player_xp_weekly", "bucket", "experience_gained", "days", 180, 3650),
-        (ExperienceHistoryScale::Hour, true) => ("player_experience_history", "recorded_at", "COALESCE(attributed_experience, experience::bigint - previous_experience::bigint)", "hours", 1, 1),
-        (ExperienceHistoryScale::Day, true) => ("player_xp_location_30m", "bucket", "experience_gained", "days", 1, 30),
-        (ExperienceHistoryScale::Week, true) => ("player_xp_location_30m", "bucket", "experience_gained", "days", 7, 30),
-        (ExperienceHistoryScale::Month, true) => ("(SELECT bucket, player_id, skill_id, location_status, claim_id, experience_gained FROM player_xp_location_weekly UNION ALL SELECT bucket, player_id, skill_id, location_status, claim_id, experience_gained FROM player_xp_legacy_claim_weeks) AS location_history", "bucket", "experience_gained", "days", 180, 3650),
+    let (table, xp_expression, lookback, default_days, max_days) = match (scale, filtered) {
+        (ExperienceHistoryScale::Hour, false) => ("player_xp_1m", "total_experience_gained", "hours", 1, 1),
+        (ExperienceHistoryScale::Day, false) => ("player_xp_30m", "experience_gained", "days", 1, 30),
+        (ExperienceHistoryScale::Week, false) => ("player_xp_30m", "experience_gained", "days", 7, 30),
+        (ExperienceHistoryScale::Month, false) => ("player_xp_month_history", "experience_gained", "days", 180, 3650),
+        (ExperienceHistoryScale::Hour, true) => ("player_xp_1m", "location_experience_gained", "hours", 1, 1),
+        (ExperienceHistoryScale::Day, true) => ("player_xp_location_30m", "experience_gained", "days", 1, 30),
+        (ExperienceHistoryScale::Week, true) => ("player_xp_location_30m", "experience_gained", "days", 7, 30),
+        (ExperienceHistoryScale::Month, true) => ("(SELECT bucket, player_id, skill_id, location_status, claim_id, experience_gained FROM player_xp_location_month_history UNION ALL SELECT bucket, player_id, skill_id, location_status, claim_id, experience_gained FROM player_xp_legacy_claim_weeks) AS location_history", "experience_gained", "days", 180, 3650),
     };
     let days = params.days.unwrap_or(default_days).clamp(1, max_days);
     let group_by_skill = params.group_by_skill.unwrap_or(false);
@@ -474,17 +474,18 @@ async fn query_experience_history(
             "SELECT NULL::integer AS skill_id"
         };
         // Only use completed minutes. Include data before the visible range so
-        // the first sample has a full trailing window as well.
+        // the first sample has a full trailing window as well. Inline the bounds
+        // so TimescaleDB can exclude chunks before scanning XP rows.
         format!(
-            "WITH bounds AS (
+            "WITH bounds AS NOT MATERIALIZED (
                  SELECT time_bucket(INTERVAL '{interval}', now()) AS last_sample
              ), minute_xp AS (
-                 SELECT time_bucket(INTERVAL '{interval}', {time_column}) AS day,
+                 SELECT bucket AS day,
                         SUM({xp_expression})::bigint AS experience_gained, {skill_select}
                  FROM {table} CROSS JOIN bounds
                  WHERE {id_column} = $1
-                   AND {time_column} >= last_sample - make_interval({lookback} => $2) - INTERVAL '{window_seconds} seconds'
-                   AND {time_column} < last_sample
+                    AND bucket >= last_sample - make_interval({lookback} => $2) - INTERVAL '{window_seconds} seconds'
+                    AND bucket < last_sample
                    AND ({xp_expression}) IS NOT NULL AND ($3::integer IS NULL OR skill_id = $3) {location_filter}
                  GROUP BY {grouping}
              )
@@ -502,9 +503,9 @@ async fn query_experience_history(
         )
     } else {
         format!(
-            "SELECT time_bucket(INTERVAL '{interval}', {time_column}) AS day, \
+            "SELECT time_bucket(INTERVAL '{interval}', bucket) AS day, \
              SUM({xp_expression})::bigint AS experience_gained, {skill_select} FROM {table} \
-             WHERE {id_column} = $1 AND {time_column} >= time_bucket(INTERVAL '{interval}', now() - make_interval({lookback} => $2)) \
+             WHERE {id_column} = $1 AND bucket >= time_bucket(INTERVAL '{interval}', now() - make_interval({lookback} => $2)) \
              AND ({xp_expression}) IS NOT NULL AND ($3::integer IS NULL OR skill_id = $3) {location_filter} GROUP BY {grouping} ORDER BY day"
         )
     };

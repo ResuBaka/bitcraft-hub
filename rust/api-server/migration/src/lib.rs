@@ -74,6 +74,10 @@ mod m20261126_000002_atlas_resource_locations;
 mod m20261126_000003_atlas_resource_subscription;
 mod m20261126_000004_atlas_resource_clusters;
 mod m20261126_000005_atlas_resource_cluster_positions;
+mod m20261127_000001_craft_activity_columnstore;
+mod m20261127_000002_player_experience_history_columnstore;
+mod m20261128_000001_xp_month_history;
+mod m20261128_000002_xp_minute_history;
 mod m20261205_000002_claim_planner;
 mod m20261205_000003_claim_brush;
 mod m20261206_000001_claim_import;
@@ -164,6 +168,10 @@ impl MigratorTrait for Migrator {
             Box::new(m20261126_000003_atlas_resource_subscription::Migration),
             Box::new(m20261126_000004_atlas_resource_clusters::Migration),
             Box::new(m20261126_000005_atlas_resource_cluster_positions::Migration),
+            Box::new(m20261127_000001_craft_activity_columnstore::Migration),
+            Box::new(m20261127_000002_player_experience_history_columnstore::Migration),
+            Box::new(m20261128_000001_xp_month_history::Migration),
+            Box::new(m20261128_000002_xp_minute_history::Migration),
             Box::new(m20261205_000002_claim_planner::Migration),
             Box::new(m20261205_000003_claim_brush::Migration),
             Box::new(m20261206_000001_claim_import::Migration),
