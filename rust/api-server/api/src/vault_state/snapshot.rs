@@ -21,6 +21,9 @@ const RECORD_BYTES: usize = 9;
 fn packed_vaults(region: Region, entities: Vec<i64>) -> sea_orm::Statement {
     // Collectible IDs are sparse. Aggregate each vault independently using the
     // entity index, with a hard row limit *before* allocating the byte string.
+    // OFFSET 0 keeps PostgreSQL from pushing the region predicate into the
+    // entity lookup. With stale stats, combining both indexes can read the
+    // entire region once per vault. Filter before LIMIT for split-region rows.
     sea_orm::Statement::from_sql_and_values(
         sea_orm::DbBackend::Postgres,
         "SELECT v.entity_id, p.packed
@@ -28,8 +31,11 @@ fn packed_vaults(region: Region, entities: Vec<i64>) -> sea_orm::Statement {
          CROSS JOIN LATERAL (
              SELECT string_agg(int4send(id) || boolsend(activated) || int4send(count), ''::bytea) AS packed
              FROM (
-                 SELECT id, activated, count FROM vault_state_collectibles
-                 WHERE region = $1 AND entity_id = v.entity_id
+                 SELECT id, activated, count FROM (
+                     SELECT id, activated, count, region FROM vault_state_collectibles
+                     WHERE entity_id = v.entity_id OFFSET 0
+                 ) AS vault
+                 WHERE region = $1
                  LIMIT $3
              ) AS items
          ) AS p
@@ -217,24 +223,24 @@ impl Comparison<'_> {
 }
 
 async fn insert_new(db: &DatabaseConnection, rows: &[Model]) -> Result<(), DbErr> {
-    let mut buf = crate::websocket::snapshot_write::copy::BinaryRows::new(rows.len() * 41);
-    for row in rows {
-        buf.row([
-            &row.entity_id.to_be_bytes(),
-            &row.id.to_be_bytes(),
-            &[row.activated as u8],
-            &row.count.to_be_bytes(),
-            &row.region.to_be_bytes(),
-        ]);
-    }
-    let inserted = buf
-        .insert(
-            db.get_postgres_connection_pool(),
-            "COPY vault_state_collectibles
+    let inserted = crate::websocket::snapshot_write::copy::BinaryRows::insert(
+        db.get_postgres_connection_pool(),
+        "COPY vault_state_collectibles
         (entity_id, id, activated, count, region) FROM STDIN (FORMAT BINARY)",
-        )
-        .await
-        .map_err(|e| DbErr::Exec(sea_orm::RuntimeErr::SqlxError(e.into())))?;
+        rows,
+        41,
+        |buf, row| {
+            buf.row([
+                &row.entity_id.to_be_bytes(),
+                &row.id.to_be_bytes(),
+                &[row.activated as u8],
+                &row.count.to_be_bytes(),
+                &row.region.to_be_bytes(),
+            ]);
+        },
+    )
+    .await
+    .map_err(|e| DbErr::Exec(sea_orm::RuntimeErr::SqlxError(e.into())))?;
     if inserted.is_none() {
         db.execute_raw(vault_collectibles(rows)).await?;
     }

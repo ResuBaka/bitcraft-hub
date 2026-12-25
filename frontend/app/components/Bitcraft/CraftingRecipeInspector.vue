@@ -1,7 +1,5 @@
 <script setup lang="ts">
-import type { CargoDesc } from "~/types/CargoDesc";
-import type { ItemDesc } from "~/types/ItemDesc";
-import type { CraftingGraph, CraftingPlanNode } from "~/utils/craftingPlan";
+import type { CraftingGraph, CraftingPlanNode, RecipeMetadata } from "~/utils/craftingPlan";
 import { itemKey, estimateCraftingAttempts } from "~/utils/craftingPlan";
 import { estimateDrop } from "~/utils/dropEstimates";
 import { formatCraftingChance, formatCraftingQuantity } from "~/utils/craftingTreeView";
@@ -10,8 +8,8 @@ import { rarityToTextClass, tierToTextClass } from "~/utils";
 const props = defineProps<{
   item: CraftingPlanNode;
   graph: CraftingGraph;
-  item_desc: { [key: number]: ItemDesc | undefined };
-  cargo_desc: { [key: number]: CargoDesc | undefined };
+  item_desc: RecipeMetadata["item_desc"];
+  cargo_desc: RecipeMetadata["cargo_desc"];
 }>();
 const emit = defineEmits<{
   select: [path: string, recipe: string | null];

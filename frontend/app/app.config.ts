@@ -4,9 +4,18 @@ export default defineAppConfig({
       neutral: "neutral",
     },
     card: {
+      variants: {
+        variant: {
+          outline: { root: "grain-surface" },
+          solid: { root: "grain-surface" },
+        },
+      },
       defaultVariants: {
         variant: "soft",
       },
+    },
+    slideover: {
+      slots: { content: "grain-surface" },
     },
   },
 });

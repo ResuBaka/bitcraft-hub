@@ -201,6 +201,13 @@ async fn packed_records_preserve_signed_values_and_reject_corrupt_groups() {
 async fn postgres_packed_vaults_group_sparse_ids_and_page_large_saved_vaults() {
     let db = temp_db().await;
     let limit = COLLECTIBLES as i32;
+    // A row in another region sorts before this large vault. It must
+    // neither consume space under the per-vault limit nor be pruned.
+    exec(
+        &db,
+        "INSERT INTO vault_state_collectibles VALUES (1,-1,true,3,8)",
+    )
+    .await;
     exec(
         &db,
         &format!(
@@ -261,6 +268,7 @@ async fn postgres_packed_vaults_group_sparse_ids_and_page_large_saved_vaults() {
         .unwrap();
     assert!(saved.iter().all(|row| row.activated && row.count == 3));
     assert!(saved.iter().map(|r| (r.entity_id, r.id, r.region)).eq([
+        (1, -1, 8),
         (1, 0, 7),
         (1, limit, 7),
         (2, i32::MIN, 7),

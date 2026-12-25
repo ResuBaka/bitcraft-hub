@@ -35,10 +35,10 @@ RUN bun run build
 
 # copy production dependencies and source code into final image
 FROM base-alpine AS release
+RUN apk add --no-cache ca-certificates tini
 COPY --from=prerelease --chown=bun:bun /usr/src/app/.output ./.output
 
-RUN apk add ca-certificates
-# run the app
 USER bun
 EXPOSE 3000/tcp
-ENTRYPOINT [ "bun", "run", ".output/server/index.mjs" ]
+# Tini handles PID 1 duties and forwards Docker's SIGTERM to Bun.
+ENTRYPOINT ["/sbin/tini", "--", "bun", "run", ".output/server/index.mjs"]

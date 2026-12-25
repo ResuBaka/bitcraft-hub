@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { ItemOption } from "../app/types/ItemOption";
-import { marketCatalog, marketMatch } from "../app/utils/marketCatalog";
+import { marketCatalog, marketGroups, marketMatch } from "../app/utils/marketCatalog";
 
 function bow(id: number, rarity: string, tier = 5): ItemOption {
   return {
@@ -19,6 +19,16 @@ function bow(id: number, rarity: string, tier = 5): ItemOption {
 const common = bow(1, "Common");
 const epic = bow(2, "Epic");
 const rare = bow(3, "Rare");
+
+test("claim market indexes each variant once and preserves the input ordering", () => {
+  const tools = [epic, common, rare];
+  const { groups, options } = marketGroups({ Tools: tools, "": [bow(4, "Rare")] });
+  expect(groups.map((group) => group.tag)).toEqual(["Other", "Tools"]);
+  expect(groups[1]!.items).toEqual([common, rare, epic]);
+  expect(groups[1]!.items[2]).toBe(options.get(epic.key)!);
+  expect(options.get(epic.key)).toBe(epic);
+  expect(tools[0]).toBe(epic);
+});
 
 test("market groups rarity-specific icons without merging tiers, categories, or cargo", () => {
   const { familyByKey, options } = marketCatalog({

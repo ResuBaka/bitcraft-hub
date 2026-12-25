@@ -527,7 +527,7 @@ async fn player_directory_fetches_names_with_the_page_and_preserves_filters() {
         };
         let response = list_players(State(state.clone()), Query(params)).await.unwrap().0;
         assert_eq!(response.players[0].username, if online.is_some() { "Alice" } else { "" });
-        let log = state.conn.into_transaction_log();
+        let log = state.conn.clone().into_transaction_log();
         assert_eq!(log.len(), 2);
         let sql = &log[1].statements()[0].sql;
         assert!(sql.contains("LEFT JOIN \"player_username_state\""), "{sql}");
@@ -552,9 +552,9 @@ mod current_location_tests {
         };
         assert!(matches!(resolve_player_location(&state, 1, Some(location.clone())).current_claim, CurrentClaim::Unknown));
         state.claim_locations.reset(2);
-        state.claim_locations.finish_initial(2);
         state.claim_locations.claims_initial(2, &[ClaimTileState { entity_id: 42, claim_id: 99 }]);
         state.claim_locations.locations_initial(2, &[LocationState { entity_id: 42, chunk_index: 5, x: 1, z: 2, dimension: 1 }]);
+        state.claim_locations.finish_initial(2);
         state.claim_state.insert(99, entity::claim_state::Model {
             entity_id: 99, owner_player_entity_id: 1, owner_building_entity_id: 0,
             name: "Test claim".into(), neutral: false, region: 2,

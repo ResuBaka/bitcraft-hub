@@ -331,38 +331,64 @@ macro_rules! setup_spacetime_db_listeners {
 
 use setup_spacetime_db_listeners;
 
-/// Optional table groups may complete in any order. Keep the region in sync
-/// mode until each has either applied or reported its own scoped failure.
+/// Poll on the SDK driver task: on_applied fires *before* initial row
+/// callbacks, and a background task could expose a partially populated cache.
 #[derive(Default)]
-pub(crate) struct OptionalSubscriptions(Vec<Arc<tokio::sync::Notify>>);
+pub(crate) struct OptionalSubscriptions(
+    futures::stream::FuturesUnordered<futures::future::BoxFuture<'static, ()>>,
+);
 
 impl OptionalSubscriptions {
+    fn pending(
+        &mut self,
+        region: Region,
+        feature: &'static str,
+        applied: impl FnOnce() + Send + 'static,
+    ) -> tokio::sync::watch::Sender<Option<bool>> {
+        let (tx, mut rx) = tokio::sync::watch::channel(None);
+        self.0.push(Box::pin(async move {
+            // A late response can still recover on this connection. Don't
+            // resubscribe to the same tables and duplicate their initial rows.
+            if tokio::time::timeout(Duration::from_secs(30), rx.changed())
+                .await
+                .is_err()
+            {
+                tracing::warn!(region, feature, "Optional snapshot still pending");
+                let _ = rx.changed().await;
+            }
+            if *rx.borrow() == Some(true) {
+                applied();
+            }
+        }));
+        tx
+    }
+
     pub(crate) fn subscribe<const N: usize>(
         &mut self,
         ctx: &DbConnection,
+        region: Region,
+        feature: &'static str,
         queries: [&'static str; N],
         applied: impl FnOnce() + Send + 'static,
         failed: impl FnOnce(Error) + Send + 'static,
     ) {
-        let signal = Arc::new(tokio::sync::Notify::new());
-        self.0.push(signal.clone());
+        let signal = self.pending(region, feature, applied);
         let error = signal.clone();
         ctx.subscription_builder()
             .on_applied(move |_| {
-                applied();
-                signal.notify_one();
+                let _ = signal.send(Some(true));
             })
             .on_error(move |_, err| {
+                // An error in the same SDK poll supersedes a queued success.
+                let _ = error.send(Some(false));
                 failed(err);
-                error.notify_one();
             })
             .subscribe(queries);
     }
 
-    async fn finish(self) {
-        for signal in self.0 {
-            signal.notified().await;
-        }
+    async fn finish(&mut self) {
+        use futures::StreamExt;
+        while self.0.next().await.is_some() {}
     }
 }
 
@@ -515,6 +541,7 @@ async fn connect_to_db_logic(
         },
     };
     let waited = snapshot_wait.elapsed();
+    let admitted = Instant::now();
     metrics::histogram!("bitcraft_regional_snapshot_wait_seconds").record(waited.as_secs_f64());
     tracing::debug!(region = database, wait_ms = waited.as_millis(), "WebSocket ready to subscribe");
 
@@ -901,17 +928,41 @@ async fn connect_to_db_logic(
         config.spacetimedb.skip_state_tables,
         has_global,
     );
+    let regional_metadata = (!has_global && !*remove_desc && !config.spacetimedb.skip_state_tables)
+        .then(|| {
+            queries.extend(
+                shared_tables::METADATA
+                    .iter()
+                    .map(|table| format!("SELECT * FROM {table}")),
+            );
+            shared_tables::regional_metadata(&ctx, &global_app_state, region_number)
+        });
+    // Queue core work first even if the upstream serves requests serially.
+    // The diagnostic zero-table mode keeps the connection without subscribing.
+    let has_subscription = !queries.is_empty();
+    if has_subscription {
+        subscription_builder.subscribe(queries);
+    }
+
     let mut optional = OptionalSubscriptions::default();
     if !config.spacetimedb.skip_state_tables {
         crate::player_state::equipment::subscribe_presets(&ctx, region_number, &global_app_state, &mut optional);
         let activity = global_app_state.clone();
+        let activity_ready = activity.clone();
         optional.subscribe(
             &ctx,
+            region_number,
+            "activity",
             [
                 "SELECT player_action_state.* FROM player_action_state JOIN player_state ON player_state.entity_id = player_action_state.entity_id",
                 "SELECT * FROM mounting_state",
             ],
-            || {},
+            move || {
+                activity_ready.player_activity.ready(region_number);
+                if activity_ready.regions.is_live(region_number) {
+                    player_activity::changed(&activity_ready, None);
+                }
+            },
             move |err| {
                 activity.player_activity.invalidate(region_number);
                 player_activity::changed(&activity, None);
@@ -919,26 +970,42 @@ async fn connect_to_db_logic(
             },
         );
         let stats = global_app_state.clone();
+        let stats_ready = stats.clone();
         optional.subscribe(
             &ctx,
+            region_number,
+            "stats",
             [
                 "SELECT health_state.* FROM health_state JOIN player_state ON player_state.entity_id = health_state.entity_id",
                 "SELECT stamina_state.* FROM stamina_state JOIN player_state ON player_state.entity_id = stamina_state.entity_id",
                 "SELECT active_buff_state.* FROM active_buff_state JOIN player_state ON player_state.entity_id = active_buff_state.entity_id",
             ],
-            || {},
+            move || {
+                stats_ready.player_stats.ready(region_number);
+                if stats_ready.regions.is_live(region_number) {
+                    player_stats::changed(&stats_ready, None);
+                }
+            },
             move |err| {
                 stats.player_stats.invalidate(region_number);
                 player_stats::changed(&stats, None);
-                player_stats::character_changed(&stats, None, None);
                 tracing::warn!(region = region_number, "Player stats subscription failed: {err}");
             },
         );
         let character = global_app_state.clone();
+        let character_ready = character.clone();
         optional.subscribe(
             &ctx,
+            region_number,
+            "character_stats",
             ["SELECT character_stats_state.* FROM character_stats_state JOIN player_state ON player_state.entity_id = character_stats_state.entity_id"],
-            || {},
+            move || {
+                character_ready.player_stats.character_ready(region_number);
+                if character_ready.regions.is_live(region_number) {
+                    player_stats::changed(&character_ready, None);
+                    player_stats::character_changed(&character_ready, None, None);
+                }
+            },
             move |err| {
                 character.player_stats.clear_character_stats(region_number);
                 player_stats::changed(&character, None);
@@ -947,27 +1014,15 @@ async fn connect_to_db_logic(
             },
         );
     }
-    let regional_metadata = (!has_global && !*remove_desc && !config.spacetimedb.skip_state_tables)
-        .then(|| {
-            queries.extend(shared_tables::METADATA.iter().map(|table| format!("SELECT * FROM {table}")));
-            shared_tables::regional_metadata(&ctx, &global_app_state, region_number)
-        });
-    // Do not send an empty subscription request: keep the connection running
-    // without subscriptions when isolating connection/worker RSS.
-    let has_subscription = !queries.is_empty();
-    if has_subscription {
-        subscription_builder.subscribe(queries);
-    }
-
     // The SDK must keep processing events while we wait for subscriptions to apply.
     startup::run(
         connection,
         async {
             if has_subscription {
-                initial_rx
+                tokio::time::timeout(Duration::from_secs(180), initial_rx)
                     .await
+                    .map_err(|_| anyhow::anyhow!("Regional snapshot timed out for {database}"))?
                     .map_err(|_| anyhow::anyhow!("Initial subscription ended before applying"))??;
-                optional.finish().await;
                 anyhow::ensure!(!connection_stop.is_cancelled(), "Subscription stopped during sync");
                 // The SDK invokes on_applied *before* dispatching the initial rows.
                 // Only publish once the same poll has finished processing them.
@@ -975,8 +1030,10 @@ async fn connect_to_db_logic(
                 global_app_state.atlas_players.ready(region_number);
                 global_app_state.atlas_roads.ready(region_number);
                 global_app_state.player_equipment.ready(region_number);
-                global_app_state.player_activity.ready(region_number);
-                global_app_state.player_stats.ready(region_number);
+                // Publish already-applied groups before the region status
+                // changes. Pending groups continue after releasing the slot.
+                use futures::FutureExt;
+                let _ = optional.finish().now_or_never();
                 if let Some(mut snapshot) = regional_metadata {
                     snapshot.finish();
                 }
@@ -986,13 +1043,39 @@ async fn connect_to_db_logic(
                 player_stats::changed(&global_app_state, None);
                 player_stats::character_changed(&global_app_state, None, None);
             }
-            tracing::info!(region = database, "Regional subscription ready");
-            Ok::<(), anyhow::Error>(())
+            tracing::info!(
+                region = database,
+                wait_ms = waited.as_millis(),
+                elapsed_ms = admitted.elapsed().as_millis(),
+                "Regional subscription ready"
+            );
+            Ok::<_, anyhow::Error>(optional)
         },
         &connection_stop,
         snapshot,
     )
     .await
+}
+
+pub(crate) fn sync_runtime(
+    threads: std::num::NonZeroU16,
+) -> std::io::Result<impl std::ops::Deref<Target = tokio::runtime::Runtime>> {
+    // The native SDK uses block_in_place during connection setup. Tokio's
+    // multi-thread scheduler supports that even with a single async worker.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(usize::from(threads.get()))
+        .thread_name("bitcraft-sync")
+        .enable_all()
+        .build()?;
+    tracing::info!(
+        threads = threads.get(),
+        "Using dedicated SpacetimeDB sync runtime"
+    );
+    // The owning serve future can be dropped from an async context.
+    Ok(scopeguard::guard(
+        runtime,
+        tokio::runtime::Runtime::shutdown_background,
+    ))
 }
 
 pub(crate) fn start_websocket_bitcraft_logic(
@@ -2080,17 +2163,70 @@ mod tests {
     };
     use serde_json::json;
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dedicated_sync_inherits_the_runtime_and_drains_from_the_server() {
+        use tokio::runtime::Handle;
+
+        let main = Handle::current().id();
+        let sync = super::sync_runtime(std::num::NonZeroU16::MIN).unwrap();
+        let id = sync.handle().id();
+        assert_ne!(id, main);
+        let shutdown = crate::shutdown::Shutdown::default();
+        let (tx, mut rx) = super::worker_channel::shutdown_channel(&shutdown);
+        let scope = shutdown.clone();
+        let (done, observed) = tokio::sync::oneshot::channel();
+        let connection = {
+            let _entered = sync.enter();
+            shutdown.spawn_connection(async move {
+                assert_eq!(Handle::current().id(), id);
+                // Match the native SDK's synchronous connect and nested tasks.
+                tokio::task::block_in_place(|| {
+                    Handle::current().block_on(tokio::task::yield_now())
+                });
+                scope.spawn_worker(async move {
+                    let last = rx.recv().await;
+                    assert!(rx.recv().await.is_none());
+                    done.send((Handle::current().id(), last)).unwrap();
+                });
+                scope.stop.cancelled().await;
+                tx.send(7).unwrap();
+            })
+        };
+        assert_eq!(
+            tokio::spawn(async { Handle::current().id() }).await.unwrap(),
+            main
+        );
+        tokio::time::timeout(Duration::from_secs(3), shutdown.drain())
+            .await
+            .unwrap();
+        connection.await.unwrap();
+        assert_eq!(observed.await.unwrap(), (id, Some(7)));
+        drop(sync);
+    }
+
     #[tokio::test]
-    async fn regional_readiness_waits_for_out_of_order_optional_snapshots() {
-        let first = std::sync::Arc::new(tokio::sync::Notify::new());
-        let last = std::sync::Arc::new(tokio::sync::Notify::new());
-        let subscriptions = super::OptionalSubscriptions(vec![first.clone(), last.clone()]);
-        last.notify_one();
-        let ready = subscriptions.finish();
-        tokio::pin!(ready);
-        assert!(futures::poll!(ready.as_mut()).is_pending());
-        first.notify_one();
-        assert!(futures::poll!(ready.as_mut()).is_ready());
+    async fn optional_groups_publish_independently_after_row_dispatch() {
+        use futures::FutureExt;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut subscriptions = super::OptionalSubscriptions::default();
+        let mut pending = |name| {
+            let tx = tx.clone();
+            subscriptions.pending(14, name, move || tx.send(name).unwrap())
+        };
+        let late = pending("presets");
+        let first = pending("activity");
+        let failed = pending("stats");
+        first.send(Some(true)).unwrap();
+        failed.send(Some(true)).unwrap();
+        failed.send(Some(false)).unwrap();
+        assert!(rx.try_recv().is_err());
+        assert!(subscriptions.finish().now_or_never().is_none());
+        assert_eq!(rx.try_recv().unwrap(), "activity");
+        assert!(rx.try_recv().is_err());
+        late.send(Some(true)).unwrap();
+        subscriptions.finish().await;
+        assert_eq!(rx.try_recv().unwrap(), "presets");
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

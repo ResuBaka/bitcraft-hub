@@ -90,6 +90,51 @@ fn read_vm_hwm_kb() -> Option<u64> {
 }
 
 #[test]
+#[ignore = "profile: regional claim cache, lookups, edits and rebuild"]
+fn profile_regional_cache() {
+    let (mut rows, _) = generate_rows(365_667);
+    for (i, row) in rows.iter_mut().enumerate() {
+        row.id = u64::from((i as u32).wrapping_mul(0x9e37_79b9));
+        row.tile.claim = (i / 800) as u64;
+    }
+    let begin = Instant::now();
+    let mut index = SortedOverworld::new(rows.clone());
+    let build = begin.elapsed();
+    let bytes = index.bytes();
+    let begin = Instant::now();
+    let mut hash = 0u64;
+    for row in rows.iter().cycle().take(2_000_000) {
+        let value = claim_value(index.lookup(row.tile.coords));
+        hash = hash.wrapping_mul(31).wrapping_add(value);
+    }
+    let lookup = begin.elapsed();
+    let begin = Instant::now();
+    for row in rows.iter().take(4000) {
+        let previous = index.get(row.id);
+        assert!(previous == Some(row.tile));
+        let mut next = row.tile;
+        next.coords.0 += 1;
+        index.replace(row.id, previous, Some(next));
+    }
+    let edits = begin.elapsed();
+    let begin = Instant::now();
+    index.rebuild();
+    let rebuild = begin.elapsed();
+    for (i, row) in rows.iter().enumerate() {
+        let mut expected = row.tile;
+        expected.coords.0 += i32::from(i < 4000);
+        assert!(index.get(row.id) == Some(expected));
+    }
+    eprintln!(
+        "bytes={bytes} build_ms={:.3} lookup_ns={:.2} edit_ns={:.1} rebuild_ms={:.3} digest={hash:x}",
+        build.as_secs_f64() * 1e3,
+        lookup.as_nanos() as f64 / 2_000_000.,
+        edits.as_nanos() as f64 / 4000.,
+        rebuild.as_secs_f64() * 1e3,
+    );
+}
+
+#[test]
 #[ignore = "profile: claim index — retained heap and latency"]
 fn profile_claim_index_retained_heap() {
     let (rows, _ids) = generate_rows(BENCH_TILES);
@@ -266,7 +311,6 @@ fn profile_claim_index_initial_join() {
         for claims_first in [true, false] {
             let index = super::ClaimLocationSubscriptions::default();
             index.reset(1);
-            index.finish_initial(1);
             let start = Instant::now();
             if claims_first {
                 index.claims_initial(1, &claims);
@@ -275,6 +319,7 @@ fn profile_claim_index_initial_join() {
                 index.locations_initial(1, &locations);
                 index.claims_initial(1, &claims);
             }
+            index.finish_initial(1);
             let elapsed = start.elapsed();
             index.update(1, |state| {
                 let super::Overworld::Ready(index) = &state.overworld else {

@@ -1,5 +1,5 @@
-//! Global empire mirror. Callbacks collect one SDK message; the connection
-//! driver persists it before advancing, so reconnects cannot race older writes.
+//! Global empire mirror. Callbacks collect one SDK message. A bounded,
+//! connection-scoped writer drains in order before the next connection starts.
 use super::initial_sync::reconcile_global;
 use entity::empire::*;
 use game_global_module::module_bindings::*;
@@ -79,6 +79,10 @@ macro_rules! empire_tables {
         }
 
         impl Changes {
+            pub(super) fn is_empty(&self) -> bool {
+                $(self.$table.is_empty())&&+
+            }
+
             pub(super) fn listen(ctx: &DbConnection) -> Arc<Mutex<Self>> {
                 let changes = Arc::new(Mutex::new(Self::default()));
                 $({

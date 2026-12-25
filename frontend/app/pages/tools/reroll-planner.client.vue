@@ -1,13 +1,13 @@
 <script setup lang="ts">
 import { useLocalStorage } from "@vueuse/core";
 import type { RecipesAllResponse } from "~/types/RecipesAllResponse";
-import type { ItemDesc } from "~/types/ItemDesc";
 import {
   buildCraftingCatalog,
   type CraftingCatalog,
   itemKey,
   type CraftingIngredient,
   type GraphRecipe,
+  type RecipeItem,
   type RecipeOutput,
 } from "~/utils/craftingPlan";
 import {
@@ -43,17 +43,9 @@ const catalog = computed(() => {
   const gear = buildRerollCatalog(graph, data.value);
   return { ...gear, graph };
 });
-const supply = computed(() =>
-  basket.value.length && catalog.value && data.value
-    ? buildScrapSources(catalog.value.graph, data.value, catalog.value, {
-        recipes: recipePrefs.value,
-        scrap: scrapPrefs.value,
-      })
-    : undefined,
-);
 const priority = ref<PlanPriority>("materials");
 const families = computed(() => {
-  const groups = new Map<string, ItemDesc[]>();
+  const groups = new Map<string, RecipeItem[]>();
   for (const item of catalog.value?.gear.values() ?? []) {
     const label = `T${item.tier} · ${item.name}`;
     const group = groups.get(label) ?? [];
@@ -76,6 +68,16 @@ watch(variants, (items) => {
 const basket = useLocalStorage<{ key: number; target: number; start: number; quantity: number }[]>(
   "bitcraft-hub@reroll-basket",
   [],
+);
+// The cost of supplying scrap is independent of which targets are in the basket.
+const hasTargets = computed(() => basket.value.length > 0);
+const supply = computed(() =>
+  hasTargets.value && catalog.value && data.value
+    ? buildScrapSources(catalog.value.graph, data.value, catalog.value, {
+        recipes: recipePrefs.value,
+        scrap: scrapPrefs.value,
+      })
+    : undefined,
 );
 function add() {
   if (target.value === undefined) return;

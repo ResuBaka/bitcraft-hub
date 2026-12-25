@@ -52,7 +52,7 @@ export function createTerrainHexOverlay(
       const color = atlasColorSaturation(style.getFill()!.getColor() as string, factor);
       next.getFill()!.setColor(color);
       next.getStroke()!.setColor(color);
-      feature.set("saturationStyle", { factor, style: next }, true);
+      if (feature instanceof Feature) feature.set("saturationStyle", { factor, style: next }, true);
       return next;
     },
   });
@@ -99,6 +99,9 @@ export function createTerrainHexOverlay(
 
   function queue() {
     if (signal.aborted || timer !== undefined) return;
+    if (!layer.getVisible() && (view.getResolution() ?? Infinity) >= TERRAIN_HEX_MAX_RESOLUTION)
+      return;
+    if (!visible()) return;
     timer = setTimeout(() => {
       timer = undefined;
       refresh();

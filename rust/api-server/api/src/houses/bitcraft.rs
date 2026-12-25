@@ -1103,7 +1103,7 @@ mod write_batch_tests {
                 // Empty batches must not issue an INSERT.
                 $helper(&state, &on_conflict, &mut messages).await.unwrap();
                 assert_eq!(
-                    state.conn.into_transaction_log(),
+                    state.conn.clone().into_transaction_log(),
                     [
                         Transaction::one(expected.clone()),
                         Transaction::one(expected)

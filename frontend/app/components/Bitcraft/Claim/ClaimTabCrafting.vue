@@ -3,7 +3,7 @@ import { groupCraftRows } from "~/utils/passiveCraftGroups";
 import PlayerName from "~/components/Bitcraft/PlayerName.vue";
 import InventoryImg from "~/components/Bitcraft/InventoryImg.vue";
 import { compareProjectOwners, compareStations } from "~/utils/stationSort";
-import { watchDebounced } from "@vueuse/core";
+import { useIntervalFn, watchDebounced } from "@vueuse/core";
 import { registerWebsocketMessageHandler } from "~/composables/websocket";
 import { isCraftVisible } from "~/utils/claimCraftFilter";
 import { applyCraftProgress, applyPassiveCraftUpdate } from "~/utils/craftProgress";
@@ -49,15 +49,42 @@ const search = ref("");
 const showAllActiveCrafts = ref(!!props.playerId);
 const showFinishedActive = ref(!!props.playerId);
 const showPassiveCrafts = ref(!!props.playerId);
-const clock = ref(0);
-let clockTimer: ReturnType<typeof setInterval> | undefined;
-onMounted(() => {
-  clock.value = Date.now();
-  clockTimer = setInterval(() => { clock.value = Date.now(); }, 1000);
-});
-onBeforeUnmount(() => { if (clockTimer) clearInterval(clockTimer); });
+
+// Within a snapshot, passive projects repeat the same building and recipe
+// descriptions. Share those arrays and icons while keeping each project's
+// slot, status and timestamps independent for live updates.
+function sharePassiveDescriptions(crafts: Craft[]) {
+  const stations = new Map<string, Craft>();
+  const recipes = new Map<number, Craft>();
+  for (const craft of crafts) {
+    if (craft.kind !== "Passive") continue;
+    const station = stations.get(craft.building_id);
+    if (station) {
+      craft.building_id = station.building_id;
+      craft.building_name = station.building_name;
+      craft.building_icon_asset_name = station.building_icon_asset_name;
+      craft.building_function_types = station.building_function_types;
+      craft.building_context = station.building_context;
+    } else stations.set(craft.building_id, craft);
+    const recipe = recipes.get(craft.recipe_id);
+    if (recipe) {
+      craft.recipe_name = recipe.recipe_name;
+      craft.outputs = recipe.outputs;
+    } else recipes.set(craft.recipe_id, craft);
+  }
+  return crafts;
+}
+
+// A claim can have thousands of passive projects. Keep active projects in the
+// snapshot for progress deltas, and fetch passive projects only on demand.
 const { data, pending, error, refresh } = useFetchMsPack<Craft[]>(
   () => props.playerId ? `/api/bitcraft/players/${props.playerId}/crafting` : `/api/bitcraft/claims/${props.claimId}/crafting`,
+  {
+    key: props.playerId ? `player:${props.playerId}:crafting` : `claim:${props.claimId}:crafting`,
+    query: computed(() => playerView.value ? {} : { include_passive: showPassiveCrafts.value }),
+    transform: sharePassiveDescriptions,
+    deep: false,
+  },
 );
 const websocket = useWebsocketStore();
 const liveVersion = ref(0);
@@ -101,7 +128,12 @@ registerWebsocketMessageHandler("CraftProgressChanged", () => props.playerId ? [
   // A project not present locally or an overlapping HTTP snapshot needs reconciliation.
   if (!updated || pending.value) liveVersion.value++;
 });
-registerWebsocketMessageHandler("PassiveCraftChanged", () => props.playerId ? [`player_passive_craft.${props.playerId}`] : [`claim_passive_craft.${props.claimId}`], (message) => {
+const passiveTopics = computed(() => {
+  if (props.playerId) return [`player_passive_craft.${props.playerId}`];
+  return showPassiveCrafts.value ? [`claim_passive_craft.${props.claimId}`] : [];
+});
+registerWebsocketMessageHandler("PassiveCraftChanged", passiveTopics, (message) => {
+  if (!passiveTopics.value.length) return;
   if (props.playerId ? message.player_id !== props.playerId : message.claim_id !== props.claimId) return;
   const updated = data.value && applyPassiveCraftUpdate(data.value, message);
   if (updated) data.value = updated;
@@ -145,17 +177,15 @@ const visible = computed(() => (data.value ?? []).filter((craft) => {
   return text.includes(searchTerm.value);
 }));
 function groupBuildings(crafts: Craft[]) {
-  const groups = new Map<string, { id: string; name: string; icon: string | null; context: Craft["building_context"]; functionTypes: number[]; crafts: Craft[] }>();
+  const groups = new Map<string, { id: string; name: string; icon: string | null; context: Craft["building_context"]; functionTypes: number[]; crafts: Craft[]; memberCount: number }>();
   for (const craft of crafts) {
     let group = groups.get(craft.building_id);
     if (!group) {
-      group = { id: craft.building_id, name: craft.building_name, icon: craft.building_icon_asset_name, context: craft.building_context, functionTypes: craft.building_function_types ?? [], crafts: [] };
+      group = { id: craft.building_id, name: craft.building_name, icon: craft.building_icon_asset_name, context: craft.building_context, functionTypes: craft.building_function_types ?? [], crafts: [], memberCount: 0 };
       groups.set(craft.building_id, group);
     }
     group.crafts.push(craft);
-  }
-  for (const group of groups.values()) {
-    group.crafts.sort(compareProjectOwners);
+    if (craft.is_member) group.memberCount++;
   }
   return [...groups.values()].sort(compareStations);
 }
@@ -166,6 +196,31 @@ const sections = computed(() => {
   }));
 });
 const expanded = ref<Set<string>>(new Set());
+const expandedRows = computed(() => {
+  const rows = new Map<string, Craft[][]>();
+  if (!expanded.value.size) return rows;
+  for (const section of sections.value) {
+    for (const building of section.buildings) {
+      const key = `${section.kind}-${building.id}`;
+      if (expanded.value.has(key)) {
+        rows.set(key, groupCraftRows(building.crafts.slice().sort(compareProjectOwners)));
+      }
+    }
+  }
+  return rows;
+});
+
+const clock = ref(0);
+const timer = useIntervalFn(() => { clock.value = Date.now(); }, 1000, {
+  immediate: false, immediateCallback: true,
+});
+watch(() => {
+  for (const rows of expandedRows.value.values()) {
+    if (rows.some(([craft]) => craft?.kind === "Passive" && craft.status === "Processing")) return true;
+  }
+  return false;
+}, (running) => running ? timer.resume() : timer.pause());
+
 function toggleBuilding(kind: string, id: string) {
   const key = `${kind}-${id}`;
   const next = new Set(expanded.value);
@@ -174,17 +229,11 @@ function toggleBuilding(kind: string, id: string) {
   expanded.value = next;
 }
 
-function detail(craft: Craft) {
-  if (craft.kind === "Active") {
-    if (craft.progress_total === null) return `Progress: ${craft.progress ?? 0} / unknown`;
-    return `Progress: ${craft.progress ?? 0} / ${craft.progress_total}`;
-  }
-  return passiveCraftTiming([craft], clock.value);
-}
-
 function groupDetail(crafts: Craft[]) {
   const first = crafts[0]!;
-  return first.kind === "Passive" ? passiveCraftTiming(crafts, clock.value) : detail(first);
+  if (first.kind === "Passive")
+    return passiveCraftTiming(crafts, first.status === "Processing" ? clock.value : 0);
+  return `Progress: ${first.progress ?? 0} / ${first.progress_total ?? "unknown"}`;
 }
 
 function slots(crafts: Craft[]) {
@@ -226,7 +275,8 @@ function slots(crafts: Craft[]) {
     <template v-else>
     <section v-for="section in sections" :key="section.kind" class="flex flex-col gap-2">
       <h3 class="text-lg font-semibold">{{ section.kind }} stations</h3>
-      <p v-if="section.buildings.length === 0" class="text-sm text-muted">No {{ section.kind.toLowerCase() }} crafting projects found.</p>
+      <p v-if="pending && section.kind === 'Passive' && !section.buildings.length" class="text-sm text-muted">Loading passive projects…</p>
+      <p v-else-if="section.buildings.length === 0" class="text-sm text-muted">No {{ section.kind.toLowerCase() }} crafting projects found.</p>
     <div v-else class="overflow-x-auto">
       <table class="w-full text-left text-sm">
         <thead><tr class="border-b border-default"><th class="p-2">Building</th><th v-if="playerView" class="p-2">Claim</th><th v-if="playerView" class="p-2">Location</th><th class="p-2">Projects</th><th class="p-2">Members</th><th class="p-2">Non-members</th><th class="p-2">Building page</th></tr></thead>
@@ -251,8 +301,8 @@ function slots(crafts: Craft[]) {
               <span v-else class="text-muted">Unknown</span>
             </td>
             <td class="p-2">{{ building.crafts.length }}</td>
-            <td class="p-2">{{ building.crafts.filter((craft) => craft.is_member).length }}</td>
-            <td class="p-2">{{ building.crafts.filter((craft) => !craft.is_member).length }}</td>
+            <td class="p-2">{{ building.memberCount }}</td>
+            <td class="p-2">{{ building.crafts.length - building.memberCount }}</td>
             <td class="p-2"><NuxtLink :to="`/buildings/${building.id}`" class="text-primary hover:underline">View building</NuxtLink></td>
           </tr>
           <tr v-if="expanded.has(`${section.kind}-${building.id}`)" class="border-b border-default">
@@ -261,7 +311,7 @@ function slots(crafts: Craft[]) {
                 <table class="w-full text-left text-sm">
                   <thead><tr class="border-b border-default"><th class="p-2">Recipe</th><th class="p-2">Owner</th><th class="p-2">Type / status</th><th class="p-2">Details</th><th v-if="!playerView" class="p-2">Est. Hex Coins</th></tr></thead>
                   <tbody>
-                    <tr v-for="row in groupCraftRows(building.crafts)" :key="`${row[0]!.kind}-${row[0]!.id}`" class="border-b border-default align-top">
+                    <tr v-for="row in expandedRows.get(`${section.kind}-${building.id}`)" :key="`${row[0]!.kind}-${row[0]!.id}`" class="border-b border-default align-top">
                       <td class="p-2"><div class="flex items-center gap-2"><div v-if="row[0]!.outputs?.length" class="flex shrink-0 flex-wrap gap-1"><InventoryImg v-for="(item, index) in row[0]!.outputs" :key="index" :item="item" :width="40" :height="40" :title="item.name" /></div><div><span :class="tierColor(row[0]!.outputs?.[0]?.tier)">{{ row[0]!.recipe_name ?? `Recipe #${row[0]!.recipe_id}` }}</span><div class="text-xs text-muted">{{ row[0]!.kind === 'Passive' ? `Projects: ${row.length}` : `Quantity: ${row[0]!.quantity}` }}</div></div></div></td>
                       <td class="p-2"><NuxtLink :to="`/players/${row[0]!.owner_id}`" class="text-primary hover:underline"><PlayerName :player-id="row[0]!.owner_id">{{ row[0]!.owner_name ?? `Player #${row[0]!.owner_id}` }}</PlayerName></NuxtLink><div><UBadge :color="row[0]!.is_member ? 'success' : 'warning'" variant="subtle">{{ row[0]!.is_member ? 'Member' : 'Non-member' }}</UBadge></div></td>
                       <td class="p-2">{{ row[0]!.kind }} · {{ row[0]!.status }}<div v-if="row[0]!.public !== null" class="text-xs text-muted">{{ row[0]!.public ? 'Public project' : 'Private project' }}</div><div v-if="slots(row)" class="text-xs text-muted">{{ row.length > 1 ? 'Slots' : 'Slot' }} {{ slots(row) }}</div></td>

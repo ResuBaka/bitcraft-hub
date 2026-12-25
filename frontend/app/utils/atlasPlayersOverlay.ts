@@ -241,14 +241,17 @@ export function createAtlasPlayersOverlay(
         const coordinates = mobilePlayerCoordinate(x, z);
         const current = source.getFeatureById(id);
         if (current && !Array.isArray(current)) {
-          current.getGeometry()?.setCoordinates(coordinates);
+          const point = current.getGeometry();
+          const previous = point?.getFlatCoordinates();
+          if (previous?.[0] !== coordinates[0] || previous[1] !== coordinates[1])
+            point?.setCoordinates(coordinates);
         } else {
           const feature = new Feature(new Point(coordinates));
           feature.setId(id);
           added.push(feature);
         }
       }
-      source.addFeatures(added);
+      if (added.length) source.addFeatures(added);
       scheduleNames();
       count += added.length;
       publishTracked();

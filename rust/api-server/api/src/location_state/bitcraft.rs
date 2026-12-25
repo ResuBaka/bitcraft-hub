@@ -2,7 +2,6 @@ use crate::AppState;
 use crate::websocket::SpacetimeUpdateMessages;
 use crate::websocket::batched_worker::BatchedWorker;
 use crate::websocket::worker_channel::{UnboundedReceiver, UnboundedSender};
-use entity::location_state::{Model, ModelBuilder};
 use entity::shared::Region;
 use foldhash::{HashMap, HashMapExt};
 use game_module::module_bindings::LocationState;
@@ -55,8 +54,33 @@ enum WriteSource {
     Live,
 }
 
+// Keep the SDK widths in the queue. Widening x, z and dimension to the
+// database's bigint columns here costs another 16 bytes per pending row.
+#[derive(Clone, Debug, PartialEq)]
+struct PendingLocation {
+    entity_id: i64,
+    chunk_index: i64,
+    x: i32,
+    z: i32,
+    dimension: u32,
+    region: Region,
+}
+
+impl PendingLocation {
+    fn new(row: LocationState, region: Region) -> Self {
+        Self {
+            entity_id: row.entity_id as i64,
+            chunk_index: row.chunk_index as i64,
+            x: row.x,
+            z: row.z,
+            dimension: row.dimension,
+            region,
+        }
+    }
+}
+
 enum LocationStateDbOperation {
-    Upsert(Vec<Model>, WriteSource),
+    Upsert(Vec<PendingLocation>, WriteSource),
     Delete(Vec<i64>),
 }
 
@@ -103,7 +127,7 @@ pub(crate) struct LocationStateWorker {
     batch_size: usize,
     time_limit: Duration,
     db_tx: Sender<LocationStateDbOperation>,
-    messages: Vec<Model>,
+    messages: Vec<PendingLocation>,
     message_positions: HashMap<i64, usize>,
     messages_delete: Vec<i64>,
     delete_positions: HashMap<i64, usize>,
@@ -128,7 +152,7 @@ impl LocationStateWorker {
         }
     }
 
-    async fn queue_upserts(&self, messages: Vec<Model>, source: WriteSource) {
+    async fn queue_upserts(&self, messages: Vec<PendingLocation>, source: WriteSource) {
         if messages.is_empty() {
             return;
         }
@@ -186,24 +210,36 @@ impl LocationStateWorker {
 
     async fn handle_initial_rows(
         &mut self,
-        data: impl IntoIterator<Item = LocationState> + Send,
+        data: impl Iterator<Item = LocationState> + Send,
+        total: usize,
         database_name: Region,
     ) {
         // Each initial subscription covers only one chunk, not the whole region.
         // Upsert all received rows (including new entities), but never interpret
         // absent entities as deletions from other chunks. Live deletes still apply.
         let limit = self.snapshot_limit();
-        for location in data {
+        // A 150k batch would otherwise grow to 262,144 slots, retained by
+        // each queued write. Duplicates may reduce the actual row count.
+        let reserve = total.min(limit.saturating_sub(self.messages.len()));
+        self.messages.reserve_exact(reserve);
+        self.message_positions.reserve(reserve);
+        for (i, location) in data.enumerate() {
             self.handle_insert(location, database_name).await;
             if self.messages.len() >= limit {
                 self.flush_messages(WriteSource::Snapshot).await;
+                self.messages
+                    .reserve_exact(total.saturating_sub(i + 1).min(limit));
             }
         }
         self.flush_messages(WriteSource::Snapshot).await;
+        // The much smaller live batches shouldn't pin a snapshot-sized map.
+        if self.message_positions.capacity() > self.batch_size.saturating_mul(2) {
+            self.message_positions = HashMap::new();
+        }
     }
 
     async fn handle_insert(&mut self, new: LocationState, database_name: Region) {
-        let model = ModelBuilder::new(new).with_region(database_name).build();
+        let model = PendingLocation::new(new, database_name);
 
         // The conflict key is entity_id alone, including across regions. A later
         // operation supersedes every pending write/delete for this entity.
@@ -231,9 +267,8 @@ impl LocationStateWorker {
         self.handle_insert(new, database_name).await;
     }
 
-    async fn handle_remove(&mut self, delete: LocationState, database_name: Region) {
-        let model = ModelBuilder::new(delete).with_region(database_name).build();
-        let id = model.entity_id;
+    async fn handle_remove(&mut self, delete: LocationState, _database_name: Region) {
+        let id = delete.entity_id as i64;
 
         if let Some(index) = self.message_positions.remove(&id) {
             self.messages.swap_remove(index);
@@ -301,7 +336,9 @@ impl BatchedWorker for LocationStateWorker {
     async fn handle_message(&mut self, msg: Self::Message) {
         match msg {
             Message::Initial(snapshot, region) => {
-                self.handle_initial_rows(snapshot.into_rows(), region).await;
+                let count = snapshot.len();
+                self.handle_initial_rows(snapshot.into_rows(), count, region)
+                    .await;
             }
             Message::Insert(new, region) => self.handle_insert(new, region).await,
             Message::Update(new, region) => self.handle_update(new, region).await,
@@ -360,7 +397,7 @@ async fn delete_multiple_location_state(global_app_state: &AppState, ids: Vec<i6
 
 async fn insert_multiple_location_state(
     global_app_state: &AppState,
-    messages: Vec<Model>,
+    messages: Vec<PendingLocation>,
     source: WriteSource,
 ) {
     let count = messages.len() as u64;
@@ -455,10 +492,8 @@ mod tests {
         }
     }
 
-    pub(super) fn model(entity_id: u64, x: i32, region: Region) -> Model {
-        ModelBuilder::new(location(entity_id, x))
-            .with_region(region)
-            .build()
+    pub(super) fn model(entity_id: u64, x: i32, region: Region) -> PendingLocation {
+        PendingLocation::new(location(entity_id, x), region)
     }
 
     pub(super) fn worker() -> (
@@ -506,8 +541,8 @@ mod tests {
     fn location_upsert_uses_fixed_shape_and_paired_arrays() {
         use sea_orm::sqlx::{Arguments, Execute};
         for source in [WriteSource::Live, WriteSource::Snapshot] {
-            let one = typed::bind(vec![model(1, 10, 1)], source);
-            let mut many = typed::bind(vec![model(1, 10, 1), model(2, 20, 3)], source);
+            let one = typed::bind(&[model(1, 10, 1)], source);
+            let mut many = typed::bind(&[model(1, 10, 1), model(2, 20, 3)], source);
             assert_eq!(many.take_arguments().unwrap().unwrap().len(), 6);
             assert_eq!(one.sql(), many.sql());
         }
@@ -668,6 +703,29 @@ mod tests {
             operations.try_recv().is_err(),
             "empty chunk snapshots never imply stale deletion"
         );
+    }
+
+    #[tokio::test]
+    async fn snapshot_sizes_the_last_batch_and_releases_the_large_lookup_table() {
+        assert!(size_of::<PendingLocation>() <= 32);
+        let (mut worker, mut operations) = worker();
+        let limit = worker.snapshot_limit();
+        let count = limit + 11;
+        worker
+            .handle_initial((0..count as u64).map(|id| location(id, 10)).collect(), 1)
+            .await;
+        for expected in [limit, 11] {
+            let LocationStateDbOperation::Upsert(rows, WriteSource::Snapshot) =
+                operations.try_recv().unwrap()
+            else {
+                panic!("expected a snapshot upsert");
+            };
+            assert_eq!(rows.len(), expected);
+            assert_eq!(rows.capacity(), expected);
+        }
+        assert_eq!(worker.message_positions.capacity(), 0);
+        worker.handle_update(location(10, -1), 2).await;
+        assert_eq!(worker.messages, [model(10, -1, 2)]);
     }
 
     #[tokio::test]

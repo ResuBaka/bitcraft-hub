@@ -27,18 +27,18 @@ fn coordinate_key((x, z): TileCoordinates) -> u64 {
 }
 
 // Tiles whose coordinates fit two signed 16-bit axes use the compact base.
-// Two's-complement packing keeps negative coordinates exact and gives the
-// sorted arrays one consistent total order; anything else (other regions,
-// out-of-range moves) is retained in the wide fallback.
+// Flip the sign bits so each axis sorts in signed order, including regions
+// spanning zero. Anything outside this range uses the wide fallback.
 fn pack(coords: TileCoordinates) -> Option<u32> {
     let (x, z) = coords;
     if i16::try_from(x).is_err() || i16::try_from(z).is_err() {
         return None;
     }
-    Some((u32::from(x as u16) << 16) | u32::from(z as u16))
+    Some(((u32::from(x as u16) << 16) | u32::from(z as u16)) ^ 0x8000_8000)
 }
 
 fn unpack(packed: u32) -> TileCoordinates {
+    let packed = packed ^ 0x8000_8000;
     ((packed >> 16) as i16 as i32, packed as u16 as i16 as i32)
 }
 const MAX_UNMATCHED_LOCATIONS: usize = 4096;
@@ -73,21 +73,6 @@ struct TileRow {
     tile: OverworldTile,
 }
 
-impl EntityIds {
-    fn position(&self, perm: &[u32], id: u64) -> Option<usize> {
-        // Convert once, outside the binary search. An out-of-range ID may
-        // still be in the separate wide-coordinate map.
-        let index = match self {
-            Self::Relative { base, offsets } => {
-                let offset = u32::try_from(id.checked_sub(*base)?).ok()?;
-                perm.binary_search_by_key(&offset, |&pos| offsets[pos as usize])
-            }
-            Self::Full(ids) => perm.binary_search_by_key(&id, |&pos| ids[pos as usize]),
-        };
-        index.ok().map(|i| perm[i] as usize)
-    }
-}
-
 enum ClaimSlots {
     Narrow(Box<[u16]>),
     Wide(Box<[u32]>),
@@ -109,14 +94,156 @@ impl ClaimSlots {
     }
 }
 
-/// Coordinate-sorted compact base for narrow tiles. Each region independently
-/// chooses ID and slot widths on every build. Packed coordinates (4), ID offsets
-/// (4), claim slots (2) and the ID-order permutation (4) cost 14 bytes/tile,
-/// up to 20 with both fallbacks. Each distinct claim is stored once.
+// Bound the cost of recovering a tile from its ID. The two directories
+// together cost at most six bytes per block of 64 tiles.
+const LOOKUP_BLOCK: usize = 64;
+
+/// A dense region stores the x coordinate once per column. Adjacent offsets
+/// delimit its sorted z values; equal offsets represent an empty column.
+enum Coordinates {
+    Packed(Box<[u32]>),
+    Columns {
+        first: u32,
+        starts: Box<[u32]>,
+        zs: Box<[u16]>,
+        /// Column of the first tile in each coordinate-order block.
+        block_columns: Box<[u16]>,
+    },
+}
+
+impl Coordinates {
+    fn new(rows: &[(u64, u64, u32)]) -> Self {
+        let Some(&(_, _, min)) = rows.first() else {
+            return Self::Packed(Box::default());
+        };
+        let first = min >> 16;
+        let columns = ((rows.last().unwrap().2 >> 16) - first + 1) as usize;
+        let directory_bytes = (columns + 1) * size_of::<u32>()
+            + rows.len().div_ceil(LOOKUP_BLOCK) * size_of::<u16>()
+            + rows.len() / LOOKUP_BLOCK * size_of::<u32>();
+        if directory_bytes >= rows.len() * size_of::<u16>() {
+            return Self::Packed(rows.iter().map(|row| row.2).collect());
+        }
+        let mut starts = Vec::with_capacity(columns + 1);
+        let mut zs = Vec::with_capacity(rows.len());
+        for &(_, _, key) in rows {
+            let column = ((key >> 16) - first) as usize;
+            while starts.len() <= column {
+                starts.push(zs.len() as u32);
+            }
+            zs.push(key as u16);
+        }
+        starts.push(zs.len() as u32);
+        Self::Columns {
+            first,
+            starts: starts.into_boxed_slice(),
+            zs: zs.into_boxed_slice(),
+            block_columns: rows
+                .iter()
+                .step_by(LOOKUP_BLOCK)
+                .map(|&(_, _, key)| ((key >> 16) - first) as u16)
+                .collect(),
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Packed(keys) => size_of_val(&**keys),
+            Self::Columns {
+                starts,
+                zs,
+                block_columns,
+                ..
+            } => size_of_val(&**starts) + size_of_val(&**zs) + size_of_val(&**block_columns),
+        }
+    }
+
+    fn at(&self, pos: usize) -> TileCoordinates {
+        match self {
+            Self::Packed(keys) => unpack(keys[pos]),
+            Self::Columns {
+                first,
+                starts,
+                zs,
+                block_columns,
+            } => {
+                let block = pos / LOOKUP_BLOCK;
+                let mut column = usize::from(block_columns[block]);
+                if starts[column + 1] as usize <= pos {
+                    // Skip empty columns too. The next block can still start
+                    // in the same column as the last tile of this block.
+                    let end = block_columns
+                        .get(block + 1)
+                        .map_or(starts.len() - 1, |&x| usize::from(x));
+                    column +=
+                        starts[column + 1..=end].partition_point(|&start| start as usize <= pos);
+                }
+                unpack(((first + column as u32) << 16) | u32::from(zs[pos]))
+            }
+        }
+    }
+
+    // Sequential scans (rebuilds) recover x without a reverse search per row.
+    fn for_each_key(&self, mut visit: impl FnMut(usize, u32)) {
+        match self {
+            Self::Packed(keys) => {
+                for (i, &key) in keys.iter().enumerate() {
+                    visit(i, key);
+                }
+            }
+            Self::Columns {
+                first, starts, zs, ..
+            } => {
+                for (column, pair) in starts.windows(2).enumerate() {
+                    let x = (first + column as u32) << 16;
+                    let start = pair[0] as usize;
+                    for (i, &z) in zs[start..pair[1] as usize].iter().enumerate() {
+                        visit(start + i, x | u32::from(z));
+                    }
+                }
+            }
+        }
+    }
+
+    fn column(first: u32, starts: &[u32], key: u32) -> Range<usize> {
+        let x = (key >> 16).wrapping_sub(first) as usize;
+        if x >= starts.len() - 1 {
+            return 0..0;
+        }
+        starts[x] as usize..starts[x + 1] as usize
+    }
+
+    /// Bounds have the same x. The caller already knows x when walking the result.
+    fn visible(&self, low: u32, high: u32) -> Range<usize> {
+        match self {
+            Self::Packed(keys) => {
+                keys.partition_point(|&k| k < low)..keys.partition_point(|&k| k <= high)
+            }
+            Self::Columns {
+                first, starts, zs, ..
+            } => {
+                let range = Self::column(*first, starts, low);
+                let offset = range.start;
+                let column = &zs[range];
+                offset + column.partition_point(|&z| z < low as u16)
+                    ..offset + column.partition_point(|&z| z <= high as u16)
+            }
+        }
+    }
+
+    fn z_at(&self, pos: usize) -> u16 {
+        match self {
+            Self::Packed(keys) => keys[pos] as u16,
+            Self::Columns { zs, .. } => zs[pos],
+        }
+    }
+}
+
+/// With column offsets, relative IDs and narrow claim slots, the per-tile
+/// arrays use 2 + 4 + 2 + 4 bytes. Widths are chosen again on each rebuild.
 struct CompactBase {
-    /// Packed coordinates in coordinate order (ascending).
-    coords: Box<[u32]>,
-    /// Direct-mapped (packed coordinate, lower bound) pairs in `coords`.
+    coords: Coordinates,
+    /// Direct-mapped (packed coordinate, lower bound within search slice) pairs.
     /// This array belongs to the immutable base, never to its edit overlay.
     search_hints: Box<[AtomicU64]>,
     /// Entity IDs aligned with `coords` in the same coordinate order.
@@ -125,6 +252,8 @@ struct CompactBase {
     claim_slots: ClaimSlots,
     /// In ID order: `perm[j]` is the coordinate position of the j-th smallest ID.
     perm: Box<[u32]>,
+    /// Largest relative ID in each full ID-order block of a dense base.
+    block_max_ids: Box<[u32]>,
     /// Claim dictionary: slot -> claim ID.
     claims: Box<[u64]>,
     /// Out-of-range tiles by ID.
@@ -137,8 +266,7 @@ impl CompactBase {
     const HINT_BITS: u32 = 9;
 
     fn build(tiles: impl Iterator<Item = (u64, OverworldTile)>) -> Self {
-        // The initial join filters out interior/missing rows; rebuilds know
-        // their exact length. Both provide an upper bound for a single allocation.
+        // The initial join filters out interior/missing rows.
         let (min, max) = tiles.size_hint();
         let mut narrow: Vec<(u64, u64, u32)> = Vec::with_capacity(max.unwrap_or(min));
         let mut wide_by_id = HashMap::new();
@@ -153,18 +281,48 @@ impl CompactBase {
             }
         }
         narrow.sort_unstable_by_key(|&(_, _, key)| key);
+        Self::from_sorted(narrow, wide_by_id, wide_by_coord)
+    }
+
+    fn from_sorted(
+        narrow: Vec<(u64, u64, u32)>,
+        wide_by_id: HashMap<u64, OverworldTile>,
+        wide_by_coord: HashMap<TileCoordinates, Vec<u64>>,
+    ) -> Self {
         let count = u32::try_from(narrow.len()).expect("a region has too many overworld tiles");
         // Check the entire span before narrowing any ID. Subtracting the
         // minimum preserves ID order even across a high-bit boundary.
-        let mut by_id: Vec<u32> = (0..count).collect();
         let ids = EntityIds::new(narrow.iter().map(|&(id, _, _)| id));
-        match &ids {
+        let perm = match &ids {
             EntityIds::Relative { offsets, .. } => {
-                by_id.sort_unstable_by_key(|&pos| offsets[pos as usize])
+                // Sort contiguous integer keys instead of chasing two random
+                // offsets per comparison. Discard the upper half before
+                // allocating coordinates and claim slots.
+                let mut keys: Vec<u64> = offsets
+                    .iter()
+                    .enumerate()
+                    .map(|(pos, &offset)| (u64::from(offset) << 32) | pos as u64)
+                    .collect();
+                keys.sort_unstable();
+                keys.into_iter().map(|key| key as u32).collect()
             }
-            EntityIds::Full(ids) => by_id.sort_unstable_by_key(|&pos| ids[pos as usize]),
-        }
-        let coords: Vec<u32> = narrow.iter().map(|&(_, _, key)| key).collect();
+            EntityIds::Full(ids) => {
+                let mut by_id: Vec<u32> = (0..count).collect();
+                by_id.sort_unstable_by_key(|&pos| ids[pos as usize]);
+                by_id.into_boxed_slice()
+            }
+        };
+        let coords = Coordinates::new(&narrow);
+        let block_max_ids = match (&ids, &coords) {
+            (EntityIds::Relative { offsets, .. }, Coordinates::Columns { .. }) => {
+                let (blocks, _) = perm.as_chunks::<LOOKUP_BLOCK>();
+                blocks
+                    .iter()
+                    .map(|block| offsets[block[LOOKUP_BLOCK - 1] as usize])
+                    .collect()
+            }
+            _ => Box::default(),
+        };
         // Claim dictionary: one entry per distinct claim ID. `slot_of` is
         // built while walking `narrow`, so each tile costs one lookup.
         let mut claims: Vec<u64> = Vec::new();
@@ -186,7 +344,7 @@ impl CompactBase {
             ClaimSlots::Wide(claim_slots.into_boxed_slice())
         };
         Self {
-            search_hints: if coords.len() >= 4096 {
+            search_hints: if count >= 4096 {
                 // (0, 0) is valid even before the first search: zero is the minimum key.
                 (0..1 << Self::HINT_BITS)
                     .map(|_| AtomicU64::new(0))
@@ -194,10 +352,11 @@ impl CompactBase {
             } else {
                 Box::default()
             },
-            coords: coords.into_boxed_slice(),
+            coords,
             ids,
             claim_slots,
-            perm: by_id.into_boxed_slice(),
+            perm,
+            block_max_ids,
             claims: claims.into_boxed_slice(),
             wide_by_id,
             wide_by_coord,
@@ -209,7 +368,28 @@ impl CompactBase {
         let Some(key) = pack(coords) else {
             return 0..0;
         };
-        let search = || self.coords.partition_point(|&packed| packed < key);
+        match &self.coords {
+            Coordinates::Packed(keys) => self.matches(key, keys, key, 0),
+            Coordinates::Columns {
+                first, starts, zs, ..
+            } => {
+                let range = Coordinates::column(*first, starts, key);
+                if range.is_empty() {
+                    return 0..0;
+                }
+                self.matches(key, &zs[range.clone()], key as u16, range.start)
+            }
+        }
+    }
+
+    fn matches<T: Copy + Ord>(
+        &self,
+        key: u32,
+        slice: &[T],
+        value: T,
+        offset: usize,
+    ) -> Range<usize> {
+        let search = || slice.partition_point(|&entry| entry < value);
         let start = if self.search_hints.is_empty() {
             search()
         } else {
@@ -226,11 +406,11 @@ impl CompactBase {
                 pos
             }
         };
-        let count = self.coords[start..]
+        let count = slice[start..]
             .iter()
-            .take_while(move |&&packed| packed == key)
+            .take_while(move |&&entry| entry == value)
             .count();
-        start..start + count
+        offset + start..offset + start + count
     }
 
     fn claim_at(&self, pos: usize) -> u64 {
@@ -243,29 +423,34 @@ impl CompactBase {
             .map(|pos| (self.ids.at(pos), self.claim_at(pos)))
     }
 
+    fn position(&self, id: u64) -> Option<usize> {
+        let mut perm = &self.perm[..];
+        let index = match &self.ids {
+            EntityIds::Relative { base, offsets } => {
+                let offset = u32::try_from(id.checked_sub(*base)?).ok()?;
+                // Search contiguous maxima first. Only the final block
+                // needs indirect reads through the ID-order permutation.
+                if !self.block_max_ids.is_empty() {
+                    let block = self.block_max_ids.partition_point(|&max| max < offset);
+                    let start = block * LOOKUP_BLOCK;
+                    perm = &perm[start..perm.len().min(start + LOOKUP_BLOCK)];
+                }
+                perm.binary_search_by_key(&offset, |&pos| offsets[pos as usize])
+            }
+            EntityIds::Full(ids) => perm.binary_search_by_key(&id, |&pos| ids[pos as usize]),
+        };
+        index.ok().map(|i| perm[i] as usize)
+    }
+
     /// Tile for `id` in the compact base.
     fn get_by_id(&self, id: u64) -> Option<OverworldTile> {
-        match self.ids.position(&self.perm, id) {
+        match self.position(id) {
             Some(pos) => Some(OverworldTile {
                 claim: self.claim_at(pos),
-                coords: unpack(self.coords[pos]),
+                coords: self.coords.at(pos),
             }),
             None => self.wide_by_id.get(&id).copied(),
         }
-    }
-
-    /// All compact-base tiles in ID order.
-    fn rows_by_id(&self) -> impl Iterator<Item = (u64, OverworldTile)> + '_ {
-        self.perm.iter().map(|&pos| {
-            let pos = pos as usize;
-            (
-                self.ids.at(pos),
-                OverworldTile {
-                    claim: self.claim_at(pos),
-                    coords: unpack(self.coords[pos]),
-                },
-            )
-        })
     }
 }
 
@@ -419,26 +604,24 @@ impl SortedOverworld {
         };
         // The compact base is sorted by x then z. Seek directly into each
         // visible column instead of scanning every claim tile in the world.
-        let limit = i32::from(i16::MAX);
-        if bounds.min_z <= limit {
-            let min_z = bounds.min_z as u32;
-            let max_z = bounds.max_z.min(limit) as u32;
-            for x in bounds.min_x..=bounds.max_x.min(limit) {
-                let column = (x as u32) << 16;
-                let mut pos = self
-                    .base
-                    .coords
-                    .partition_point(|&key| key < (column | min_z));
-                let end = self
-                    .base
-                    .coords
-                    .partition_point(|&key| key <= (column | max_z));
+        let min_z = bounds.min_z.max(i32::from(i16::MIN));
+        let max_z = bounds.max_z.min(i32::from(i16::MAX));
+        if min_z <= max_z {
+            let min_x = bounds.min_x.max(i32::from(i16::MIN));
+            let max_x = bounds.max_x.min(i32::from(i16::MAX));
+            for x in min_x..=max_x {
+                let low = pack((x, min_z)).unwrap();
+                let high = pack((x, max_z)).unwrap();
+                let Range {
+                    start: mut pos,
+                    end,
+                } = self.base.coords.visible(low, high);
                 while pos < end {
-                    let key = self.base.coords[pos];
-                    let coords = unpack(key);
+                    let z = self.base.coords.z_at(pos);
+                    let coords = (x, (z ^ 0x8000) as i16 as i32);
                     let start = pos;
                     pos += 1;
-                    while pos < end && self.base.coords[pos] == key {
+                    while pos < end && self.base.coords.z_at(pos) == z {
                         pos += 1;
                     }
                     if !self.dirty_coords.contains_key(&coords) {
@@ -470,53 +653,49 @@ impl SortedOverworld {
     }
 
     fn rebuild(&mut self) {
-        // Current tiles by ID: the compact base yields ID order and the wide
-        // fallback is sorted by ID; apply the overlay in ID order.
-        let mut edits: Vec<(u64, Option<OverworldTile>)> =
-            std::mem::take(&mut self.edits).into_iter().collect();
-        edits.sort_unstable_by_key(|&(id, _)| id);
-        let mut wide: Vec<(u64, OverworldTile)> = self
-            .base
-            .wide_by_id
-            .iter()
-            .map(|(&id, &tile)| (id, tile))
+        // A dirty coordinate holds its complete current occupant list. Merge
+        // just these replacements into the already sorted base, including
+        // empty lists (deletions). Wide maps are updated eagerly on every edit.
+        let mut dirty: Vec<_> = std::mem::take(&mut self.dirty_coords)
+            .into_iter()
+            .filter_map(|(coords, rows)| Some((pack(coords)?, rows)))
             .collect();
-        wide.sort_unstable_by_key(|&(id, _)| id);
-        let mut out =
-            Vec::with_capacity(self.base.coords.len() + self.base.wide_by_id.len() + edits.len());
-        let mut base_iter = self.base.rows_by_id().peekable();
-        let mut wide_iter = wide.into_iter().peekable();
-        for (id, edit) in edits {
-            while base_iter.peek().is_some_and(|&(base_id, _)| base_id < id) {
-                out.push(base_iter.next().unwrap());
+        dirty.sort_unstable_by_key(|&(key, _)| key);
+        let mut dirty = dirty.into_iter().peekable();
+        let mut rows = Vec::with_capacity(self.base.ids.len() + self.edits.len());
+        self.edits = HashMap::new();
+        self.base.coords.for_each_key(|pos, key| {
+            while let Some((changed, occupants)) = dirty.next_if(|&(changed, _)| changed < key) {
+                rows.extend(
+                    occupants
+                        .into_iter()
+                        .map(|(id, claim)| (id, claim, changed)),
+                );
             }
-            while wide_iter.peek().is_some_and(|&(wide_id, _)| wide_id < id) {
-                out.push(wide_iter.next().unwrap());
+            if dirty.peek().is_none_or(|&(changed, _)| changed != key) {
+                rows.push((self.base.ids.at(pos), self.base.claim_at(pos), key));
             }
-            // The overlay replaces or removes the base/wide row for this ID.
-            if base_iter.peek().is_some_and(|&(base_id, _)| base_id == id) {
-                base_iter.next();
-            }
-            if wide_iter.peek().is_some_and(|&(wide_id, _)| wide_id == id) {
-                wide_iter.next();
-            }
-            if let Some(tile) = edit {
-                out.push((id, tile));
-            }
+        });
+        for (key, occupants) in dirty {
+            rows.extend(occupants.into_iter().map(|(id, claim)| (id, claim, key)));
         }
-        out.extend(base_iter);
-        out.extend(wide_iter);
-        self.base = CompactBase::build(out.into_iter());
-        self.dirty_coords = HashMap::new();
+        // Moving the last outliers into range must also release their tables.
+        self.base.wide_by_id.shrink_to_fit();
+        self.base.wide_by_coord.shrink_to_fit();
+        self.base = CompactBase::from_sorted(
+            rows,
+            std::mem::take(&mut self.base.wide_by_id),
+            std::mem::take(&mut self.base.wide_by_coord),
+        );
     }
 
     /// Tiles held by the compact base plus the wide fallback.
     fn rows(&self) -> usize {
-        self.base.coords.len() + self.base.wide_by_id.len()
+        self.base.ids.len() + self.base.wide_by_id.len()
     }
 
-    /// Approximate retained bytes: the four sorted arrays plus the claim
-    /// dictionary and the wide fallback maps (overlay capacity excluded).
+    /// Approximate retained bytes, including directories and the wide
+    /// fallback maps (overlay capacity excluded).
     fn bytes(&self) -> usize {
         let wide = self.base.wide_by_id.capacity()
             * (std::mem::size_of::<u64>() + std::mem::size_of::<OverworldTile>())
@@ -529,7 +708,8 @@ impl SortedOverworld {
                 .map(|ids| ids.capacity() * std::mem::size_of::<u64>())
                 .sum::<usize>();
         std::mem::size_of_val(&*self.base.search_hints)
-            + self.base.coords.len() * std::mem::size_of::<u32>()
+            + size_of_val(&*self.base.block_max_ids)
+            + self.base.coords.bytes()
             + self.base.ids.bytes()
             + self.base.claim_slots.bytes()
             + self.base.perm.len() * std::mem::size_of::<u32>()
@@ -562,14 +742,46 @@ impl std::hash::Hasher for GameIdHasher {
 
 type GameIdMap<V> = HashMap<u64, V, std::hash::BuildHasherDefault<GameIdHasher>>;
 
+// Keep the join bucket at 24 bytes and a staged location at 16. No packed
+// coordinate is reserved as a sentinel. Only the last location per entity
+// is observed when the join is published, including out-of-range positions.
+#[derive(Clone, Copy)]
+enum PendingLocation {
+    Missing,
+    Interior,
+    Packed(u32),
+    Wide,
+}
+
+impl PendingLocation {
+    fn stage(
+        wide: &mut GameIdMap<TileCoordinates>,
+        id: u64,
+        location: Option<TileLocation>,
+    ) -> Self {
+        match location {
+            None => Self::Missing,
+            Some(TileLocation::Interior) => Self::Interior,
+            Some(TileLocation::Overworld(coords)) => match pack(coords) {
+                Some(key) => Self::Packed(key),
+                None => {
+                    wide.insert(id, coords);
+                    Self::Wide
+                }
+            },
+        }
+    }
+}
+
 #[derive(Default)]
 struct PendingTiles {
-    claims: GameIdMap<(u64, Option<TileLocation>)>,
+    claims: GameIdMap<(u64, PendingLocation)>,
+    wide: GameIdMap<TileCoordinates>,
     // If locations arrive first, retain them in callback order until we can
     // probe the smaller claim map. Keep subsequent edits separate so even one
     // live event doesn't double the allocation for the whole location stream.
-    locations: Vec<(u64, Option<TileLocation>)>,
-    edits: Vec<(u64, Option<TileLocation>)>,
+    locations: Vec<(u64, PendingLocation)>,
+    edits: Vec<(u64, PendingLocation)>,
 }
 
 impl PendingTiles {
@@ -589,6 +801,7 @@ impl PendingTiles {
 enum Overworld {
     Loading(PendingTiles),
     Ready(SortedOverworld),
+    Unavailable,
 }
 
 impl Default for Overworld {
@@ -600,7 +813,7 @@ impl Default for Overworld {
 impl Overworld {
     fn lookup(&self, coords: TileCoordinates) -> ClaimAtLocation {
         match self {
-            Self::Loading(_) => ClaimAtLocation::Unknown,
+            Self::Loading(_) | Self::Unavailable => ClaimAtLocation::Unknown,
             Self::Ready(index) => index.lookup(coords),
         }
     }
@@ -653,6 +866,7 @@ impl LiveRegion {
 
     fn set_claim(&mut self, id: u64, claim: Option<u64>) {
         let index = match &mut self.overworld {
+            Overworld::Unavailable => return,
             Overworld::Loading(pending) => {
                 match claim {
                     Some(claim) => {
@@ -661,18 +875,17 @@ impl LiveRegion {
                             .entry(id)
                             .and_modify(|entry| entry.0 = claim)
                             .or_insert_with(|| {
+                                let location = self.unmatched_locations.remove(&id).map(|v| v.0);
                                 (
                                     claim,
-                                    self.unmatched_locations
-                                        .remove(&id)
-                                        .map(|(location, _)| location),
+                                    PendingLocation::stage(&mut pending.wide, id, location),
                                 )
                             });
                     }
                     None => {
                         pending.claims.remove(&id);
                         if !self.claims_initial_received {
-                            pending.edits.push((id, None));
+                            pending.edits.push((id, PendingLocation::Missing));
                         }
                         self.unmatched_locations.remove(&id);
                     }
@@ -702,13 +915,15 @@ impl LiveRegion {
 
     fn set_location(&mut self, id: u64, location: Option<TileLocation>) {
         let (previous, claim) = match &mut self.overworld {
+            Overworld::Unavailable => return,
             Overworld::Loading(pending) => {
                 if !self.claims_initial_received {
-                    pending.edits.push((id, location));
+                    let value = PendingLocation::stage(&mut pending.wide, id, location);
+                    pending.edits.push((id, value));
                     return;
                 }
                 if let Some(entry) = pending.claims.get_mut(&id) {
-                    entry.1 = location;
+                    entry.1 = PendingLocation::stage(&mut pending.wide, id, location);
                     return;
                 }
                 (None, None)
@@ -760,14 +975,25 @@ impl LiveRegion {
             // of materializing another region-sized Vec<TileRow>.
             let tiles = std::mem::take(&mut pending.claims).into_iter().filter_map(
                 |(id, (claim, location))| match location {
-                    Some(TileLocation::Overworld(coords)) => {
-                        Some((id, OverworldTile { claim, coords }))
-                    }
-                    Some(TileLocation::Interior) => {
+                    PendingLocation::Packed(key) => Some((
+                        id,
+                        OverworldTile {
+                            claim,
+                            coords: unpack(key),
+                        },
+                    )),
+                    PendingLocation::Wide => Some((
+                        id,
+                        OverworldTile {
+                            claim,
+                            coords: pending.wide[&id],
+                        },
+                    )),
+                    PendingLocation::Interior => {
                         self.interior_tiles.insert(id, claim);
                         None
                     }
-                    None => {
+                    PendingLocation::Missing => {
                         self.missing_locations.insert(id, claim);
                         None
                     }
@@ -800,8 +1026,19 @@ impl ClaimLocationSubscriptions {
         }
     }
 
+    /// Called after the SDK poll dispatches all core table callbacks. If
+    /// either table was omitted, live edits cannot reconstruct the missing
+    /// snapshot. Release the join and wait for a reset on reconnect. An
+    /// explicitly empty pair of callbacks already produced a ready index.
     pub(crate) fn finish_initial(&self, region: Region) {
-        self.update(region, |state| state.initial_applied = true);
+        self.update(region, |state| {
+            if matches!(state.overworld, Overworld::Loading(_)) {
+                state.overworld = Overworld::Unavailable;
+                state.unmatched = VecDeque::new();
+                state.unmatched_locations = HashMap::new();
+            }
+            state.initial_applied = true;
+        });
     }
 
     pub(crate) fn set_map_buildings(
@@ -863,9 +1100,9 @@ impl ClaimLocationSubscriptions {
         let base = &index.base;
         let mut tiles = std::collections::HashSet::new();
         if let Some(slot) = base.claims.iter().position(|&id| id == claim) {
-            for i in 0..base.coords.len() {
+            for i in 0..base.ids.len() {
                 if base.claim_slots.at(i) == slot && !index.edits.contains_key(&base.ids.at(i)) {
-                    tiles.insert(unpack(base.coords[i]));
+                    tiles.insert(base.coords.at(i));
                 }
             }
         }
@@ -913,7 +1150,9 @@ impl ClaimLocationSubscriptions {
                 // the claim side of the join, with the last claim per ID.
                 pending.claims.reserve(rows.size_hint().0);
                 for row in rows {
-                    pending.claims.insert(row.entity_id, (row.claim_id, None));
+                    pending
+                        .claims
+                        .insert(row.entity_id, (row.claim_id, PendingLocation::Missing));
                 }
                 pending.join_locations();
                 state.claims_initial_received = true;
@@ -943,11 +1182,15 @@ impl ClaimLocationSubscriptions {
                 )
             });
             match &mut state.overworld {
+                Overworld::Unavailable => return,
                 Overworld::Loading(pending) if !state.claims_initial_received => {
                     pending.locations.append(&mut pending.edits);
-                    pending
-                        .locations
-                        .extend(rows.map(|(id, location)| (id, Some(location))));
+                    pending.locations.extend(rows.map(|(id, location)| {
+                        (
+                            id,
+                            PendingLocation::stage(&mut pending.wide, id, Some(location)),
+                        )
+                    }));
                 }
                 Overworld::Loading(pending) => {
                     // Only the most recent unmatched rows can still join a late
@@ -955,7 +1198,7 @@ impl ClaimLocationSubscriptions {
                     let mut recent = VecDeque::new();
                     for (id, location) in rows {
                         if let Some(entry) = pending.claims.get_mut(&id) {
-                            entry.1 = Some(location);
+                            entry.1 = PendingLocation::stage(&mut pending.wide, id, Some(location));
                         } else {
                             if recent.len() == MAX_UNMATCHED_LOCATIONS {
                                 recent.pop_front();
@@ -1209,8 +1452,9 @@ mod tests {
         assert_eq!(
             index
                 .base
-                .rows_by_id()
-                .map(|(id, _)| id)
+                .perm
+                .iter()
+                .map(|&i| index.base.ids.at(i as usize))
                 .collect::<Vec<_>>(),
             [low, high]
         );
@@ -1245,7 +1489,9 @@ mod tests {
         index.rebuild();
         assert!(matches!(index.base.claim_slots, ClaimSlots::Wide(_)));
         assert!(matches!(index.base.ids, EntityIds::Relative { .. }));
-        assert_eq!(index.bytes() - before, 2 * count as usize + 16 + 8);
+        // All claim slots widen. The new column and block need one more
+        // offset and one more reverse column entry.
+        assert_eq!(index.bytes() - before, 2 * count as usize + 14 + 8 + 4 + 2);
         for i in [0, count - 1, count] {
             assert_eq!(
                 index.lookup(tile(i).coords),
@@ -1263,7 +1509,7 @@ mod tests {
         index.rebuild();
         assert!(matches!(index.base.claim_slots, ClaimSlots::Narrow(_)));
         assert_eq!(index.get(count).unwrap().claim, u64::MAX);
-        assert_eq!(index.bytes(), before + 14);
+        assert_eq!(index.bytes(), before + 12 + 4 + 2);
     }
 
     #[test]
@@ -1291,7 +1537,6 @@ mod tests {
             for claims_first in [true, false] {
                 let index = ClaimLocationSubscriptions::default();
                 index.reset(1);
-                index.finish_initial(1);
                 if claims_first {
                     index.claims_initial(1, &claims);
                     index.locations_initial(1, &locations);
@@ -1299,6 +1544,7 @@ mod tests {
                     index.locations_initial(1, &locations);
                     index.claims_initial(1, &claims);
                 }
+                index.finish_initial(1);
                 index.claim(1, first, Some(7));
                 assert_eq!(index.lookup(1, 1, 1000, 0), ClaimAtLocation::Unknown);
                 index.location(1, u64::MAX, Some((1, 2, 0)));
@@ -1327,7 +1573,6 @@ mod tests {
         use game_module::module_bindings::{ClaimTileState, LocationState};
         let index = ClaimLocationSubscriptions::default();
         index.reset(1);
-        index.finish_initial(1); // SDK invokes on_applied before initial row callbacks.
         assert_eq!(index.lookup(1, 1, 1000, 2000), ClaimAtLocation::Unknown);
         let locations = [LocationState {
             entity_id: 42,
@@ -1345,6 +1590,8 @@ mod tests {
                 claim_id: 99,
             }],
         );
+        assert_eq!(index.lookup(1, 1, 1000, 2000), ClaimAtLocation::Unknown);
+        index.finish_initial(1);
         assert_eq!(index.lookup(1, 1, 1000, 2000), ClaimAtLocation::Claim(99));
         index.claim(1, 43, Some(100));
         assert_eq!(index.lookup(1, 1, 1000, 2000), ClaimAtLocation::Unknown);
@@ -1357,12 +1604,100 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_snapshot_discards_the_join_and_waits_for_reconnect() {
+        use game_module::module_bindings::{ClaimTileState, LocationState};
+        let claims = [ClaimTileState {
+            entity_id: 1,
+            claim_id: 99,
+        }];
+        let locations = [LocationState {
+            entity_id: 1,
+            chunk_index: 0,
+            dimension: 1,
+            x: 1,
+            z: 2,
+        }];
+        for claims_only in [true, false] {
+            let index = ClaimLocationSubscriptions::default();
+            index.reset(1);
+            if claims_only {
+                index.claims_initial(1, &claims);
+                index.location(1, 2, Some((1, 5, 6)));
+            } else {
+                index.locations_initial(1, &locations);
+            }
+            index.finish_initial(1);
+            for id in 1..=5000 {
+                index.claim(1, id, Some(99));
+                index.location(1, id, Some((1, 1, 2)));
+            }
+            index.update(1, |state| {
+                assert!(matches!(state.overworld, Overworld::Unavailable));
+                assert_eq!(state.unmatched.capacity(), 0);
+                assert_eq!(state.unmatched_locations.capacity(), 0);
+            });
+            assert_eq!(index.lookup(1, 1, 1000, 2000), ClaimAtLocation::Unknown);
+            assert_eq!(index.planner_tiles(1, 99), None);
+            index.reset(1);
+            index.claims_initial(1, &claims);
+            index.locations_initial(1, &locations);
+            index.finish_initial(1);
+            assert_eq!(index.lookup(1, 1, 1000, 2000), ClaimAtLocation::Claim(99));
+        }
+    }
+
+    #[test]
+    fn pending_locations_preserve_extreme_coordinates_and_last_update() {
+        use game_module::module_bindings::{ClaimTileState, LocationState};
+
+        assert_eq!(std::mem::size_of::<(u64, PendingLocation)>(), 16);
+        assert_eq!(std::mem::size_of::<(u64, u64, PendingLocation)>(), 24);
+        for claims_first in [true, false] {
+            let index = ClaimLocationSubscriptions::default();
+            index.reset(1);
+            let claims = [1, 2, 3].map(|entity_id| ClaimTileState {
+                entity_id,
+                claim_id: 7,
+            });
+            let locations = [
+                (1, i32::MIN),
+                (2, i32::MAX),
+                (3, 0),
+                (1, i32::MAX),
+                (2, i16::MIN.into()),
+                (3, i16::MAX.into()),
+            ]
+            .map(|(entity_id, x)| LocationState {
+                entity_id,
+                chunk_index: 0,
+                dimension: 1,
+                x,
+                z: x,
+            });
+            if claims_first {
+                index.claims_initial(1, &claims);
+                index.locations_initial(1, &locations);
+            } else {
+                index.locations_initial(1, &locations);
+                index.claims_initial(1, &claims);
+            }
+            index.update(1, |region| {
+                let Overworld::Ready(tiles) = &region.overworld else {
+                    panic!("join incomplete")
+                };
+                for (id, x) in [(1, i32::MAX), (2, i16::MIN.into()), (3, i16::MAX.into())] {
+                    assert_eq!(tiles.get(id).unwrap().coords, (x, x));
+                }
+            });
+        }
+    }
+
+    #[test]
     fn releases_unrelated_initial_locations_after_the_join() {
         use game_module::module_bindings::{ClaimTileState, LocationState};
 
         let index = ClaimLocationSubscriptions::default();
         index.reset(1);
-        index.finish_initial(1);
         let locations: Vec<_> = (0..128)
             .map(|id| LocationState {
                 entity_id: id,
@@ -1381,6 +1716,7 @@ mod tests {
                 claim_id: 99,
             }],
         );
+        index.finish_initial(1);
         assert_eq!(index.lookup(1, 1, 1000, 0), ClaimAtLocation::Claim(99));
         assert_eq!(index.lookup(1, 1, 2000, 0), ClaimAtLocation::Unclaimed);
         let regions = index.regions.read();
@@ -1389,7 +1725,7 @@ mod tests {
             panic!("the initial join should build the sorted index");
         };
         assert_eq!(overworld.rows(), 1);
-        assert_eq!(unpack(overworld.base.coords[0]), (1, 0));
+        assert_eq!(overworld.base.coords.at(0), (1, 0));
         assert_eq!(region.unmatched_locations.capacity(), 0);
         assert_eq!(region.missing_locations.capacity(), 0);
     }
@@ -1417,7 +1753,6 @@ mod tests {
         for claims_first in [true, false] {
             let index = ClaimLocationSubscriptions::default();
             index.reset(1);
-            index.finish_initial(1);
             if claims_first {
                 index.claims_initial(1, &claims);
                 index.locations_initial(1, &locations);
@@ -1425,6 +1760,7 @@ mod tests {
                 index.locations_initial(1, &locations);
                 index.claims_initial(1, &claims);
             }
+            index.finish_initial(1);
             assert_eq!(index.lookup(1, 1, 4000, 0), ClaimAtLocation::Unknown);
             assert_eq!(index.lookup(1, 1, 5000, 0), ClaimAtLocation::Unclaimed);
             index.claim(1, 1, None);
@@ -1507,7 +1843,6 @@ mod tests {
         for claims_first in [true, false] {
             let index = ClaimLocationSubscriptions::default();
             index.reset(1);
-            index.finish_initial(1);
             let claims = [ClaimTileState {
                 entity_id: 2,
                 claim_id: 8,
@@ -1532,6 +1867,7 @@ mod tests {
                 index.location(1, 3, Some((1, 1, -2)));
                 index.claims_initial(1, &claims);
             }
+            index.finish_initial(1);
             assert_eq!(index.lookup(1, 1, 1000, -2000), ClaimAtLocation::Claim(17));
             let (x, claim) = if claims_first { (-2, 9) } else { (-3, 8) };
             assert_eq!(
@@ -1677,6 +2013,86 @@ mod tests {
     }
 
     #[test]
+    fn reverse_lookups_cover_exact_and_partial_blocks_and_empty_columns() {
+        for count in [63, 64, 65, 128, 129] {
+            let rows: Vec<_> = (0..count)
+                .map(|i| {
+                    // The ID and coordinate blocks have different boundaries.
+                    let id = (count - i) as u64 * 2;
+                    let x = [-5, -4, 1, 2, 5][i % 5];
+                    let tile = OverworldTile {
+                        coords: (x, i as i32),
+                        claim: id + 1,
+                    };
+                    (id, tile)
+                })
+                .collect();
+            let mut index = SortedOverworld::from_tiles(rows.iter().copied());
+            assert!(matches!(index.base.coords, Coordinates::Columns { .. }));
+            assert_eq!(index.base.block_max_ids.len(), count / LOOKUP_BLOCK);
+            for _ in 0..2 {
+                for &(id, tile) in &rows {
+                    assert!(index.get(id) == Some(tile));
+                    assert!(index.get(id + 1).is_none());
+                }
+                index.rebuild();
+            }
+        }
+    }
+
+    #[test]
+    fn dense_columns_preserve_gaps_overlaps_and_edits_across_rebuilds() {
+        let tile = |x, z, claim| OverworldTile {
+            coords: (x, z),
+            claim,
+        };
+        let mut rows = vec![
+            (1, tile(-2, -1, 1)),
+            (2, tile(-2, -1, 2)),
+            (3, tile(0, -1, 3)),
+            (4, tile(0, -1, 3)),
+            (5, tile(1, -32768, 4)),
+            (6, tile(1, 32767, 5)),
+        ];
+        rows.extend((7..=5000).map(|id| (id, tile(2, id as i32, 6))));
+        let mut index = SortedOverworld::from_tiles(rows.into_iter());
+        assert!(matches!(index.base.coords, Coordinates::Columns { .. }));
+        let bounds = Bounds {
+            min_x: -3,
+            max_x: 1,
+            min_z: -1,
+            max_z: 0,
+        };
+        for _ in 0..2 {
+            assert_eq!(index.lookup((-2, -1)), ClaimAtLocation::Unknown);
+            assert_eq!(index.lookup((0, -1)), ClaimAtLocation::Claim(3));
+            for x in [-3, -1, 1, 3] {
+                assert_eq!(index.lookup((x, -1)), ClaimAtLocation::Unclaimed);
+            }
+        }
+        let mut map = HashMap::new();
+        index.map_tiles(bounds, &mut map);
+        assert_eq!(map, HashMap::from([((-2, -1), None), ((0, -1), Some(3))]));
+        index.replace(1, index.get(1), Some(tile(-3, 0, 7)));
+        index.replace(2, index.get(2), None);
+        index.replace(3, index.get(3), Some(tile(0, -1, 8)));
+        index.replace(5, index.get(5), Some(tile(i32::MAX, 1, 5)));
+        index.replace(5000, index.get(5000), Some(tile(3, -1, 9)));
+        for _ in 0..2 {
+            map.clear();
+            index.map_tiles(bounds, &mut map);
+            assert_eq!(map, HashMap::from([((-3, 0), Some(7)), ((0, -1), None)]));
+            assert_eq!(index.lookup((1, -32768)), ClaimAtLocation::Unclaimed);
+            assert_eq!(index.lookup((1, 32767)), ClaimAtLocation::Claim(5));
+            assert_eq!(index.lookup((i32::MAX, 1)), ClaimAtLocation::Claim(5));
+            assert_eq!(index.lookup((3, -1)), ClaimAtLocation::Claim(9));
+            assert_eq!(index.get(4).unwrap().coords, (0, -1));
+            index.rebuild();
+        }
+        assert_eq!(index.rows(), 4999);
+    }
+
+    #[test]
     fn large_base_hints_follow_edits_overlaps_and_rebuilds() {
         let mut index = SortedOverworld::new(
             (0..5000)
@@ -1735,10 +2151,7 @@ mod tests {
         }
         assert!(index.edits.is_empty() && index.dirty_coords.is_empty());
         assert_eq!(index.rows(), 1);
-        assert_eq!(
-            unpack(index.base.coords[0]),
-            (MAX_DIRTY_COORDS as i32 - 1, 0)
-        );
+        assert_eq!(index.base.coords.at(0), (MAX_DIRTY_COORDS as i32 - 1, 0));
     }
 
     #[test]
@@ -1758,7 +2171,7 @@ mod tests {
             index.replace(id, previous, None);
         }
         assert!(index.edits.is_empty() && index.dirty_coords.is_empty());
-        assert!(index.base.coords.is_empty() && index.base.ids.bytes() == 0);
+        assert!(index.base.coords.bytes() == 0 && index.base.ids.bytes() == 0);
         assert_eq!(index.lookup((0, i32::MIN)), ClaimAtLocation::Unclaimed);
     }
 

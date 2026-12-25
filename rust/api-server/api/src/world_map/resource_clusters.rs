@@ -1,11 +1,11 @@
-use super::resource_sync::Changes;
+use super::resource_sync::Entry;
 use super::resource_updates::Change;
 use entity::shared::Region;
 use sea_orm::{
-    ConnectionTrait, DatabaseTransaction, DbBackend, FromQueryResult, Statement,
+    ConnectionTrait, DatabaseTransaction, DbBackend, Statement,
     sqlx::{self, PgConnection},
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 pub(super) const BASE: i32 = 48;
 pub(super) const MAX_LEVEL: i32 = 8;
@@ -18,7 +18,7 @@ pub(super) struct Delta {
     z: i64,
 }
 
-type Deltas = HashMap<Bin, Delta>;
+pub(super) type Deltas = HashMap<Bin, Delta>;
 
 pub(super) async fn rebuild(txn: &mut PgConnection, region: Region) -> sqlx::Result<()> {
     sqlx::query("DELETE FROM atlas_resource_cluster WHERE region = $1")
@@ -47,42 +47,21 @@ pub(super) async fn rebuild(txn: &mut PgConnection, region: Region) -> sqlx::Res
     Ok(())
 }
 
-#[derive(FromQueryResult)]
-struct Entry {
-    entity_id: i64,
-    resource_id: Option<i32>,
-    x: Option<i32>,
-    z: Option<i32>,
-}
-
-fn sample(resource: Option<i32>, position: Option<(i32, i32)>) -> Option<(Bin, i64, i64)> {
-    let (x, z) = position?;
+fn sample(entry: Entry) -> Option<(Bin, i64, i64)> {
+    let (x, z) = (entry.x?, entry.z?);
     // Store double X to retain the staggered hex rows with integer sums.
     (x >= 0 && z >= 0).then_some((
-        (resource?, x / BASE, z / BASE),
+        (entry.resource_id?, x / BASE, z / BASE),
         i64::from(x) * 2 + i64::from(z & 1),
         i64::from(z),
     ))
 }
 
-fn apply_changes(
-    entry: Entry,
-    changes: &Changes,
-    deltas: &mut Deltas,
-) -> [Option<(Bin, i64, i64)>; 2] {
-    let id = entry.entity_id as u64;
-    let old_position = entry.x.zip(entry.z);
-    let old = sample(entry.resource_id, old_position);
-    let new = sample(
-        changes
-            .resources
-            .get(&id)
-            .copied()
-            .unwrap_or(entry.resource_id),
-        changes.locations.get(&id).copied().unwrap_or(old_position),
-    );
+pub(super) fn apply_change(old: Entry, new: Entry, deltas: &mut Deltas, notice: &mut Change) {
+    let old = sample(old);
+    let new = sample(new);
     if old == new {
-        return [None, None];
+        return;
     }
     if let Some((bin, x2, z)) = old {
         let delta = deltas.entry(bin).or_default();
@@ -96,60 +75,9 @@ fn apply_changes(
         delta.x2 += x2;
         delta.z += z;
     }
-    [old, new]
-}
-
-// Read just the changed rows before the projection writes. The same transaction
-// commits both node records and their related overview counts.
-pub(super) async fn deltas(
-    txn: &DatabaseTransaction,
-    region: Region,
-    changes: &Changes,
-) -> Result<(Deltas, Change), sea_orm::DbErr> {
-    let ids: Vec<i64> = changes
-        .resources
-        .keys()
-        .chain(changes.locations.keys())
-        .copied()
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .map(|id| id as i64)
-        .collect();
-    let mut deltas = Deltas::new();
-    let mut notice = Change::new(region);
-    let mut update = |entry| {
-        for ((resource, _, _), x2, z) in apply_changes(entry, changes, &mut deltas)
-            .into_iter()
-            .flatten()
-        {
-            notice.add_point(resource, (x2 / 2) as i32, z as i32);
-        }
-    };
-    for batch in ids.chunks(BATCH) {
-        let rows = Entry::find_by_statement(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "SELECT entity_id, resource_id, x, z FROM atlas_resource_entry
-             WHERE region = $1 AND entity_id = ANY($2::bigint[])",
-            [region.into(), batch.to_vec().into()],
-        ))
-        .all(txn)
-        .await?;
-        let mut unseen: HashSet<_> = batch.iter().copied().collect();
-        for entry in rows {
-            unseen.remove(&entry.entity_id);
-            update(entry);
-        }
-        for entity_id in unseen {
-            update(Entry {
-                entity_id,
-                resource_id: None,
-                x: None,
-                z: None,
-            });
-        }
+    for ((resource, _, _), x2, z) in [old, new].into_iter().flatten() {
+        notice.add_point(resource, (x2 / 2) as i32, z as i32);
     }
-    deltas.retain(|_, delta| delta.count != 0 || delta.x2 != 0 || delta.z != 0);
-    Ok((deltas, notice))
 }
 
 // Both live batches and snapshots supply signed base-bucket contributions.
@@ -202,8 +130,9 @@ pub(super) async fn apply_snapshot_diff(
 pub(super) async fn write(
     txn: &DatabaseTransaction,
     region: Region,
-    deltas: Deltas,
+    mut deltas: Deltas,
 ) -> Result<(), sea_orm::DbErr> {
+    deltas.retain(|_, delta| *delta != Delta::default());
     if deltas.is_empty() {
         return Ok(());
     }
@@ -257,27 +186,20 @@ mod tests {
 
     #[test]
     fn deltas_track_moves_type_changes_and_depletion() {
-        let mut changes = Changes::default();
-        changes.locations.insert(1, Some((48, 96)));
-        changes.resources.insert(2, None);
-        changes.resources.insert(3, Some(6));
-        changes.locations.insert(3, Some((1, 1)));
+        let entry = |resource, x, z| Entry {
+            resource_id: Some(resource),
+            x: Some(x),
+            z: Some(z),
+            ..Entry::default()
+        };
+        let mut notice = Change::new(7);
         let mut result = Deltas::new();
-        for (entity_id, resource_id, x, z) in [
-            (1, Some(7), Some(47), Some(96)),
-            (2, Some(8), Some(96), Some(0)),
-            (3, None, None, None),
+        for (old, new) in [
+            (entry(7, 47, 96), entry(7, 48, 96)),
+            (entry(8, 96, 0), Entry::default()),
+            (Entry::default(), entry(6, 1, 1)),
         ] {
-            apply_changes(
-                Entry {
-                    entity_id,
-                    resource_id,
-                    x,
-                    z,
-                },
-                &changes,
-                &mut result,
-            );
+            apply_change(old, new, &mut result, &mut notice);
         }
         assert_eq!(
             result,

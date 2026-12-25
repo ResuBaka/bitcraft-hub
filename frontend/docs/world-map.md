@@ -16,7 +16,15 @@ popover with the claim name, member and tile counts, and a link to its page. Mar
 the API on demand and do not require rebuilding terrain tiles.
 Badges shrink as you zoom out without moving off their flags. Higher tiers
 stay visible first when badges overlap. Resource counts, claim tiers, services,
-and building labels share space, in that priority order.
+and building labels share space, in that priority order. At wide zoom, the
+atlas picks the highest-priority visible flag in each small area before
+laying out badges. Zoom in to separate nearby flags.
+
+Use **Layers → Search all layers** to toggle a layer, claim detail, tier,
+building group, resource, or display option. Combine words such as `T3 tree`
+or `regional bank`. Checking a filter also turns on its layer with the saved
+filters. Press Enter to toggle the first result, or use the arrow keys to
+choose another. Escape clears the search, then closes the menu.
 
 The browser saves the map position, zoom, visible layers, filters, and selected
 region or claim. Right-click the map to copy a link centered on the clicked
@@ -39,8 +47,16 @@ BitCraft's slower walk speed. Terrain and detours can add time.
 
 On HTTPS or localhost, recent paving, claim-detail, and resource responses
 are cached in the browser. Revisiting the same view can show the saved overlay
-while the API refreshes it. Terrain uses the normal tile cache, and online
-player positions are never saved.
+while the API refreshes it. Unchanged resource results reuse their existing
+markers. In dense towns the atlas batches building labels by group and tier,
+and reuses rendered paving during movement. When movement stops it draws
+the exact paving paths at the final zoom. Terrain uses the normal tile cache,
+and online player positions are never saved.
+
+Each API instance caches one snapshot of claim markers for up to five seconds.
+Simultaneous requests share the same refresh. The API applies region filters
+and any shared claim selection to each response, and includes the snapshot's
+age in the 30-second HTTP cache lifetime. Claim rosters are fetched separately.
 
 Use **Settings → Region data** to choose which regions load overlays and live
 player data. Terrain and region labels stay visible. The nine main regions and
@@ -69,6 +85,16 @@ the highest positive level in the building's game description
 (`T5`, for example); unlevelled buildings have no tier label. Its flyout can
 toggle crafting, refining, trading, housing, storage, and other buildings.
 These filters are shareable and do not change the Claims layer's service options.
+
+The API reads the indexed PostgreSQL `atlas_building` table. Migration
+`m20261223_000001_atlas_building` backfills overworld buildings, replaces the
+old location index, and installs statement triggers on `building_state` and
+`location_state`. During the backfill, writes to both tables wait. The triggers
+keep the map in sync in the same transaction as each source change, including
+bulk imports and deletes. Use PostgreSQL's default `READ COMMITTED` isolation
+for source writes. Changes at `REPEATABLE READ` or `SERIALIZABLE` are rejected
+because a concurrent import could otherwise leave a building missing from the
+map. Read-only queries can still use those isolation levels.
 
 Enable **Online players** to see teal dots for signed-in characters in the
 Overworld. The live WebSocket runs while this layer is enabled or you are tracking
@@ -110,6 +136,13 @@ served from `NUXT_PUBLIC_ICON_DOMAIN`, like the rest of the site. A colored
 dot is used if a sprite is unavailable. Dense views
 show up to 3,000 nodes, nearest the center first, with a hint in the legend.
 Zoom in to fetch a smaller area. Your selection is saved locally and included in copied map links.
+
+The resource overlay requests the latest visible area when it leaves the
+cached bounds. During continuous movement it spaces requests at least 160 ms
+apart. A filter change or the end of a pan can bring the next request forward
+by up to 80 ms. Only one request runs at a time. Slow responses increase the
+interval, and truncated or partially synced views keep a 250 ms interval.
+
 With resources selected, the map listens for WebSocket notifications in enabled
 regions. A change that matches the displayed resource types and area refreshes
 the current nodes or clusters over HTTP, even while the map is still. The
@@ -130,10 +163,12 @@ lines** to show straight lines or terrain routes to one result or all results.
 Nodes without a terrain route show a labeled straight-line walking estimate.
 
 With API live updates enabled, a dedicated SpacetimeDB subscription for each
-configured region syncs Overworld resources and their locations. Initial
-snapshots are loaded one region at a time, then changes are written to
-PostgreSQL in short batches. The last saved data stays available during
-reconnects. This does not use SpacetimeDB's HTTP SQL endpoint. On read-only API
+configured region syncs Overworld resources and their locations. After copying
+one region's snapshot into PostgreSQL, the server can receive the next region
+while the previous transaction finishes. Only one snapshot transaction runs
+at a time. Live changes can queue during that wait and are written in short
+batches after their region's commit. The last saved data stays available
+during reconnects. This does not use SpacetimeDB's HTTP SQL endpoint. On read-only API
 replicas that share PostgreSQL, set `[world_map].resource_sync_enabled = false`
 to avoid opening duplicate subscriptions.
 

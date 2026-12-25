@@ -1,23 +1,30 @@
 //! Volatile player stat snapshots populated from regional game subscriptions.
 use entity::shared::Region;
 use game_module::module_bindings::{
-    ActiveBuff, ActiveBuffState, BuffDesc, BuffTypeDesc, CharacterStatType, CharacterStatsState,
-    FoodDesc, HealthState, SkillType, StaminaState, ToolDesc, ToolTypeDesc,
+    ActiveBuff, ActiveBuffState, BuffDesc, BuffTypeDesc, CharacterStatType, FoodDesc, SkillType,
+    ToolDesc, ToolTypeDesc,
 };
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
 use ts_rs::TS;
 
 #[derive(Default)]
+struct Vitals {
+    health: Option<f32>,
+    stamina: Option<f32>,
+}
+
+#[derive(Default)]
 struct RegionStats {
     ready: bool,
-    health: HashMap<u64, HealthState>,
-    stamina: HashMap<u64, StaminaState>,
+    vitals: foldhash::HashMap<u64, Vitals>,
     buffs: HashMap<u64, Box<[ActiveBuff]>>,
     // Keep known-empty rows distinct from rows we haven't received.
     empty_buffs: HashSet<u64>,
-    character_stats: HashMap<u64, (u32, Vec<f32>)>,
+    character_ready: bool,
+    character_stats: foldhash::HashMap<u64, (u32, Box<[f32]>)>,
 }
 
 #[derive(Default)]
@@ -62,6 +69,32 @@ pub(crate) struct CharacterStatsDelta {
 pub(crate) enum CharacterStatsChange {
     Reset,
     Delta(CharacterStatsDelta),
+}
+
+fn changed_stats(old: &[f32], new: &[f32]) -> Vec<(u32, Option<f32>)> {
+    debug_assert_eq!(old.len(), new.len());
+    let mut changes = Vec::new();
+    let mut compare = |base: usize, a: &[f32], b: &[f32]| {
+        for (i, (&a, &b)) in a.iter().zip(b).enumerate() {
+            let a = a.is_finite().then_some(a);
+            let b = b.is_finite().then_some(b);
+            if a != b {
+                changes.push(((base + i) as u32, b));
+            }
+        }
+    };
+    // Equal bits can skip all eight conversions. A differing block still
+    // needs wire semantics: both signs of zero compare equal, and every
+    // non-finite value is represented by null.
+    let (a, a_tail) = old.as_chunks::<8>();
+    let (b, b_tail) = new.as_chunks::<8>();
+    for (i, (a, b)) in a.iter().zip(b).enumerate() {
+        if a.map(f32::to_bits) != b.map(f32::to_bits) {
+            compare(i * 8, a, b);
+        }
+    }
+    compare(a.len() * 8, a_tail, b_tail);
+    changes
 }
 
 #[derive(Default)]
@@ -164,29 +197,35 @@ impl PlayerStats {
         self.regions.write().insert(region, RegionStats::default());
     }
     pub fn invalidate(&self, region: Region) {
-        self.regions.write().remove(&region);
+        // Character details have a separate subscription and can remain live.
+        if let Some(state) = self.regions.write().get_mut(&region) {
+            state.ready = false;
+            state.vitals.clear();
+            state.buffs.clear();
+            state.empty_buffs.clear();
+        }
     }
     pub fn ready(&self, region: Region) {
         if let Some(state) = self.regions.write().get_mut(&region) {
             state.ready = true;
         }
     }
-    pub fn health(&self, region: Region, id: u64, row: Option<HealthState>) {
-        if let Some(state) = self.regions.write().get_mut(&region) {
-            if let Some(row) = row {
-                state.health.insert(id, row);
-            } else {
-                state.health.remove(&id);
-            }
-        }
+    pub fn health(&self, region: Region, id: u64, value: Option<f32>) {
+        self.update_vitals(region, id, |v| v.health = value);
     }
-    pub fn stamina(&self, region: Region, id: u64, row: Option<StaminaState>) {
-        if let Some(state) = self.regions.write().get_mut(&region) {
-            if let Some(row) = row {
-                state.stamina.insert(id, row);
-            } else {
-                state.stamina.remove(&id);
-            }
+    pub fn stamina(&self, region: Region, id: u64, value: Option<f32>) {
+        self.update_vitals(region, id, |v| v.stamina = value);
+    }
+    fn update_vitals(&self, region: Region, id: u64, update: impl FnOnce(&mut Vitals)) {
+        let mut regions = self.regions.write();
+        let Some(state) = regions.get_mut(&region) else {
+            return;
+        };
+        let vitals = state.vitals.entry(id).or_default();
+        update(vitals);
+        // The subscriptions can arrive and disappear independently.
+        if vitals.health.is_none() && vitals.stamina.is_none() {
+            state.vitals.remove(&id);
         }
     }
     pub fn buffs(&self, region: Region, id: u64, row: Option<&ActiveBuffState>) {
@@ -217,49 +256,49 @@ impl PlayerStats {
         &self,
         region: Region,
         id: u64,
-        row: Option<CharacterStatsState>,
+        values: Cow<'_, [f32]>,
     ) -> Option<CharacterStatsChange> {
         let mut regions = self.regions.write();
         let rows = &mut regions.get_mut(&region)?.character_stats;
-        let Some(row) = row.filter(|row| !row.values.is_empty()) else {
+        if values.is_empty() {
             return rows.remove(&id).map(|_| CharacterStatsChange::Reset);
-        };
+        }
         let next_revision = || {
             self.character_revision
                 .fetch_add(1, Ordering::Relaxed)
                 .wrapping_add(1)
         };
-        if let Some((base_revision, previous)) = rows.get_mut(&id) {
-            if previous.len() == row.values.len() {
-                let changes: Vec<_> = previous
-                    .iter()
-                    .zip(&row.values)
-                    .enumerate()
-                    .filter_map(|(index, (&old, &new))| {
-                        let old = old.is_finite().then_some(old);
-                        let new = new.is_finite().then_some(new);
-                        (old != new).then_some((index as u32, new))
-                    })
-                    .collect();
-                if changes.is_empty() {
-                    return None;
-                }
-                let revision = next_revision();
-                let delta = CharacterStatsDelta {
-                    base_revision: *base_revision,
-                    revision,
-                    changes,
-                };
-                *base_revision = revision;
-                *previous = row.values;
-                return Some(CharacterStatsChange::Delta(delta));
+        if let Some((base_revision, previous)) = rows.get_mut(&id)
+            && previous.len() == values.len()
+        {
+            let changes = changed_stats(previous, &values);
+            if changes.is_empty() {
+                return None;
             }
+            let revision = next_revision();
+            let delta = CharacterStatsDelta {
+                base_revision: *base_revision,
+                revision,
+                changes,
+            };
+            *base_revision = revision;
+            previous.copy_from_slice(&values);
+            return Some(CharacterStatsChange::Delta(delta));
         }
-        rows.insert(id, (next_revision(), row.values));
+        rows.insert(
+            id,
+            (next_revision(), values.into_owned().into_boxed_slice()),
+        );
         Some(CharacterStatsChange::Reset)
+    }
+    pub fn character_ready(&self, region: Region) {
+        if let Some(state) = self.regions.write().get_mut(&region) {
+            state.character_ready = true;
+        }
     }
     pub fn clear_character_stats(&self, region: Region) {
         if let Some(state) = self.regions.write().get_mut(&region) {
+            state.character_ready = false;
             state.character_stats.clear();
         }
     }
@@ -316,6 +355,7 @@ impl PlayerStats {
         // data from valid zeroes (e.g. armor or crit chance).
         let row = regions
             .get(&region)
+            .filter(|state| state.character_ready)
             .and_then(|state| state.character_stats.get(&id));
         let values = row.map(|(_, values)| {
             values
@@ -386,10 +426,12 @@ impl PlayerStats {
         let types = self.buff_types.read();
         let food = self.food_buffs.read();
         let state = regions.get(&region).filter(|state| state.ready);
+        let vitals = state.and_then(|state| state.vitals.get(&id));
+        let character = state
+            .filter(|state| state.character_ready)
+            .and_then(|state| state.character_stats.get(&id));
         let maximum = |stat: CharacterStatType| {
-            state?
-                .character_stats
-                .get(&id)?
+            character?
                 .1
                 .get(stat as usize)
                 .copied()
@@ -406,12 +448,8 @@ impl PlayerStats {
         StatsSnapshot {
             player_id: id.to_string(),
             available: state.is_some(),
-            health: state
-                .and_then(|state| state.health.get(&id))
-                .map(|row| row.health),
-            stamina: state
-                .and_then(|state| state.stamina.get(&id))
-                .map(|row| row.stamina),
+            health: vitals.and_then(|v| v.health),
+            stamina: vitals.and_then(|v| v.stamina),
             max_health: maximum(CharacterStatType::MaxHealth),
             max_stamina: maximum(CharacterStatType::MaxStamina),
             buffs: buffs.map(|buffs| {
@@ -435,16 +473,11 @@ impl PlayerStats {
                         };
                         Some(BuffSnapshot {
                             buff_id: buff.buff_id,
-                            name: descriptions
-                                .get(&buff.buff_id)
+                            name: desc
                                 .and_then(|desc| types.get(&desc.buff_type_id))
                                 .map(|kind| kind.name.clone()),
-                            description: descriptions
-                                .get(&buff.buff_id)
-                                .map(|desc| desc.description.clone()),
-                            icon_asset_name: descriptions
-                                .get(&buff.buff_id)
-                                .map(|desc| desc.icon_asset_name.clone()),
+                            description: desc.map(|desc| desc.description.clone()),
+                            icon_asset_name: desc.map(|desc| desc.icon_asset_name.clone()),
                             duration: buff.buff_duration,
                             start_timestamp: buff.buff_start_timestamp.value,
                             values: buff.values.clone(),
@@ -503,23 +536,17 @@ mod tests {
         let stats = PlayerStats::default();
         let region: Region = 1;
         stats.reset(region);
-        stats.health(
-            region,
-            42,
-            Some(HealthState {
-                entity_id: 42,
-                last_health_decrease_timestamp:
-                    spacetimedb_sdk::Timestamp::from_micros_since_unix_epoch(0),
-                health: 75.0,
-                died_timestamp: 0,
-            }),
-        );
+        stats.health(region, 42, Some(75.0));
+        stats.stamina(region, 42, Some(0.0));
         assert_eq!(stats.snapshot_at(region, 42, true, 1000).health, None);
         stats.ready(region);
         assert_eq!(stats.snapshot_at(region, 42, true, 1000).health, Some(75.0));
         assert_eq!(stats.snapshot_at(2, 42, true, 1000).health, None);
         stats.health(region, 42, None);
         assert_eq!(stats.snapshot_at(region, 42, true, 1000).health, None);
+        assert_eq!(stats.snapshot_at(region, 42, true, 1000).stamina, Some(0.0));
+        stats.stamina(region, 42, None);
+        assert!(stats.regions.read()[&region].vitals.is_empty());
     }
 
     #[test]
@@ -643,25 +670,13 @@ mod tests {
         let stats = PlayerStats::default();
         stats.reset(1);
         stats.ready(1);
-        stats.character_stats(
-            1,
-            42,
-            Some(CharacterStatsState {
-                entity_id: 42,
-                values: vec![200.0, 150.0],
-            }),
-        );
+        stats.character_stats(1, 42, vec![200.0, 150.0].into());
+        assert_eq!(stats.snapshot_at(1, 42, true, 1000).max_health, None);
+        stats.character_ready(1);
         let snapshot = stats.snapshot_at(1, 42, true, 1000);
         assert_eq!(snapshot.max_health, Some(200.0));
         assert_eq!(snapshot.max_stamina, Some(150.0));
-        stats.character_stats(
-            1,
-            42,
-            Some(CharacterStatsState {
-                entity_id: 42,
-                values: vec![0.0],
-            }),
-        );
+        stats.character_stats(1, 42, vec![0.0].into());
         let snapshot = stats.snapshot_at(1, 42, true, 1000);
         assert_eq!(snapshot.max_health, None);
         assert_eq!(snapshot.max_stamina, None);
@@ -673,14 +688,10 @@ mod tests {
     fn character_details_preserve_stat_indices_and_real_zeroes() {
         let stats = PlayerStats::default();
         stats.reset(2);
-        stats.character_stats(
-            2,
-            42,
-            Some(CharacterStatsState {
-                entity_id: 42,
-                values: vec![150.0, f32::NAN, 0.0],
-            }),
-        );
+        stats.character_stats(2, 42, vec![150.0, f32::NAN, 0.0].into());
+        assert!(stats.character_snapshot(2, 42).values.is_none());
+        stats.character_ready(2);
+        stats.invalidate(2);
         let snapshot = stats.character_snapshot(2, 42);
         assert_eq!(snapshot.player_id, "42");
         assert_eq!(snapshot.values.unwrap(), [Some(150.0), None, Some(0.0)]);
@@ -693,20 +704,12 @@ mod tests {
     fn character_updates_only_send_changed_slots_and_reset_if_shape_changes() {
         let stats = PlayerStats::default();
         stats.reset(1);
-        let update = |values| {
-            stats.character_stats(
-                1,
-                42,
-                Some(CharacterStatsState {
-                    entity_id: 42,
-                    values,
-                }),
-            )
-        };
+        let update = |values: Vec<f32>| stats.character_stats(1, 42, values.into());
         assert!(matches!(
             update(vec![100.0, 0.0, f32::NAN]),
             Some(CharacterStatsChange::Reset)
         ));
+        stats.character_ready(1);
         let base = stats.character_snapshot(1, 42).revision.unwrap();
         assert!(update(vec![100.0, 0.0, f32::INFINITY]).is_none());
         let Some(CharacterStatsChange::Delta(delta)) = update(vec![100.0, 4.0, 0.0]) else {
@@ -723,9 +726,39 @@ mod tests {
             Some(CharacterStatsChange::Reset)
         ));
         assert!(matches!(
-            stats.character_stats(1, 42, None),
+            stats.character_stats(1, 42, Cow::Borrowed(&[])),
             Some(CharacterStatsChange::Reset)
         ));
+    }
+
+    #[test]
+    fn block_comparison_matches_wire_values_and_keeps_delta_order() {
+        let values = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        for len in 0..=65 {
+            let old: Vec<_> = values.into_iter().cycle().take(len).collect();
+            for shift in 0..values.len() {
+                let new: Vec<_> = values.into_iter().cycle().skip(shift).take(len).collect();
+                let expected: Vec<_> = old
+                    .iter()
+                    .zip(&new)
+                    .enumerate()
+                    .filter_map(|(i, (&a, &b))| {
+                        let a = a.is_finite().then_some(a);
+                        let b = b.is_finite().then_some(b);
+                        (a != b).then_some((i as u32, b))
+                    })
+                    .collect();
+                assert_eq!(changed_stats(&old, &new), expected);
+            }
+        }
     }
 
     #[test]

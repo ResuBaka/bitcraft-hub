@@ -8,31 +8,39 @@ export type MarketFamily = {
   variants: ItemOption[];
 };
 
-export function marketCatalog(itemsGrouped: Record<string, ItemOption[]>) {
+export function marketGroups(itemsGrouped: Record<string, ItemOption[]>) {
   const options = new Map<string, ItemOption>();
-  const familyByKey = new Map<string, MarketFamily>();
   const groups = [];
-
   for (const [tag, items] of Object.entries(itemsGrouped)) {
-    const families = new Map<string, MarketFamily>();
     const sorted = [...items].sort(
       (a, b) => a.tier - b.tier || raritySort(a.rarity, b.rarity) || a.label.localeCompare(b.label),
     );
-    for (const item of sorted) {
+    for (const item of sorted) options.set(item.key, item);
+    groups.push({ tag: tag || "Other", items: sorted });
+  }
+  groups.sort((a, b) => a.tag.localeCompare(b.tag));
+  return { groups, options };
+}
+
+export function marketCatalog(itemsGrouped: Record<string, ItemOption[]>) {
+  const { groups: byTag, options } = marketGroups(itemsGrouped);
+  const familyByKey = new Map<string, MarketFamily>();
+  const groups = [];
+  for (const { tag, items } of byTag) {
+    const families = new Map<string, MarketFamily>();
+    for (const item of items) {
       // Icons can change with rarity. Keep the lowest rarity's key stable across filters.
       const id = `${item.item_type}:${item.tier}:${item.name}`;
       let family = families.get(id);
       if (!family) {
-        family = { key: item.key, tag: tag || "Other", variants: [] };
+        family = { key: item.key, tag, variants: [] };
         families.set(id, family);
       }
       family.variants.push(item);
       familyByKey.set(item.key, family);
-      options.set(item.key, item);
     }
-    groups.push({ tag: tag || "Other", families: [...families.values()] });
+    groups.push({ tag, families: [...families.values()] });
   }
-  groups.sort((a, b) => a.tag.localeCompare(b.tag));
   return { groups, options, familyByKey };
 }
 

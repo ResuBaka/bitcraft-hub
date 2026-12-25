@@ -1,7 +1,10 @@
 //! Changed-row writers for complete snapshots. Reconciliation owns the scope,
 //! comparison, ordering, row limit and stale-key handling.
 use migration::OnConflict;
-use sea_orm::{ConnectionTrait, DbBackend, DbErr, EntityTrait, IntoActiveModel, Statement};
+use sea_orm::{
+    ConnectionTrait, DatabaseConnection, DbBackend, DbErr, EntityTrait, IntoActiveModel, Statement,
+    TransactionTrait,
+};
 use std::num::NonZeroUsize;
 
 // Each expression supplies one typed bind array in INSERT column order.
@@ -17,11 +20,13 @@ pub(crate) mod copy;
 mod custom;
 mod regional;
 pub(crate) mod staged;
-pub(crate) use custom::{extraction_writer, players};
-pub(crate) use regional::{deployable_writer, experience, progressive_actions};
+pub(crate) use custom::{extraction_writer, items, players};
+pub(crate) use regional::{
+    deployable_writer, deployables, experience, progressive_actions, traveler_tasks,
+};
 
 #[cfg(test)]
-use regional::{buildings, traveler_tasks};
+use regional::buildings;
 #[cfg(test)]
 mod replay;
 
@@ -34,6 +39,11 @@ pub(crate) enum Writer<'a, E: EntityTrait> {
         limit: NonZeroUsize,
     },
 }
+
+// A 3,000-row ORM insert can keep tens of MiB of expressions and nested
+// JSON alive across the database call. Limit construction to one part at
+// a time without reducing the batch used to compare against PostgreSQL.
+const ORM_WRITE_ROWS: usize = 256;
 
 /// Largest prefix that fits, except that a single oversized row makes progress.
 pub(crate) fn write_prefix<T>(
@@ -62,6 +72,42 @@ impl<E: EntityTrait> Writer<'_, E>
 where
     E::Model: IntoActiveModel<E::ActiveModel>,
 {
+    pub(super) async fn write_snapshot<K: Eq + std::hash::Hash>(
+        &self,
+        db: &DatabaseConnection,
+        changes: &mut Vec<E::Model>,
+        key: impl Fn(&E::Model) -> K,
+    ) -> Result<(), DbErr> {
+        let Self::Orm(conflict) = self else {
+            return self.write(db, changes).await;
+        };
+        if changes.len() <= ORM_WRITE_ROWS {
+            return self.write(db, changes).await;
+        }
+        // A single ON CONFLICT statement rejects repeated updates to the
+        // same key. Leave that case to the original statement, even when
+        // the repeated rows would fall into different parts.
+        let mut keys = foldhash::HashSet::default();
+        if !changes.iter().all(|model| keys.insert(key(model))) {
+            return self.write(db, changes).await;
+        }
+        drop(keys);
+
+        let tx = db.begin().await?;
+        let mut rows = changes.drain(..);
+        while !rows.as_slice().is_empty() {
+            E::insert_many(
+                rows.by_ref()
+                    .take(ORM_WRITE_ROWS)
+                    .map(IntoActiveModel::into_active_model),
+            )
+            .on_conflict((*conflict).clone())
+            .exec(&tx)
+            .await?;
+        }
+        tx.commit().await
+    }
+
     pub(crate) async fn write(
         &self,
         db: &impl ConnectionTrait,
@@ -107,7 +153,6 @@ where
 
 // All columns have fixed maximum wire widths. At the existing 3,000-row
 // limit even the wider craft statement has < 300 KiB of encoded bind payload.
-#[cfg(test)]
 pub(crate) fn passive_crafts(rows: &[entity::passive_craft_state::Model]) -> Statement {
     // SeaORM's array binder expects non-null elements. A presence array keeps
     // NULL distinct from every possible slot value (including zero).

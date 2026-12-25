@@ -212,10 +212,13 @@ async fn load_boards(
     };
     let mut tools = super::tools::equipped_tools(
         state,
-        entries_by_board.iter().filter(|(id, _)| *id >= 0)
+        entries_by_board
+            .iter()
+            .filter(|(id, _)| *id >= 0)
             .flat_map(|(id, entries)| entries.iter().map(move |entry| (entry.user_id, *id)))
             .collect(),
-    ).await?;
+    )
+    .await?;
     Ok(entries_by_board
         .into_iter()
         .map(|(id, entries)| {
@@ -241,7 +244,7 @@ const RETAINED_REVISIONS: usize = 16;
 
 struct BoardRevision {
     revision: u32,
-    rows: Vec<LeaderboardBoardRow>,
+    rows: Vec<Arc<LeaderboardBoardRow>>,
 }
 
 #[derive(Clone, Default)]
@@ -253,14 +256,41 @@ struct PublishedBoard {
 impl PublishedBoard {
     fn update(&mut self, rows: Vec<LeaderboardBoardRow>) -> Option<u32> {
         let previous = self.history.back();
-        if previous.is_some_and(|latest| latest.rows == rows) {
+        if previous.is_some_and(|latest| latest.rows.iter().map(Arc::as_ref).eq(&rows)) {
             return None;
         }
         let revision = previous.map_or(1, |latest| latest.revision + 1);
+        // Most revisions change just a few scores. Reuse unchanged rows,
+        // including their player names and tools, even across rank moves.
+        let old = previous.map_or(&[][..], |latest| latest.rows.as_slice());
+        let mut by_id = None;
+        let rows = rows
+            .into_iter()
+            .enumerate()
+            .map(|(i, row)| {
+                let prior = match old.get(i) {
+                    Some(prior) if prior.player_id == row.player_id => Some(prior),
+                    _ if old.is_empty() => None,
+                    _ => by_id
+                        .get_or_insert_with(|| {
+                            old.iter()
+                                .map(|r| (r.player_id.as_str(), r))
+                                .collect::<HashMap<_, _>>()
+                        })
+                        .get(row.player_id.as_str())
+                        .copied(),
+                };
+                match prior {
+                    Some(prior) if **prior == row => Arc::clone(prior),
+                    _ => Arc::new(row),
+                }
+            })
+            .collect();
         if self.history.len() == RETAINED_REVISIONS {
             self.history.pop_front();
         }
-        self.history.push_back(Arc::new(BoardRevision { revision, rows }));
+        self.history
+            .push_back(Arc::new(BoardRevision { revision, rows }));
         Some(revision)
     }
 
@@ -269,7 +299,7 @@ impl PublishedBoard {
             board_id,
             epoch: epoch.into(),
             revision: latest.revision,
-            rows: latest.rows.clone(),
+            rows: latest.rows.iter().map(Arc::as_ref).cloned().collect(),
         }
     }
 
@@ -283,52 +313,68 @@ impl PublishedBoard {
         if base_revision == Some(latest.revision) {
             return None;
         }
-        let snapshot = OutboundWebSocketMessages::LeaderboardBoardReset(Self::snapshot(
-            board_id, epoch, latest,
-        ));
+        let snapshot = || {
+            OutboundWebSocketMessages::LeaderboardBoardReset(Self::snapshot(
+                board_id, epoch, latest,
+            ))
+        };
         let Some(base) = self
             .history
             .iter()
             .find(|base| Some(base.revision) == base_revision)
         else {
-            return Some(snapshot);
+            return Some(snapshot());
         };
 
-        let previous: HashMap<_, _> = base
-            .rows
-            .iter()
-            .enumerate()
-            .map(|(index, row)| (row.player_id.as_str(), (index, row)))
-            .collect();
-        let upserts = latest
-            .rows
-            .iter()
-            .filter(|row| previous.get(row.player_id.as_str()).map(|(_, old)| *old) != Some(*row))
-            .cloned()
-            .collect();
         let same_order = base
             .rows
             .iter()
             .map(|row| &row.player_id)
             .eq(latest.rows.iter().map(|row| &row.player_id));
-        let order = (!same_order).then(|| {
-            let mut next_new_index = base.rows.len();
-            latest
+        let mut upserts = Vec::new();
+        let order = if same_order {
+            for (old, row) in base.rows.iter().zip(&latest.rows) {
+                if old != row {
+                    upserts.push((**row).clone());
+                }
+            }
+            None
+        } else {
+            let previous: HashMap<_, _> = base
                 .rows
                 .iter()
-                .map(|row| {
-                    let index = match previous.get(row.player_id.as_str()) {
-                        Some((index, _)) => *index,
-                        None => {
-                            let index = next_new_index;
-                            next_new_index += 1;
-                            index
-                        }
-                    };
-                    u8::try_from(index).expect("top 100 ranks fit in a byte")
-                })
-                .collect()
-        });
+                .enumerate()
+                .map(|(index, row)| (row.player_id.as_str(), (index, row)))
+                .collect();
+            let mut next_new_index = base.rows.len();
+            Some(
+                latest
+                    .rows
+                    .iter()
+                    .map(|row| {
+                        let index = match previous.get(row.player_id.as_str()) {
+                            Some(&(index, old)) => {
+                                if old != row {
+                                    upserts.push((**row).clone());
+                                }
+                                index
+                            }
+                            None => {
+                                upserts.push((**row).clone());
+                                let index = next_new_index;
+                                next_new_index += 1;
+                                index
+                            }
+                        };
+                        u8::try_from(index).expect("top 100 ranks fit in a byte")
+                    })
+                    .collect(),
+            )
+        };
+        // Without order, the extra base_revision (at most 10 digits) and
+        // "upserts" vs "rows" cost < 32 bytes. Two omitted rows save more
+        // even with empty IDs and null names in both JSON and named MessagePack.
+        let definitely_smaller = same_order && latest.rows.len() >= upserts.len() + 2;
         let delta = OutboundWebSocketMessages::LeaderboardBoardDelta(LeaderboardBoardDelta {
             board_id,
             epoch: epoch.into(),
@@ -338,7 +384,11 @@ impl PublishedBoard {
             order,
         });
 
-        // Don't send a larger update than a full snapshot, in either supported encoding.
+        if definitely_smaller {
+            return Some(delta);
+        }
+        // For close calls and reorders, compare both actual encodings.
+        let snapshot = snapshot();
         let msgpack_len =
             |message: &OutboundWebSocketMessages| Codec(message).to_msgpack().unwrap().len();
         let json_len =
@@ -499,6 +549,68 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    #[ignore = "top-100 frame construction and subscribed reconnect cost"]
+    fn profile_live_frames() {
+        let live = LiveBoards::default();
+        let mut rows = sample_rows();
+        live.publish(42, rows.clone(), false);
+        let start = std::time::Instant::now();
+        for i in 0..5000 {
+            rows[i % 100].experience = Some(2_000 + i as i64);
+            std::hint::black_box(live.publish(42, rows.clone(), false));
+        }
+        println!("live,publish_ns,{}", start.elapsed().as_nanos() / 5000);
+        let start = std::time::Instant::now();
+        for _ in 0..5000 {
+            std::hint::black_box(live.sync(42, Some(&live.epoch), Some(4991)));
+        }
+        println!("live,resume_ns,{}", start.elapsed().as_nanos() / 5000);
+    }
+
+    #[test]
+    fn history_shares_unchanged_rows_even_when_their_positions_change() {
+        let mut board = PublishedBoard::default();
+        let mut rows = sample_rows();
+        for i in 0..RETAINED_REVISIONS {
+            rows[0].experience = Some(2_000 + i as i64);
+            rows.swap(1, 99);
+            board.update(rows.clone());
+        }
+        let distinct: HashSet<_> = board
+            .history
+            .iter()
+            .flat_map(|revision| revision.rows.iter().map(Arc::as_ptr))
+            .collect();
+        assert_eq!(distinct.len(), 99 + RETAINED_REVISIONS);
+    }
+
+    #[test]
+    fn two_minimal_unchanged_rows_cover_delta_overhead_in_both_encodings() {
+        let mut board = PublishedBoard::default();
+        let mut rows = sample_rows();
+        rows.truncate(3);
+        for r in &mut rows {
+            r.player_name = None;
+            r.experience = None;
+            r.level = None;
+        }
+        board.history.push_back(Arc::new(BoardRevision {
+            revision: u32::MAX - 1,
+            rows: rows.iter().cloned().map(Arc::new).collect(),
+        }));
+        rows[0].signed_in = true;
+        board.update(rows);
+        let delta = board.frame(42, "", Some(u32::MAX - 1)).unwrap();
+        let reset = board.frame(42, "", None).unwrap();
+        assert!(
+            Codec(&delta).to_msgpack().unwrap().len() < Codec(&reset).to_msgpack().unwrap().len()
+        );
+        assert!(
+            serde_json::to_vec(&delta).unwrap().len() < serde_json::to_vec(&reset).unwrap().len()
+        );
     }
 
     #[test]

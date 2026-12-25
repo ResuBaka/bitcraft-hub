@@ -2,7 +2,7 @@ import type OlMap from "ol/Map.js";
 import VectorLayer from "ol/layer/Vector.js";
 import VectorSource from "ol/source/Vector.js";
 import type { AtlasFetch } from "./atlasBrowserCache";
-import { roadTileFeatures } from "./atlasRoadOverview";
+import { createPavingMotionCache, roadTileFeatures } from "./atlasRoadOverview";
 import {
   atlasRoadBounds,
   createRoadTileLookup,
@@ -76,6 +76,8 @@ export function createAtlasRoadsOverlay(
   });
   map.getLayers().insertAt(layerIndex, layer);
   const view = map.getView();
+  const motionCache = createPavingMotionCache();
+  layer.on("prerender", () => motionCache.beginFrame(view.getInteracting(), view.getAnimating()));
   const cache = new Map<string, Entry>();
   const mounted = new Map<string, Entry>();
   const pending = new Map<string, AbortController>();
@@ -138,7 +140,7 @@ export function createAtlasRoadsOverlay(
       const scale = data.scale ?? 1;
       cache.set(key, {
         data,
-        features: roadTileFeatures(data, tile, saturation, palette),
+        features: roadTileFeatures(data, tile, saturation, palette, motionCache),
         lookup: scale === 1 ? createRoadTileLookup(data) : undefined,
         until: fresh ? Date.now() + REFRESH_MS : 0,
         status: data.truncated ? "truncated" : scale > 1 ? "overview" : "ready",
@@ -203,6 +205,7 @@ export function createAtlasRoadsOverlay(
       cancelRequests();
       mounted.clear();
       cache.clear();
+      motionCache.clear();
       source.clear(true);
     }
     const resolution = view.getResolution();
@@ -219,6 +222,7 @@ export function createAtlasRoadsOverlay(
     layer.setVisible(!!visible);
     if (!visible || resolution === undefined) {
       cancelRequests();
+      motionCache.clear();
       wanted = [];
       setStatus(!active ? "off" : regions === "none" ? "ready" : "zoom");
       return;

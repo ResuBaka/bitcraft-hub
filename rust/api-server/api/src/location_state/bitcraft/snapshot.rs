@@ -1,4 +1,4 @@
-use crate::compact::{EntityIds, pack_blocks};
+use crate::compact::{Column, EntityIds, pack_blocks};
 use game_module::module_bindings::LocationState;
 
 // At most 128 KiB of SDK rows per block. This is a storage boundary only:
@@ -15,45 +15,11 @@ struct Block {
     dimensions: Column<u16, u32>,
 }
 
-enum Column<N, W> {
-    Narrow(Box<[N]>),
-    Wide(Box<[W]>),
-}
-
-impl<N, W> Column<N, W>
-where
-    N: Copy + TryFrom<W>,
-    W: Copy + From<N>,
-{
-    fn new(values: impl ExactSizeIterator<Item = W> + Clone) -> Self {
-        let mut narrow = Vec::with_capacity(values.len());
-        for value in values.clone() {
-            let Ok(value) = N::try_from(value) else {
-                // Only this column of this block needs the original width.
-                return Self::Wide(values.collect());
-            };
-            narrow.push(value);
-        }
-        Self::Narrow(narrow.into_boxed_slice())
-    }
-
-    fn get(&self, index: usize) -> W {
-        match self {
-            Self::Narrow(values) => W::from(values[index]),
-            Self::Wide(values) => values[index],
-        }
-    }
-
-    #[cfg(test)]
-    fn bytes(&self) -> usize {
-        match self {
-            Self::Narrow(values) => std::mem::size_of_val(&**values),
-            Self::Wide(values) => std::mem::size_of_val(&**values),
-        }
-    }
-}
-
 impl Snapshot {
+    pub(super) fn len(&self) -> usize {
+        self.0.iter().map(|block| block.ids.len()).sum()
+    }
+
     pub(super) fn new(data: Vec<LocationState>) -> Self {
         Self(pack_blocks(data, BLOCK_ROWS, |rows| Block {
             ids: EntityIds::new(rows.iter().map(|row| row.entity_id)),
@@ -102,7 +68,12 @@ mod tests {
         for (first_id, width) in [(0, 14), (u64::MAX, 18)] {
             let mut rows: Vec<_> = (0..BLOCK_ROWS as u64).map(row).collect();
             rows[0].entity_id = first_id;
+            rows[0].chunk_index = 0;
+            rows[0].x = 0;
+            rows[0].z = 0;
+            rows[0].dimension = 1;
             let snapshot = Snapshot::new(rows.clone());
+            assert_eq!(snapshot.len(), rows.len());
             let [block] = snapshot.0.as_slice() else {
                 panic!("expected one compact block");
             };
@@ -119,7 +90,7 @@ mod tests {
 
     #[test]
     fn mixed_width_blocks_round_trip_in_order_with_duplicate_ids() {
-        let mut rows: Vec<_> = (0..(2 * BLOCK_ROWS + 1) as u64).map(row).collect();
+        let mut rows: Vec<_> = (0..(2 * BLOCK_ROWS + 2) as u64).map(row).collect();
         rows[BLOCK_ROWS - 1].x = i32::MIN;
         rows[BLOCK_ROWS].entity_id = rows[BLOCK_ROWS - 1].entity_id;
         rows[BLOCK_ROWS].z = i32::MAX;
@@ -130,11 +101,11 @@ mod tests {
             panic!("expected two full blocks and a tail");
         };
         assert_eq!(first.xs.bytes(), 4 * BLOCK_ROWS);
-        assert_eq!(first.zs.bytes(), 2 * BLOCK_ROWS);
-        assert_eq!(second.xs.bytes(), 2 * BLOCK_ROWS);
+        assert_eq!(first.zs.bytes(), 0);
+        assert_eq!(second.xs.bytes(), 0);
         assert_eq!(second.zs.bytes(), 4 * BLOCK_ROWS);
         assert_eq!(second.dimensions.bytes(), 4 * BLOCK_ROWS);
-        assert_eq!(last.chunks.bytes(), 8);
+        assert_eq!(last.chunks.bytes(), 16);
         assert!(snapshot.into_rows().eq(rows));
     }
 }

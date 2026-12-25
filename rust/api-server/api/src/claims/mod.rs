@@ -13,6 +13,8 @@ mod map_buildings;
 pub(crate) mod map_details;
 pub(crate) mod member_cache;
 
+pub(crate) use map::ClaimMapCache;
+
 use crate::inventory::InventoryChangesParams;
 use crate::{AppRouter, AppState};
 use axum::Router;

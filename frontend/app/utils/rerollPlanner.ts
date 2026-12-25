@@ -1,16 +1,16 @@
-import type { ItemDesc } from "../types/ItemDesc";
-import type { RecipeMetadata } from "./craftingPlan";
+import type { RecipeItem, RecipeMetadata } from "./craftingPlan";
 import {
   itemKey,
   type CraftingGraph,
   type CraftingIngredient,
   type GraphRecipe,
 } from "./craftingPlan";
-import { resolveDropOutcomes } from "./dropEstimates";
+import { resolveDropOutcomes, type DropOutcome } from "./dropEstimates";
 
 const rarities = ["Default", "Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythic"];
-export const rarityRank = (rarity: ItemDesc["rarity"]) => rarities.indexOf(rarity);
-const rank = (item: ItemDesc) => item.tier * rarities.length + rarityRank(item.rarity);
+export const rarityRank = (rarity: RecipeItem["rarity"]) => rarities.indexOf(rarity);
+const rank = (item: RecipeItem) => item.tier * rarities.length + rarityRank(item.rarity);
+const familyKey = (item: RecipeItem) => JSON.stringify([item.tier, item.tag, item.name]);
 // No equipment in hand yet. Game item IDs are positive.
 export const FROM_MATERIALS = -1;
 type Move = {
@@ -22,8 +22,8 @@ type Move = {
 export type RerollCatalog = ReturnType<typeof buildRerollCatalog>;
 
 export function buildRerollCatalog(graph: CraftingGraph, data: RecipeMetadata) {
-  const gear = new Map<number, ItemDesc>();
-  const recipes = new Set<GraphRecipe>();
+  const gear = new Map<number, RecipeItem>();
+  const recipes = new Map<GraphRecipe, DropOutcome[]>();
   function include(id: number) {
     const item = data.item_desc[id];
     if (item && !item.item_list_id) gear.set(id, item);
@@ -50,14 +50,17 @@ export function buildRerollCatalog(graph: CraftingGraph, data: RecipeMetadata) {
     if (recipe.kind !== "recraft" || base?.item_type !== "Item" || !singlePiece(recipe.outputs))
       continue;
     include(base.item_id);
-    for (const drop of resolveDropOutcomes(recipe.outputs, data).outcomes) include(drop.id);
-    recipes.add(recipe);
+    const { outcomes } = resolveDropOutcomes(recipe.outputs, data);
+    for (const drop of outcomes) include(drop.id);
+    recipes.set(recipe, outcomes);
   }
   // Walk back to the first craftable tier, which need not itself have a reroll.
   for (const item of gear.values()) {
     for (const edge of graph.items.get(itemKey("Item", item.id))?.craftingRecipes ?? []) {
       const recipe = graph.recipes.get(edge.recipeId)!;
-      recipes.add(recipe);
+      if (!recipes.has(recipe) && singlePiece(recipe.outputs)) {
+        recipes.set(recipe, resolveDropOutcomes(recipe.outputs, data).outcomes);
+      }
       for (const input of recipe.ingredients) {
         const prev = input.item_type === "Item" ? data.item_desc[input.item_id] : undefined;
         if (prev && prev.tag === item.tag && prev.tier < item.tier) include(prev.id);
@@ -66,13 +69,11 @@ export function buildRerollCatalog(graph: CraftingGraph, data: RecipeMetadata) {
   }
 
   const incoming = new Map<number, Move[]>();
-  for (const recipe of recipes) {
-    if (!singlePiece(recipe.outputs)) continue;
+  for (const [recipe, drops] of recipes) {
     const inputs = recipe.ingredients.filter((i) => i.item_type === "Item" && gear.has(i.item_id));
     const base = inputs[0];
     if (inputs.length > 1 || (base && base.quantity !== 1)) continue;
     const from = base?.item_id ?? FROM_MATERIALS;
-    const drops = resolveDropOutcomes(recipe.outputs, data).outcomes;
     if (drops.some((d) => !gear.has(d.id) || d.probability === null)) continue;
     const total = drops.reduce((n, d) => n + d.probability!, 0);
     if (Math.abs(total - 1) > 1e-6) continue;
@@ -94,7 +95,16 @@ export function buildRerollCatalog(graph: CraftingGraph, data: RecipeMetadata) {
       incoming.set(drop.id, entries);
     }
   }
-  return { gear, incoming };
+  // Pricing scrap evaluates a policy per family. Index the acceptable terminal
+  // rarities once so each policy only has to visit its own variants.
+  const families = new Map<string, RecipeItem[]>();
+  for (const item of gear.values()) {
+    const key = familyKey(item);
+    const family = families.get(key);
+    if (family) family.push(item);
+    else families.set(key, [item]);
+  }
+  return { gear, incoming, families };
 }
 
 type Choice = { move?: Move; rerolls: number; materials: number; progress: number };
@@ -113,13 +123,8 @@ export function rerollPolicy(
   if (!target) return policy;
   const candidates = new Map<number, Set<Move>>();
   const pending = new Set<number>();
-  for (const item of catalog.gear.values()) {
-    if (
-      item.name === target.name &&
-      item.tag === target.tag &&
-      item.tier === target.tier &&
-      rank(item) >= rank(target)
-    ) {
+  for (const item of catalog.families.get(familyKey(target))!) {
+    if (rank(item) >= rank(target)) {
       policy.set(item.id, { rerolls: 0, materials: 0, progress: 1 });
       pending.add(item.id);
     }

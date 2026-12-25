@@ -2,6 +2,7 @@ use crate::AppState;
 use crate::catalog::{Rows, reuse};
 use crate::websocket::batched_worker::BatchTimer;
 use crate::websocket::initial_sync::{flush_before_snapshot, reconcile_global};
+use crate::websocket::snapshot_write::{Writer, items};
 use crate::websocket::worker_channel::UnboundedReceiver;
 use crate::websocket::{SpacetimeUpdateMessages, WorkerReceiveMetrics};
 use entity::item_desc;
@@ -49,7 +50,7 @@ pub(crate) fn start_worker_item_desc(
                         receive_metrics.record(1);
                         match msg {
                             SpacetimeUpdateMessages::Initial { data, .. } => {
-                                let filter = |keys: &[i32]| sea_orm::Condition::all().add(item_desc::Column::Id.is_in(keys.iter().copied()));
+                                let filter = |keys: &[i32]| crate::websocket::initial_sync::integer_keys_filter(item_desc::Column::Id, keys);
                                 if let Err(error) = flush_before_snapshot::<item_desc::Entity, _>(
                                     &global_app_state.conn, &on_conflict, &mut messages, &mut messages_delete, filter,
                                 ).await {
@@ -59,7 +60,7 @@ pub(crate) fn start_worker_item_desc(
                                 let current = global_app_state.catalog.snapshot();
                                 let mut next = Rows::with_capacity(data.len());
                                 match reconcile_global::<item_desc::Entity, _, _, _, _, _>(
-                                    &global_app_state.conn, &on_conflict, batch_size,
+                                    &global_app_state.conn, Writer::Fixed(items), batch_size,
                                     data.into_iter().map(Into::into), |model| model.id, filter,
                                     |model, _| { next.insert(model.id, reuse(&current.items, model.id, model)); },
                                 ).await {
@@ -161,7 +162,7 @@ async fn insert_multiple_item_desc(
 mod tests {
     use super::*;
     use game_module::module_bindings::Rarity;
-    use sea_orm::{DbBackend, DbErr, MockDatabase};
+    use sea_orm::{DbBackend, DbErr, MockDatabase, MockExecResult};
     use std::sync::Arc;
 
     fn item(id: i32) -> ItemDesc {
@@ -187,8 +188,9 @@ mod tests {
     #[tokio::test]
     async fn only_successful_full_snapshots_replace_the_catalog() {
         let db = MockDatabase::new(DbBackend::Postgres)
-            .append_query_results([vec![], vec![item_desc::Model::from(item(1))], vec![]])
-            .append_query_errors([DbErr::Custom("failed snapshot upsert".into())])
+            .append_query_results([Vec::<item_desc::Model>::new(), vec![]])
+            .append_exec_results([MockExecResult::default()])
+            .append_exec_errors([DbErr::Custom("failed snapshot upsert".into())])
             .into_connection();
         let (out, _) = tokio::sync::mpsc::unbounded_channel();
         let state = AppState::new(db, out, Default::default());

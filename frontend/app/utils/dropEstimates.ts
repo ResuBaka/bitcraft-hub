@@ -19,6 +19,14 @@ export function resolveDropOutcomes(
   stacks: readonly CraftingIngredient[],
   data: RecipeMetadata,
 ) {
+  const { outcomes, probabilistic } = indexDropOutcomes(stacks, data);
+  return { outcomes: [...outcomes.values()], probabilistic };
+}
+
+export function indexDropOutcomes(
+  stacks: readonly CraftingIngredient[],
+  data: RecipeMetadata,
+) {
   type Outcomes = Map<string, DropOutcome>;
   const lists = new Set<number>();
   let probabilistic = false;
@@ -26,7 +34,7 @@ export function resolveDropOutcomes(
     for (const [key, outcome] of source) {
       const existing = target.get(key);
       if (!existing) {
-        target.set(key, { ...outcome });
+        target.set(key, outcome);
         continue;
       }
       existing.expectedQuantity += outcome.expectedQuantity;
@@ -44,6 +52,14 @@ export function resolveDropOutcomes(
       existing.probability =
         a === 1 || b === 1 ? 1 : a === null || b === null ? null : a + b - a * b;
     }
+  }
+  // Each stack owns its result. Most recipes and list branches have only one
+  // stack and can use that map directly, without copying and merging it.
+  function resolveStacks(inputs: readonly CraftingIngredient[]): Outcomes {
+    if (inputs.length === 1) return stackOutcomes(inputs[0]!);
+    const result: Outcomes = new Map();
+    for (const input of inputs) combine(result, stackOutcomes(input));
+    return result;
   }
   function stackOutcomes(stack: CraftingIngredient): Outcomes {
     if (!(stack.quantity > 0)) return new Map();
@@ -82,8 +98,7 @@ export function resolveDropOutcomes(
       const probability = possibility.probability / divisor;
       if (!(probability > 0) || !Number.isFinite(probability)) continue;
       if (probability !== 1) probabilistic = true;
-      const branch: Outcomes = new Map();
-      for (const inner of possibility.items) combine(branch, stackOutcomes(inner));
+      const branch = resolveStacks(possibility.items);
       for (const [key, outcome] of branch) {
         const existing = result.get(key) ?? {
           ...outcome,
@@ -128,9 +143,8 @@ export function resolveDropOutcomes(
     }
     return result;
   }
-  const outcomes: Outcomes = new Map();
-  for (const stack of stacks) combine(outcomes, stackOutcomes(stack));
-  return { outcomes: [...outcomes.values()], probabilistic };
+  const outcomes = resolveStacks(stacks);
+  return { outcomes, probabilistic };
 }
 
 export function chanceAfterAttempts(probability: number, attempts: number): number {

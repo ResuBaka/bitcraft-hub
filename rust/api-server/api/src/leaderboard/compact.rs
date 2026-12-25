@@ -11,6 +11,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
+mod order;
+use order::RankOrder;
+
 // Coalesce bursts so large batches can use one linear merge. Small batches use
 // targeted rotations instead of scanning and merging the entire ranking.
 const RANK_REFRESH_INTERVAL: Duration = Duration::from_millis(100);
@@ -23,22 +26,36 @@ const PENDING_RESERVE: usize = 1_024;
 /// Fall back to the directional binary search for actual moves, preserving
 /// logarithmic search cost even for jumps across the entire board.
 fn sparse_update_position(
-    sorted: &[u32],
+    sorted: &RankOrder,
     old_position: usize,
     increasing: bool,
-    mut higher_than_new: impl FnMut(&u32) -> bool,
+    mut higher_than_new: impl FnMut(u32) -> bool,
 ) -> usize {
     if increasing {
-        if old_position == 0 || higher_than_new(&sorted[old_position - 1]) {
+        if old_position == 0 || higher_than_new(sorted.at(old_position - 1)) {
             old_position
         } else {
-            sorted[..old_position].partition_point(higher_than_new)
+            partition_point(0, old_position, |i| higher_than_new(sorted.at(i)))
         }
-    } else if old_position + 1 == sorted.len() || !higher_than_new(&sorted[old_position + 1]) {
+    } else if old_position + 1 == sorted.len() || !higher_than_new(sorted.at(old_position + 1)) {
         old_position
     } else {
-        old_position + sorted[old_position + 1..].partition_point(higher_than_new)
+        partition_point(old_position + 1, sorted.len(), |i| {
+            higher_than_new(sorted.at(i))
+        }) - 1
     }
+}
+
+fn partition_point(mut lo: usize, mut hi: usize, mut before: impl FnMut(usize) -> bool) -> usize {
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if before(mid) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
 }
 
 /// Shared by every board in a RankingSystem. Indices are stable and never reused.
@@ -52,7 +69,8 @@ pub(super) struct PlayerRegistry {
 #[derive(Default)]
 pub(super) struct StaffExclusions {
     pub(super) pending: bool,
-    pub(super) player_ids: HashSet<i64>,
+    player_ids: HashSet<i64>,
+    slots: Vec<u32>,
 }
 
 impl StaffExclusions {
@@ -87,6 +105,23 @@ impl ResolvedPlayer<'_> {
 }
 
 impl PlayerRegistry {
+    // Always lock the registry before staff. Keep IDs for eligibility checks
+    // and future registrations; rank reads need only stable, registered slots.
+    pub(super) fn replace_staff(&self, ids: HashSet<i64>) -> bool {
+        let players = self.inner.read();
+        let mut staff = self.staff.write();
+        let changed = staff.pending || staff.player_ids != ids;
+        if changed {
+            staff.pending = false;
+            staff.slots = ids
+                .iter()
+                .filter_map(|id| players.by_id.get(id).copied())
+                .collect();
+            staff.player_ids = ids;
+        }
+        changed
+    }
+
     pub(super) fn reserve_players(&self, count: usize) {
         self.capacity_hint.fetch_max(count, AtomicOrdering::Relaxed);
         let mut inner = self.inner.write();
@@ -117,6 +152,10 @@ impl PlayerRegistry {
             - 1;
         inner.ids.push(user_id);
         inner.by_id.insert(user_id, index);
+        let mut staff = self.staff.write();
+        if staff.player_ids.contains(&user_id) {
+            staff.slots.push(index);
+        }
         index
     }
 }
@@ -129,14 +168,23 @@ fn reserve_vec<T>(values: &mut Vec<T>, count: usize) {
     }
 }
 
+// Crossing the startup estimate by even one player otherwise doubles every
+// full vector on every board. Keep amortized growth with 12.5% headroom.
+fn grow_vec<T>(values: &mut Vec<T>, needed: usize) {
+    let cap = values.capacity();
+    if needed > cap && cap >= 4096 {
+        reserve_vec(values, needed.max(cap + cap / 8));
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum ScoreWidth {
-    Skill,
+    Compact,
     Wide,
 }
 
 enum ScoreValues {
-    Skill(Vec<i32>),
+    Compact(Vec<i32>),
     Wide(Vec<i64>),
 }
 
@@ -150,7 +198,7 @@ struct Scores {
 impl Scores {
     fn reserve_players(&mut self, count: usize) {
         match &mut self.values {
-            ScoreValues::Skill(values) => reserve_vec(values, count),
+            ScoreValues::Compact(values) => reserve_vec(values, count),
             ScoreValues::Wide(values) => reserve_vec(values, count),
         }
         reserve_vec(&mut self.present, count.div_ceil(64));
@@ -158,7 +206,7 @@ impl Scores {
 
     fn buffer_bytes(&self) -> usize {
         let values = match &self.values {
-            ScoreValues::Skill(values) => values.capacity() * std::mem::size_of::<i32>(),
+            ScoreValues::Compact(values) => values.capacity() * std::mem::size_of::<i32>(),
             ScoreValues::Wide(values) => values.capacity() * std::mem::size_of::<i64>(),
         };
         values + self.present.capacity() * std::mem::size_of::<u64>()
@@ -167,7 +215,7 @@ impl Scores {
     fn new(width: ScoreWidth) -> Self {
         Self {
             values: match width {
-                ScoreWidth::Skill => ScoreValues::Skill(Vec::new()),
+                ScoreWidth::Compact => ScoreValues::Compact(Vec::new()),
                 ScoreWidth::Wide => ScoreValues::Wide(Vec::new()),
             },
             present: Vec::new(),
@@ -177,7 +225,7 @@ impl Scores {
 
     fn slots(&self) -> usize {
         match &self.values {
-            ScoreValues::Skill(values) => values.len(),
+            ScoreValues::Compact(values) => values.len(),
             ScoreValues::Wide(values) => values.len(),
         }
     }
@@ -187,45 +235,55 @@ impl Scores {
         if self.present.get(index / 64).copied().unwrap_or(0) & (1 << (index % 64)) == 0 {
             return None;
         }
-        Some(match &self.values {
-            ScoreValues::Skill(values) => i64::from(values[index]),
-            ScoreValues::Wide(values) => values[index],
-        })
+        Some(self.ranked(index as u32))
     }
 
-    fn set(&mut self, index: u32, value: Option<i64>) {
-        let existed = self.get(index).is_some();
+    // Both sides of a merge and all order entries have a published score.
+    // Avoid a random presence-bit load for each comparison and page row.
+    fn ranked(&self, index: u32) -> i64 {
+        let index = index as usize;
+        match &self.values {
+            ScoreValues::Compact(values) => i64::from(values[index]),
+            ScoreValues::Wide(values) => values[index],
+        }
+    }
+
+    fn set(&mut self, index: u32, previous: Option<i64>, value: Option<i64>) {
         let index = index as usize;
         if let Some(value) = value {
-            // Skill data is i32 in SpacetimeDB, but never silently truncate an
-            // unexpected wider value. Promote just this board's score storage.
-            if let ScoreValues::Skill(values) = &self.values
+            // Skills are i32 and many aggregates also fit. Promote each
+            // snapshot independently on its first out-of-range value.
+            if let ScoreValues::Compact(values) = &self.values
                 && i32::try_from(value).is_err()
             {
-                self.values = ScoreValues::Wide(values.iter().map(|&v| i64::from(v)).collect());
+                let mut wide = Vec::with_capacity(values.capacity());
+                wide.extend(values.iter().map(|&v| i64::from(v)));
+                self.values = ScoreValues::Wide(wide);
             }
             match &mut self.values {
-                ScoreValues::Skill(values) => {
+                ScoreValues::Compact(values) => {
                     if index >= values.len() {
+                        grow_vec(values, index + 1);
                         values.resize(index + 1, 0);
                     }
                     values[index] = value as i32;
                 }
                 ScoreValues::Wide(values) => {
                     if index >= values.len() {
+                        grow_vec(values, index + 1);
                         values.resize(index + 1, 0);
                     }
                     values[index] = value;
                 }
             }
-            if index / 64 >= self.present.len() {
-                self.present.resize(index / 64 + 1, 0);
-            }
-            self.present[index / 64] |= 1 << (index % 64);
-            if !existed {
+            if previous.is_none() {
+                if index / 64 >= self.present.len() {
+                    self.present.resize(index / 64 + 1, 0);
+                }
+                self.present[index / 64] |= 1 << (index % 64);
                 self.len += 1;
             }
-        } else if existed {
+        } else if previous.is_some() {
             self.present[index / 64] &= !(1 << (index % 64));
             self.len -= 1;
         }
@@ -256,9 +314,13 @@ impl LeaderboardOp {
     }
 }
 
+// The keys here are dense, server-assigned slots. Keep the separately
+// addressable external player-ID registry on the standard hasher.
+type PendingChanges = foldhash::HashMap<u32, LeaderboardOp>;
+
 pub(super) struct BoardState {
     scores: Scores,
-    pub(super) pending: HashMap<u32, LeaderboardOp>,
+    pub(super) pending: PendingChanges,
 }
 
 struct WorkerTask {
@@ -288,7 +350,7 @@ impl RankingWorker {
         let stop = stopping.clone();
         let thread = std::thread::spawn(move || {
             let mut last_refresh: Option<Instant> = None;
-            let mut changes = HashMap::new();
+            let mut changes = PendingChanges::default();
             let mut ready = Vec::new();
             while rx.recv().is_ok() {
                 // A stop arriving mid-pass needs another complete pass: an
@@ -373,19 +435,15 @@ impl RankingWorker {
 pub(super) struct LeaderboardInner {
     buckets: BucketLayout,
     scores: Scores,
-    pub(super) sorted_players: Vec<u32>,
-    scratch: Vec<u32>,
+    pub(super) order: RankOrder,
     updated_players: Vec<u32>,
-    pub(super) ranks: Vec<u32>,
     pub(super) bucket_counts: BTreeMap<i64, usize>,
 }
 
 impl LeaderboardInner {
     fn reserve_players(&mut self, count: usize) {
         self.scores.reserve_players(count);
-        reserve_vec(&mut self.sorted_players, count);
-        reserve_vec(&mut self.scratch, count);
-        reserve_vec(&mut self.ranks, count);
+        self.order.reserve(count);
         // This buffer is deliberately trimmed to 1,024 after publication.
         reserve_vec(&mut self.updated_players, count.min(1_024));
         // BTreeMap bucket nodes are allocated on demand; it has no reserve API.
@@ -395,19 +453,41 @@ impl LeaderboardInner {
         Self {
             buckets: BucketLayout::default(),
             scores: Scores::new(width),
-            sorted_players: Vec::new(),
-            scratch: Vec::new(),
+            order: RankOrder::default(),
             updated_players: Vec::new(),
-            ranks: Vec::new(),
             bucket_counts: BTreeMap::new(),
         }
     }
 
-    fn apply(&mut self, players: &PlayerIds, changes: &mut HashMap<u32, LeaderboardOp>) {
+    fn apply(&mut self, players: &PlayerIds, changes: &mut PendingChanges) {
         if changes.is_empty() {
             return;
         }
-        if changes.len() <= SPARSE_UPDATE_LIMIT {
+        // A whole-board merge scales with board size. Allow larger live
+        // windows before paying for that scan on million-player boards.
+        let sparse_limit = (self.order.len() / 1024).clamp(SPARSE_UPDATE_LIMIT, 1024);
+        if changes.len() > sparse_limit && changes.len() <= self.order.len() / 64 {
+            // A burst of small gains can exceed the threshold with very few
+            // actual moves. Publish safe in-place changes first. Check each
+            // against the *current* neighbor so two gains cannot cross unseen.
+            changes.retain(|&index, op| {
+                let LeaderboardOp::Update { old_xp, new_xp } = *op else {
+                    return true;
+                };
+                let pos = self.order.position(index).unwrap();
+                let moves = if new_xp > old_xp {
+                    pos > 0 && !self.ahead(players, self.order.at(pos - 1), index, new_xp)
+                } else {
+                    pos + 1 < self.order.len()
+                        && self.ahead(players, self.order.at(pos + 1), index, new_xp)
+                };
+                if !moves {
+                    self.set_score(index, *op);
+                }
+                moves
+            });
+        }
+        if changes.len() <= sparse_limit {
             self.apply_sparse(players, changes);
             return;
         }
@@ -415,64 +495,42 @@ impl LeaderboardInner {
         updated.clear();
         updated.reserve(changes.len());
         for (&index, &op) in changes.iter() {
-            let new = op.latest_score();
-            self.set_score(index, new);
-            if new.is_some() {
+            self.set_score(index, op);
+            if op.latest_score().is_some() {
                 updated.push(index);
             }
         }
-        self.ranks.resize(self.scores.slots(), 0);
-        for &index in changes.keys() {
-            if let Some(rank) = self.ranks.get_mut(index as usize) {
-                *rank = 0;
-            }
-        }
-        // Reuse rank zero as a temporary dirty marker, avoiding a hash lookup
-        // for every unchanged player during the linear merge.
-        self.sorted_players
-            .retain(|&index| self.ranks[index as usize] != 0);
         let compare = |a: &u32, b: &u32| {
             self.scores
-                .get(*b)
-                .cmp(&self.scores.get(*a))
+                .ranked(*b)
+                .cmp(&self.scores.ranked(*a))
                 .then_with(|| players.ids[*b as usize].cmp(&players.ids[*a as usize]))
         };
         // Sort only changed players, then merge with the unchanged ordering.
         // Avoid O(N log N) full re-sorts, or O(N) shifting for every single update.
         updated.sort_unstable_by(compare);
-        self.scratch.clear();
-        self.scratch
-            .reserve(self.sorted_players.len() + updated.len());
-        let mut existing = self.sorted_players.iter().copied().peekable();
-        let mut incoming = updated.iter().copied().peekable();
-        while let (Some(a), Some(b)) = (existing.peek(), incoming.peek()) {
-            if compare(a, b) != Ordering::Greater {
-                self.scratch.push(existing.next().unwrap());
-            } else {
-                self.scratch.push(incoming.next().unwrap());
-            }
-        }
-        self.scratch.extend(existing);
-        self.scratch.extend(incoming);
+        self.order.merge(
+            self.scores.slots(),
+            changes.keys().copied(),
+            &updated,
+            |a, b| compare(&a, &b) == Ordering::Less,
+        );
         updated.clear();
         if updated.capacity() > 1_024 {
             updated.shrink_to(1_024);
         }
         self.updated_players = updated;
-        std::mem::swap(&mut self.sorted_players, &mut self.scratch);
-        self.scratch.clear();
-        debug_assert_eq!(self.sorted_players.len(), self.scores.len);
-        for (rank, &index) in self.sorted_players.iter().enumerate() {
-            self.ranks[index as usize] = u32::try_from(rank + 1).expect("rank exceeds u32");
-        }
+        debug_assert_eq!(self.order.len(), self.scores.len);
         changes.clear();
     }
 
-    fn set_score(&mut self, index: u32, new: Option<i64>) {
-        let old_bucket = self
-            .scores
-            .get(index)
-            .map(|score| self.buckets.bucket_for(score));
+    fn set_score(&mut self, index: u32, op: LeaderboardOp) {
+        // The single publisher applies coalesced batches in order. Even
+        // during a handoff, the first previous score is the published one.
+        let old = op.previous_score();
+        debug_assert_eq!(self.scores.get(index), old);
+        let new = op.latest_score();
+        let old_bucket = old.map(|score| self.buckets.bucket_for(score));
         let new_bucket = new.map(|score| self.buckets.bucket_for(score));
         if old_bucket != new_bucket {
             if let Some(bucket) = old_bucket
@@ -487,72 +545,46 @@ impl LeaderboardInner {
                 *self.bucket_counts.entry(bucket).or_insert(0) += 1;
             }
         }
-        self.scores.set(index, new);
+        self.scores.set(index, old, new);
     }
 
-    fn refresh_ranks(&mut self, start: usize, end: usize) {
-        for position in start..end {
-            let index = self.sorted_players[position];
-            self.ranks[index as usize] = u32::try_from(position + 1).expect("rank exceeds u32");
-        }
+    fn ahead(&self, players: &PlayerIds, other: u32, index: u32, xp: i64) -> bool {
+        self.scores
+            .ranked(other)
+            .cmp(&xp)
+            .then_with(|| players.ids[other as usize].cmp(&players.ids[index as usize]))
+            == Ordering::Greater
     }
 
-    fn apply_sparse(&mut self, players: &PlayerIds, changes: &mut HashMap<u32, LeaderboardOp>) {
+    fn apply_sparse(&mut self, players: &PlayerIds, changes: &mut PendingChanges) {
         for (index, op) in changes.drain() {
-            let old = self.scores.get(index);
-            let new = op.latest_score();
-            if old == new {
-                continue;
-            }
-            let higher_than_new = |other: &u32| {
-                (
-                    self.scores.get(*other).expect("ranked player has a score"),
-                    players.ids[*other as usize],
-                ) > (new.unwrap_or(0), players.ids[index as usize])
-            };
-            match (old, new) {
-                (Some(old_xp), Some(new_xp)) => {
-                    let old_position = self.ranks[index as usize] as usize - 1;
+            match op {
+                LeaderboardOp::Update { old_xp, new_xp } => {
+                    let old_position = self.order.position(index).unwrap();
                     let new_position = sparse_update_position(
-                        &self.sorted_players,
+                        &self.order,
                         old_position,
                         new_xp > old_xp,
-                        higher_than_new,
+                        |other| self.ahead(players, other, index, new_xp),
                     );
-                    self.set_score(index, new);
-                    if new_position == old_position {
-                        // Published scores and bucket counts still change, but
-                        // neither ordering nor rank positions need rewriting.
-                        continue;
-                    }
-                    if new_position < old_position {
-                        self.sorted_players[new_position..=old_position].rotate_right(1);
-                    } else if new_position > old_position {
-                        self.sorted_players[old_position..=new_position].rotate_left(1);
-                    }
-                    self.refresh_ranks(
-                        old_position.min(new_position),
-                        old_position.max(new_position) + 1,
-                    );
+                    self.set_score(index, op);
+                    self.order.relocate(old_position, new_position);
                 }
-                (None, Some(_)) => {
-                    let position = self.sorted_players.partition_point(higher_than_new);
-                    self.set_score(index, new);
-                    self.ranks.resize(self.scores.slots(), 0);
-                    self.sorted_players.insert(position, index);
-                    self.refresh_ranks(position, self.sorted_players.len());
+                LeaderboardOp::Insert { new_xp } => {
+                    let position = partition_point(0, self.order.len(), |i| {
+                        self.ahead(players, self.order.at(i), index, new_xp)
+                    });
+                    self.set_score(index, op);
+                    self.order.insert(index, position);
                 }
-                (Some(_), None) => {
-                    let position = self.ranks[index as usize] as usize - 1;
-                    self.set_score(index, None);
-                    self.sorted_players.remove(position);
-                    self.ranks[index as usize] = 0;
-                    self.refresh_ranks(position, self.sorted_players.len());
+                LeaderboardOp::Remove { .. } => {
+                    let position = self.order.position(index).unwrap();
+                    self.set_score(index, op);
+                    self.order.remove(position);
                 }
-                (None, None) => unreachable!(),
             }
         }
-        debug_assert_eq!(self.sorted_players.len(), self.scores.len);
+        debug_assert_eq!(self.order.len(), self.scores.len);
     }
 }
 
@@ -604,11 +636,8 @@ impl Leaderboard {
         };
         let data = self.data.read();
         stats.buffer_bytes += data.scores.buffer_bytes()
-            + (data.sorted_players.capacity()
-                + data.scratch.capacity()
-                + data.updated_players.capacity()
-                + data.ranks.capacity())
-                * std::mem::size_of::<u32>();
+            + data.order.buffer_bytes()
+            + data.updated_players.capacity() * std::mem::size_of::<u32>();
         stats
     }
     pub fn new() -> Self {
@@ -626,7 +655,7 @@ impl Leaderboard {
             players,
             state: Arc::new(Mutex::new(BoardState {
                 scores: Scores::new(width),
-                pending: HashMap::new(),
+                pending: PendingChanges::default(),
             })),
             data: Arc::new(RwLock::new(LeaderboardInner::new(width))),
             tx,
@@ -672,7 +701,7 @@ impl Leaderboard {
         rx: Receiver<()>,
     ) {
         let mut last_refresh: Option<Instant> = None;
-        let mut changes = HashMap::new();
+        let mut changes = PendingChanges::default();
         while rx.recv().is_ok() {
             if let Some(last_refresh) = last_refresh
                 && let Some(wait) = RANK_REFRESH_INTERVAL.checked_sub(last_refresh.elapsed())
@@ -698,7 +727,7 @@ impl Leaderboard {
     pub(super) fn apply_changes(
         data: &RwLock<LeaderboardInner>,
         players: &PlayerRegistry,
-        mut changes: HashMap<u32, LeaderboardOp>,
+        mut changes: PendingChanges,
     ) {
         Self::apply_reused(data, players, &mut changes);
     }
@@ -706,7 +735,7 @@ impl Leaderboard {
     fn apply_reused(
         data: &RwLock<LeaderboardInner>,
         players: &PlayerRegistry,
-        changes: &mut HashMap<u32, LeaderboardOp>,
+        changes: &mut PendingChanges,
     ) {
         if !changes.is_empty() {
             // No producer holds the registry lock while locking board state.
@@ -744,7 +773,7 @@ impl Leaderboard {
         if old == Some(new_xp) {
             return;
         }
-        state.scores.set(index, Some(new_xp));
+        state.scores.set(index, old, Some(new_xp));
         let wake = Self::queue_change(&mut state, index, old, Some(new_xp));
         drop(state);
         if wake {
@@ -795,10 +824,7 @@ impl Leaderboard {
     }
 
     /// Resolve a read-only roster once across boards, without registering unknown IDs.
-    pub(crate) fn lookup_players(
-        &self,
-        ids: impl Iterator<Item = i64>,
-    ) -> Vec<ResolvedPlayer<'_>> {
+    pub(crate) fn lookup_players(&self, ids: impl Iterator<Item = i64>) -> Vec<ResolvedPlayer<'_>> {
         let players = self.players.inner.read();
         ids.map(|id| ResolvedPlayer {
             registry: self.players.as_ref(),
@@ -815,9 +841,11 @@ impl Leaderboard {
         scores.clear();
         scores.reserve(players.len());
         let state = self.state.lock();
-        scores.extend(players.iter().map(|player| {
-            player.index_for(self).and_then(|i| state.scores.get(i))
-        }));
+        scores.extend(
+            players
+                .iter()
+                .map(|player| player.index_for(self).and_then(|i| state.scores.get(i))),
+        );
     }
 
     /// Return the last published rank, not a read-your-write rank. In particular,
@@ -837,25 +865,23 @@ impl Leaderboard {
     fn get_rank_index(&self, index: u32) -> Option<usize> {
         self.state.lock().scores.get(index)?;
         let data = self.data.read();
-        let players = self.players.inner.read();
         let staff = self.players.staff.read();
-        if !staff.includes_player(players.ids[index as usize]) {
+        if staff.pending {
             return None;
         }
-        let rank = data.ranks.get(index as usize).copied().unwrap_or(0);
-        if rank == 0 {
-            return None;
-        }
+        let position = data.order.position(index)?;
         // Keep the underlying scores current even while staff are hidden, so
         // removing a role restores the player without an XP or play-time update.
-        let hidden_above = staff
-            .player_ids
-            .iter()
-            .filter_map(|id| players.by_id.get(id))
-            .filter_map(|&index| data.ranks.get(index as usize))
-            .filter(|&&hidden_rank| hidden_rank != 0 && hidden_rank < rank)
-            .count();
-        Some(rank as usize - hidden_above)
+        let mut rank = position + 1;
+        for &hidden in &staff.slots {
+            if hidden == index {
+                return None;
+            }
+            if data.order.position(hidden).is_some_and(|p| p < position) {
+                rank -= 1;
+            }
+        }
+        Some(rank)
     }
 
     #[allow(dead_code)]
@@ -867,7 +893,7 @@ impl Leaderboard {
         let Some(old) = state.scores.get(index) else {
             return;
         };
-        state.scores.set(index, None);
+        state.scores.set(index, Some(old), None);
         let wake = Self::queue_change(&mut state, index, Some(old), None);
         drop(state);
         if wake {
@@ -882,24 +908,35 @@ impl Leaderboard {
         if staff.pending {
             return Vec::new();
         }
-        let (raw_skip, filtered_skip) = if staff.player_ids.is_empty() {
-            (offset, 0)
+        // Skip directly to the raw offset, then compensate for hidden rows
+        // in that prefix. This also keeps deep filtered pages cheap.
+        let filtered_skip = if offset == 0 {
+            0
         } else {
-            (0, offset)
+            staff
+                .slots
+                .iter()
+                .filter_map(|&i| data.order.position(i))
+                .filter(|&p| p < offset)
+                .count()
         };
-        data.sorted_players
-            .iter()
-            .skip(raw_skip)
-            .filter(|&&index| !staff.player_ids.contains(&players.ids[index as usize]))
+        let mut page = Vec::with_capacity(limit.min(data.order.len().saturating_sub(offset)));
+        for index in data
+            .order
+            .iter_from(offset)
+            .filter(|&index| {
+                staff.slots.is_empty() || !staff.player_ids.contains(&players.ids[index as usize])
+            })
             .skip(filtered_skip)
             .take(limit)
-            .enumerate()
-            .map(|(position, &index)| LeaderboardEntry {
-                rank: offset + position + 1,
+        {
+            page.push(LeaderboardEntry {
+                rank: offset + page.len() + 1,
                 user_id: players.ids[index as usize],
-                xp: data.scores.get(index).expect("ranked player has a score"),
-            })
-            .collect()
+                xp: data.scores.ranked(index),
+            });
+        }
+        page
     }
 
     pub fn bucket_distribution(&self) -> Vec<BucketDistribution> {
@@ -938,10 +975,77 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "synthetic ranking capacity and synchronous publication benchmark"]
+    fn profile_rank_publication() {
+        use std::hint::black_box;
+        for n in [48_506usize, 1_000_000] {
+            let players = Arc::new(PlayerRegistry::default());
+            players.reserve_players(n);
+            let (board, _rx) = Leaderboard::paused(players, ScoreWidth::Compact);
+            // Coprime stride gives a different registration and ranking order.
+            let xp = |i: usize| (i * 73_939 % n) as i64 * 32;
+            let start = Instant::now();
+            for i in 0..n {
+                board.update(i as i64, xp(i));
+            }
+            flush(&board);
+            println!("rank,{n},initial_ns,{}", start.elapsed().as_nanos());
+            println!("rank,{n},bytes,{}", board.memory_stats().buffer_bytes);
+            let start = Instant::now();
+            let mut checksum = 0;
+            for i in 0..500_000 {
+                checksum += board.get_rank((i * 17_713 % n) as i64).unwrap();
+            }
+            println!(
+                "rank,{n},lookup_ns,{},{}",
+                start.elapsed().as_nanos() / 500_000,
+                checksum
+            );
+            let start = Instant::now();
+            for i in 0..10_000 {
+                black_box(board.get_range(i * 7919 % (n - 100), 100));
+            }
+            println!("rank,{n},page_ns,{}", start.elapsed().as_nanos() / 10_000);
+            for (name, batch, rounds, delta) in [
+                ("local_1", 1, 20000, 1),
+                ("local_128", 128, 1000, 1),
+                ("local_256", 256, 32, 1),
+                ("near_128", 128, 100, 160),
+                ("jump_1", 1, 64, n as i64 * 32),
+                ("jump_64", 64, 6, n as i64 * 32),
+                ("jump_256", 256, 10, n as i64 * 32),
+                ("bulk_5000", 5000, 10, n as i64 * 32),
+            ] {
+                let start = Instant::now();
+                for pass in 0..rounds {
+                    for j in 0..batch {
+                        let i = ((pass / 2 * batch + j) * 17_713 + 321) % n;
+                        board.update(i as i64, xp(i) + if pass % 2 == 0 { delta } else { 0 });
+                    }
+                    flush(&board);
+                }
+                println!(
+                    "rank,{n},{name}_ns,{}",
+                    start.elapsed().as_nanos() / rounds as u128
+                );
+                let page = board.get_range(0, n);
+                assert_eq!(page.len(), n);
+                for (i, entry) in page.iter().enumerate() {
+                    assert_eq!(entry.xp, xp(entry.user_id as usize));
+                    assert_eq!(entry.rank, i + 1);
+                    if i != 0 {
+                        assert!(page[i - 1].xp > entry.xp);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn excluded_users_cannot_enter_any_board_through_direct_or_resolved_updates() {
         let players = Arc::new(PlayerRegistry::default());
         let (wide, _rx) = Leaderboard::paused(players.clone(), ScoreWidth::Wide);
-        let (skill, _rx) = Leaderboard::paused(players.clone(), ScoreWidth::Skill);
+        let (skill, _rx) = Leaderboard::paused(players.clone(), ScoreWidth::Compact);
 
         for &id in EXCLUDED_USERS_FROM_LEADERBOARD.iter() {
             wide.update(id, 10_000);
@@ -974,7 +1078,7 @@ mod tests {
     fn roster_reads_keep_order_and_absence_across_boards() {
         let players = Arc::new(PlayerRegistry::default());
         let (first, _rx) = Leaderboard::paused(players.clone(), ScoreWidth::Wide);
-        let (second, _rx) = Leaderboard::paused(players.clone(), ScoreWidth::Skill);
+        let (second, _rx) = Leaderboard::paused(players.clone(), ScoreWidth::Compact);
         first.update(1, 0);
         second.update(2, -10);
         let roster = first.lookup_players([2, 1, 3, 2].into_iter());
@@ -1011,7 +1115,7 @@ mod tests {
 
         // Dynamically created boards and registry growth share the same stable
         // slot, but membership and published ranks remain independent per board.
-        let (second, _rx) = Leaderboard::paused(players.clone(), ScoreWidth::Skill);
+        let (second, _rx) = Leaderboard::paused(players.clone(), ScoreWidth::Compact);
         assert_eq!(second.get_rank_resolved(&player), None);
         for id in 100..1000 {
             players.register(id);
@@ -1043,7 +1147,10 @@ mod tests {
     #[test]
     fn neighbor_fast_path_matches_directional_search_for_every_destination() {
         for len in 1..=64 {
-            let sorted: Vec<u32> = (0..len).collect();
+            let mut sorted = RankOrder::default();
+            for i in 0..len {
+                sorted.insert(i, i as usize);
+            }
             for old_position in 0..len as usize {
                 for boundary in 0..=len {
                     // The predicate is true before the insertion boundary.
@@ -1055,7 +1162,7 @@ mod tests {
                         boundary as usize - 1
                     };
                     assert_eq!(
-                        sparse_update_position(&sorted, old_position, increasing, |other| *other
+                        sparse_update_position(&sorted, old_position, increasing, |other| other
                             < boundary),
                         expected,
                         "len={len} old={old_position} boundary={boundary}",
@@ -1067,14 +1174,17 @@ mod tests {
 
     #[test]
     fn unchanged_position_needs_at_most_one_comparison() {
-        let sorted: Vec<u32> = (0..4096).collect();
+        let mut sorted = RankOrder::default();
+        for i in 0..4096 {
+            sorted.insert(i, i as usize);
+        }
         for position in [0, 1, 2048, 4095] {
             for increasing in [true, false] {
                 let mut comparisons = 0;
                 let boundary = position + usize::from(!increasing);
                 let result = sparse_update_position(&sorted, position, increasing, |other| {
                     comparisons += 1;
-                    (*other as usize) < boundary
+                    (other as usize) < boundary
                 });
                 assert_eq!(result, position);
                 assert!(
@@ -1186,16 +1296,16 @@ mod tests {
         assert_eq!(data.bucket_counts, buckets);
         assert_eq!(data.scores.len, reference.len());
         assert!(
-            data.sorted_players
-                .iter()
-                .all(|&index| data.scores.get(index).is_some())
+            data.order
+                .iter_from(0)
+                .all(|index| data.scores.get(index).is_some())
         );
     }
 
     #[test]
     fn shared_indices_are_stable_and_absence_is_independent_for_each_board() {
         let players = Arc::new(PlayerRegistry::default());
-        let (skill, _rx) = Leaderboard::paused(Arc::clone(&players), ScoreWidth::Skill);
+        let (skill, _rx) = Leaderboard::paused(Arc::clone(&players), ScoreWidth::Compact);
         let (aggregate, _rx2) = Leaderboard::paused(Arc::clone(&players), ScoreWidth::Wide);
         skill.update(i64::MAX - 1, 0);
         aggregate.update(42, 100);
@@ -1223,7 +1333,7 @@ mod tests {
     #[test]
     fn equal_scores_are_ordered_by_real_player_id_not_registration_index() {
         let (board, _rx) =
-            Leaderboard::paused(Arc::new(PlayerRegistry::default()), ScoreWidth::Skill);
+            Leaderboard::paused(Arc::new(PlayerRegistry::default()), ScoreWidth::Compact);
         let mut expected = BTreeMap::new();
         for id in [300, -20, i64::MAX - 1, 0, 42] {
             board.update(id, 0);
@@ -1246,17 +1356,17 @@ mod tests {
     #[test]
     fn skill_storage_is_narrow_and_unexpected_wide_scores_are_not_truncated() {
         let (board, _rx) =
-            Leaderboard::paused(Arc::new(PlayerRegistry::default()), ScoreWidth::Skill);
+            Leaderboard::paused(Arc::new(PlayerRegistry::default()), ScoreWidth::Compact);
         board.update(1, i64::from(i32::MAX));
         board.update(2, i64::from(i32::MIN));
         flush(&board);
         assert!(matches!(
             board.state.lock().scores.values,
-            ScoreValues::Skill(_)
+            ScoreValues::Compact(_)
         ));
         assert!(matches!(
             board.data.read().scores.values,
-            ScoreValues::Skill(_)
+            ScoreValues::Compact(_)
         ));
         board.update(3, i64::from(i32::MAX) + 1);
         flush(&board);
@@ -1281,7 +1391,7 @@ mod tests {
     #[test]
     fn aggregates_preserve_all_i64_scores_and_zero_membership() {
         let (board, _rx) =
-            Leaderboard::paused(Arc::new(PlayerRegistry::default()), ScoreWidth::Wide);
+            Leaderboard::paused(Arc::new(PlayerRegistry::default()), ScoreWidth::Compact);
         let expected = BTreeMap::from([
             (1, i64::MAX),
             (2, i64::MIN),
@@ -1309,7 +1419,7 @@ mod tests {
         for id in 0..150 {
             players.register(id);
         }
-        let (board, _rx) = Leaderboard::paused(players, ScoreWidth::Skill);
+        let (board, _rx) = Leaderboard::paused(players, ScoreWidth::Compact);
         let mut expected = BTreeMap::new();
         for id in [0, 63, 64, 65, 127, 128, 149] {
             board.update(id, 0);
@@ -1335,7 +1445,7 @@ mod tests {
     #[test]
     fn published_scores_and_ordering_stay_consistent_while_updates_are_pending() {
         let (board, _rx) =
-            Leaderboard::paused(Arc::new(PlayerRegistry::default()), ScoreWidth::Skill);
+            Leaderboard::paused(Arc::new(PlayerRegistry::default()), ScoreWidth::Compact);
         board.update(1, 100);
         board.update(2, 200);
         flush(&board);
@@ -1375,7 +1485,7 @@ mod tests {
     #[test]
     fn batched_merges_match_a_full_sort_after_mixed_changes_and_removals() {
         let (board, _rx) =
-            Leaderboard::paused(Arc::new(PlayerRegistry::default()), ScoreWidth::Skill);
+            Leaderboard::paused(Arc::new(PlayerRegistry::default()), ScoreWidth::Compact);
         let mut reference = BTreeMap::new();
         let mut seed = 42u64;
         for step in 0..10_000 {
@@ -1396,6 +1506,95 @@ mod tests {
         }
         flush(&board);
         verify(&board, &reference);
+    }
+
+    #[test]
+    fn adjacent_gains_cannot_cross_unnoticed_in_a_mostly_stationary_batch() {
+        let (board, _rx) =
+            Leaderboard::paused(Arc::new(PlayerRegistry::default()), ScoreWidth::Compact);
+        let mut reference = (0..20_000)
+            .map(|id| (id, id * 100))
+            .collect::<BTreeMap<_, _>>();
+        for (&id, &xp) in &reference {
+            board.update(id, xp);
+        }
+        flush(&board);
+        for moving in [2, 280] {
+            let mut change = |id, xp| {
+                board.update(id, xp);
+                reference.insert(id, xp);
+            };
+            for id in 0..300 {
+                // The two players in each pair pass one another while both
+                // new scores are still inside the old pair's interval.
+                let delta = if id >= moving {
+                    moving
+                } else if id % 2 == 0 {
+                    80
+                } else {
+                    -80
+                };
+                change(id, id * 100 + delta);
+            }
+            flush(&board);
+            verify(&board, &reference);
+        }
+    }
+
+    #[test]
+    fn wrapped_blocks_stay_exact_across_bulk_merges_ties_and_staff_changes() {
+        let players = Arc::new(PlayerRegistry::default());
+        players.replace_staff(HashSet::from([5, 600, 1500, 2047, 9999]));
+        let (board, _rx) = Leaderboard::paused(players.clone(), ScoreWidth::Compact);
+        let mut reference = BTreeMap::new();
+        for id in 0..2048 {
+            board.update(id, id);
+            reference.insert(id, id);
+        }
+        flush(&board);
+        board.update(0, 3000);
+        reference.insert(0, 3000);
+        flush(&board);
+        let visible: Vec<_> = std::iter::once(0)
+            .chain((1..2048).rev())
+            .filter(|id| ![5, 600, 1500, 2047].contains(id))
+            .collect();
+        for offset in [0, 1, 508, 512, 1024, 2010, 2044, usize::MAX] {
+            let page = board.get_range(offset, 100);
+            assert!(
+                page.iter()
+                    .map(|r| r.user_id)
+                    .eq(visible.iter().copied().skip(offset).take(100))
+            );
+            for entry in page {
+                assert_eq!(board.get_rank(entry.user_id), Some(entry.rank));
+            }
+        }
+        assert_eq!(board.get_rank(1500), None);
+        players.replace_staff(HashSet::new());
+        verify(&board, &reference);
+        board.remove(0);
+        reference.remove(&0);
+        flush(&board);
+        verify(&board, &reference);
+
+        let mut seed = 42u64;
+        for pass in 0..200 {
+            for _ in 0..if pass % 8 == 7 { 500 } else { 64 } {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let id = (seed >> 32) as i64 % 4096;
+                if seed.is_multiple_of(5) {
+                    board.remove(id);
+                    reference.remove(&id);
+                } else {
+                    let xp = ((seed >> 16) % 70) as i64 - 10;
+                    board.update(id, xp);
+                    reference.insert(id, xp);
+                }
+            }
+            flush(&board);
+            verify(&board, &reference);
+        }
     }
 
     #[test]
@@ -1478,7 +1677,7 @@ mod tests {
         use std::mem::size_of;
         fn score_bytes(scores: &Scores) -> usize {
             let values = match &scores.values {
-                ScoreValues::Skill(values) => values.capacity() * size_of::<i32>(),
+                ScoreValues::Compact(values) => values.capacity() * size_of::<i32>(),
                 ScoreValues::Wide(values) => values.capacity() * size_of::<i64>(),
             };
             values + scores.present.capacity() * size_of::<u64>()
@@ -1488,15 +1687,12 @@ mod tests {
             let data = board.data.read();
             score_bytes(&state.scores)
                 + score_bytes(&data.scores)
-                + (data.sorted_players.capacity()
-                    + data.scratch.capacity()
-                    + data.ranks.capacity()
-                    + data.updated_players.capacity())
-                    * size_of::<u32>()
+                + data.order.buffer_bytes()
+                + data.updated_players.capacity() * size_of::<u32>()
         }
         const PLAYERS: usize = 48_506;
         let players = Arc::new(PlayerRegistry::default());
-        let (skill, _rx) = Leaderboard::paused(Arc::clone(&players), ScoreWidth::Skill);
+        let (skill, _rx) = Leaderboard::paused(Arc::clone(&players), ScoreWidth::Compact);
         let (aggregate, _rx2) = Leaderboard::paused(players, ScoreWidth::Wide);
         for id in 0..PLAYERS as i64 {
             skill.update(id, id % 10_000);
@@ -1560,7 +1756,7 @@ mod tests {
             SPARSE_UPDATE_LIMIT + 1,
         ] {
             let (board, _rx) =
-                Leaderboard::paused(Arc::new(PlayerRegistry::default()), ScoreWidth::Skill);
+                Leaderboard::paused(Arc::new(PlayerRegistry::default()), ScoreWidth::Compact);
             let mut reference = (1..=600)
                 .map(|id| (id, id * 10))
                 .collect::<BTreeMap<_, _>>();
@@ -1614,17 +1810,14 @@ mod tests {
     fn shared_worker_publishes_independent_boards_and_dynamic_registrations() {
         let worker = RankingWorker::new();
         let players = Arc::new(PlayerRegistry::default());
-        let first = Leaderboard::with_worker(Arc::clone(&players), ScoreWidth::Skill, &worker);
+        let first = Leaderboard::with_worker(Arc::clone(&players), ScoreWidth::Compact, &worker);
         let second = Leaderboard::with_worker(Arc::clone(&players), ScoreWidth::Wide, &worker);
         for id in 1..=300 {
             first.update(id, id);
             second.update(id, id * 2);
         }
-        wait_for(|| {
-            first.data.read().sorted_players.len() == 300
-                && second.data.read().sorted_players.len() == 300
-        });
-        let third = Leaderboard::with_worker(players, ScoreWidth::Skill, &worker);
+        wait_for(|| first.data.read().order.len() == 300 && second.data.read().order.len() == 300);
+        let third = Leaderboard::with_worker(players, ScoreWidth::Compact, &worker);
         first.update(1, 0);
         second.remove(1);
         third.update(1, 500);
@@ -1633,7 +1826,7 @@ mod tests {
                 .get_range(299, 1)
                 .first()
                 .is_some_and(|entry| entry.user_id == 1 && entry.xp == 0)
-                && second.data.read().sorted_players.len() == 299
+                && second.data.read().order.len() == 299
                 && third.get_rank(1) == Some(1)
         });
         verify(
@@ -1651,7 +1844,7 @@ mod tests {
         let worker = RankingWorker::new();
         let board = Leaderboard::with_worker(
             Arc::new(PlayerRegistry::default()),
-            ScoreWidth::Skill,
+            ScoreWidth::Compact,
             &worker,
         );
         for id in 1..=100 {
@@ -1667,8 +1860,8 @@ mod tests {
     fn stop_during_publication_refreshes_already_visited_boards() {
         let worker = RankingWorker::new();
         let players = Arc::new(PlayerRegistry::default());
-        let first = Leaderboard::with_worker(players.clone(), ScoreWidth::Skill, &worker);
-        let second = Leaderboard::with_worker(players, ScoreWidth::Skill, &worker);
+        let first = Leaderboard::with_worker(players.clone(), ScoreWidth::Compact, &worker);
+        let second = Leaderboard::with_worker(players, ScoreWidth::Compact, &worker);
         let blocked = second.data.write();
         first.update(1, 1);
         second.update(2, 2);
@@ -1688,7 +1881,7 @@ mod tests {
         let worker = RankingWorker::new();
         let board = Leaderboard::with_worker(
             Arc::new(PlayerRegistry::default()),
-            ScoreWidth::Skill,
+            ScoreWidth::Compact,
             &worker,
         );
         board.update(1, 100);
@@ -1705,7 +1898,7 @@ mod tests {
         let worker = RankingWorker::new();
         let board = Leaderboard::with_worker(
             Arc::new(PlayerRegistry::default()),
-            ScoreWidth::Skill,
+            ScoreWidth::Compact,
             &worker,
         );
         drop(worker);
@@ -1726,7 +1919,7 @@ mod tests {
         for id in 0..1_000 {
             players.register(id);
         }
-        let (board, _rx) = Leaderboard::paused(players, ScoreWidth::Skill);
+        let (board, _rx) = Leaderboard::paused(players, ScoreWidth::Compact);
         board.update(999, 0);
         let pending = board.memory_stats();
         assert_eq!(pending.active_players, 1);
@@ -1744,7 +1937,7 @@ mod tests {
     fn capacity_hint_reserves_without_creating_players_or_scores() {
         let players = Arc::new(PlayerRegistry::default());
         players.reserve_players(1_000);
-        let (board, _rx) = Leaderboard::paused(Arc::clone(&players), ScoreWidth::Skill);
+        let (board, _rx) = Leaderboard::paused(Arc::clone(&players), ScoreWidth::Compact);
         assert_eq!(players.len(), 0);
         assert!(players.inner.read().ids.capacity() >= 1_000);
         assert!(players.inner.read().by_id.capacity() >= 1_000);
@@ -1759,6 +1952,23 @@ mod tests {
         flush(&board);
         assert_eq!(board.memory_stats().buffer_bytes, before);
         verify(&board, &(0..1_000).map(|id| (id, id)).collect());
+    }
+
+    #[test]
+    fn one_extra_player_does_not_double_all_reserved_arrays() {
+        let players = Arc::new(PlayerRegistry::default());
+        players.reserve_players(48_506);
+        let (board, _rx) = Leaderboard::paused(players, ScoreWidth::Compact);
+        for id in 0..48_506 {
+            board.update(id, id);
+        }
+        flush(&board);
+        let before = board.memory_stats().buffer_bytes;
+        assert!(before < 48_506 * 17);
+        board.update(48_506, 48_506);
+        flush(&board);
+        assert_eq!(board.get_rank(48_506), Some(1));
+        assert!(board.memory_stats().buffer_bytes < before * 6 / 5);
     }
 
     #[test]
@@ -1796,12 +2006,12 @@ mod tests {
             &system.time_played,
             &system.time_signed_in,
         ] {
-            assert!(board.data.read().ranks.capacity() >= 1_000);
+            assert!(board.data.read().order.buffer_bytes() >= 8_000);
             assert_eq!(board.memory_stats().active_players, 0);
         }
         for id in [1, 2] {
             let board = system.skill_leaderboard(id).unwrap();
-            assert!(board.data.read().ranks.capacity() >= 1_000);
+            assert!(board.data.read().order.buffer_bytes() >= 8_000);
             assert_eq!(board.memory_stats().score_slots, 0);
         }
     }

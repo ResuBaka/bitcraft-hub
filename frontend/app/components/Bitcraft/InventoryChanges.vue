@@ -5,6 +5,7 @@ import type { InventoryChangelog } from "~/types/InventoryChangelog";
 import type { ItemsAndCargollResponse } from "~/types/ItemsAndCargollResponse";
 import type { ItemType } from "~/types/ItemType";
 import type { PlayerUsernameStateResponse } from "~/types/PlayerUsernameStateResponse";
+import { inventoryLabels } from "~/utils/itemCatalog";
 
 const props = withDefaults(
   defineProps<{
@@ -105,18 +106,12 @@ onMounted(() => {
   emitRangeChanged();
 });
 
-const tableRows = computed(() =>
-  props.items
-    ? props.items.map((item) => ({
-        ...item,
-        timestamp: Date.parse(item.timestamp),
-      }))
-    : [],
-);
-
 const pagedRows = computed(() => {
   const start = (page.value - 1) * pageSize;
-  return tableRows.value.slice(start, start + pageSize);
+  return props.items.slice(start, start + pageSize).map((item) => ({
+    ...item,
+    timestamp: Date.parse(item.timestamp),
+  }));
 });
 
 const nDate = Intl.DateTimeFormat(undefined, {
@@ -182,10 +177,11 @@ function timeAgo(date: number) {
 }
 
 const historyKey = `inventory-history-labels:${useId()}`;
-const { data: ItemAndCargoFetch } = useActiveFetchMsPack<ItemsAndCargollResponse>(
+const { data: itemLabels } = useActiveFetchMsPack<ItemsAndCargollResponse, ReturnType<typeof inventoryLabels>>(
   `${historyKey}:items`,
   () => props.items.some((row) => row.old_item_id != null || row.new_item_id != null),
   () => "/api/bitcraft/itemsAndCargo/all",
+  { transform: inventoryLabels },
 );
 const { data: PlayerUsernameStateFetch } = useActiveFetchMsPack<PlayerUsernameStateResponse>(
   `${historyKey}:players`,
@@ -218,22 +214,8 @@ const columns = [
 ];
 
 function getItemOrCargoName(item_id: number, item_type: ItemType) {
-  if (ItemAndCargoFetch.value === undefined) {
-    return;
-  }
-  if (item_type === "Item") {
-    const itemDesc = ItemAndCargoFetch.value.item_desc[item_id];
-    if (itemDesc === undefined) {
-      return `${item_id}`;
-    }
-    return `${itemDesc.name} ${Array.from(itemDesc.rarity)[0]}`;
-  } else {
-    const cargoDesc = ItemAndCargoFetch.value.cargo_desc[item_id];
-    if (cargoDesc === undefined) {
-      return `${item_id}`;
-    }
-    return `${cargoDesc.name} ${Array.from(cargoDesc.rarity)[0]}`;
-  }
+  if (!itemLabels.value) return;
+  return itemLabels.value[item_type][item_id] ?? `${item_id}`;
 }
 
 function getUsername(user_id: bigint) {
@@ -381,8 +363,8 @@ watch(
         </span>
       </template>
     </UTable>
-    <div v-if="tableRows.length > pageSize" class="flex justify-center">
-      <UPagination v-model:page="page" :total="tableRows.length" :items-per-page="pageSize" />
+    <div v-if="items.length > pageSize" class="flex justify-center">
+      <UPagination v-model:page="page" :total="items.length" :items-per-page="pageSize" />
     </div>
   </div>
 </template>

@@ -6,6 +6,7 @@ const IN_BROWSER = typeof window !== "undefined";
 export type ConfigState = {
   version: 1;
   theme: string;
+  background_grain: boolean;
   websocket: {
     enabled_default: boolean;
   };
@@ -20,6 +21,7 @@ export type HighlightedEntity = { id: string; name: string };
 export const DEFAULT_CONFIG: ConfigState = {
   version: 1,
   theme: "system",
+  background_grain: false,
   websocket: {
     enabled_default: false,
   },

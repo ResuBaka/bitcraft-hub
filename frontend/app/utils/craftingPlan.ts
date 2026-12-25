@@ -1,18 +1,36 @@
 import type { RecipesAllResponse } from "../types/RecipesAllResponse";
 import type { ExtractionRecipeResponse } from "../types/ExtractionRecipeResponse";
 import type { ItemStack } from "../types/ItemStack";
+import type { ItemDesc } from "../types/ItemDesc";
 import type { ItemType } from "../types/ItemType";
-import { resolveDropOutcomes } from "./dropEstimates";
-import type { ExperienceStackF32 } from "../types/ExperienceStackF32";
+import { indexDropOutcomes } from "./dropEstimates";
+import { projectDescriptions } from "./itemCatalog";
 
-export type RecipeMetadata = Omit<RecipesAllResponse, "recipes">;
+export type RecipeDescription = Pick<ItemDesc, "name" | "tier" | "rarity" | "icon_asset_name">;
+export type RecipeItem = RecipeDescription & Pick<ItemDesc, "id" | "tag" | "item_list_id">;
+export type RecipeMetadata = {
+  item_desc: Record<number, RecipeItem>;
+  cargo_desc: Record<number, RecipeDescription>;
+  item_list_desc: RecipesAllResponse["item_list_desc"];
+};
 export type CraftingCatalog = RecipeMetadata & { graph: CraftingGraph };
 
 // Normalize at the fetch boundary so the page keeps the graph, not the
 // thousands of original recipe rows and their unused requirements as well.
 export function buildCraftingCatalog(data: RecipesAllResponse): CraftingCatalog {
-  const { item_desc, cargo_desc, item_list_desc } = data;
-  return { item_desc, cargo_desc, item_list_desc, graph: buildCraftingGraph(data) };
+  return {
+    item_desc: projectDescriptions(
+      data.item_desc,
+      ({ id, name, tier, rarity, icon_asset_name, tag, item_list_id }) => ({
+        id, name, tier, rarity, icon_asset_name, tag, item_list_id,
+      }),
+    ),
+    cargo_desc: projectDescriptions(data.cargo_desc, ({ name, tier, rarity, icon_asset_name }) => ({
+      name, tier, rarity, icon_asset_name,
+    })),
+    item_list_desc: data.item_list_desc,
+    graph: buildCraftingGraph(data),
+  };
 }
 
 export type ResourceEffort = Record<string, number>;
@@ -24,7 +42,7 @@ export type GraphRecipe = Readonly<{
   id: number;
   name: string;
   actions: number;
-  experience: readonly ExperienceStackF32[] | undefined;
+  experiencePerProgress: number | undefined;
   ingredients: readonly CraftingIngredient[];
   outputs: readonly CraftingIngredient[];
   kind: "craft" | "recraft" | "scrap";
@@ -67,9 +85,15 @@ export type CraftingGraph = {
 export function buildCraftingGraph(data: RecipesAllResponse): CraftingGraph {
   const items = new Map<string, BuildingGraphItem>();
   const recipes = new Map<number, GraphRecipe>();
+  // Use numeric IDs during construction and ranking. Allocate each public
+  // string key once, and let these temporary indexes go with the builder.
+  const byType = {
+    Item: new Map<number, BuildingGraphItem>(),
+    Cargo: new Map<number, BuildingGraphItem>(),
+  };
   function getItem(type: ItemType, id: number) {
-    const key = itemKey(type, id);
-    let item = items.get(key);
+    const index = byType[type];
+    let item = index.get(id);
     if (!item) {
       const name = type === "Item" ? data.item_desc[id]?.name : data.cargo_desc[id]?.name;
       item = {
@@ -87,7 +111,8 @@ export function buildCraftingGraph(data: RecipesAllResponse): CraftingGraph {
           (data.item_list_desc[data.item_desc[id]?.item_list_id ?? 0]?.possibilities.length ?? 0) >
             1,
       };
-      items.set(key, item);
+      index.set(id, item);
+      items.set(itemKey(type, id), item);
     }
     return item;
   }
@@ -108,8 +133,10 @@ export function buildCraftingGraph(data: RecipesAllResponse): CraftingGraph {
       id: source.id,
       name: source.name,
       actions: source.actions_required,
-      experience:
-        source.is_passive && source.building_requirement ? [] : source.experience_per_progress,
+      experiencePerProgress:
+        source.is_passive && source.building_requirement
+          ? 0
+          : source.experience_per_progress && (source.experience_per_progress[0]?.quantity ?? 0),
       ingredients,
       outputs: source.crafted_item_stacks,
       kind: /^scrap\b/i.test(source.name)
@@ -123,12 +150,8 @@ export function buildCraftingGraph(data: RecipesAllResponse): CraftingGraph {
     // outputs need probability expansion and merging of repeated items.
     const single = recipe.outputs.length === 1 ? recipe.outputs[0] : undefined;
     const direct = single && (single.item_type !== "Item" || !data.item_desc[single.item_id]?.item_list_id);
-    const outcomes = direct ? undefined : new Map(
-      resolveDropOutcomes(recipe.outputs, data).outcomes.map((output) => [
-        itemKey(output.type, output.id),
-        output,
-      ]),
-    );
+    const outcomes = direct ? undefined : indexDropOutcomes(recipe.outputs, data).outcomes;
+    const recrafting = /recraft/i.test(recipe.name);
     for (const ingredient of ingredients) getItem(ingredient.item_type, ingredient.item_id);
     // The first consumed stack is the existing item being operated on, not a
     // scrap/solvent catalyst. Index operations by that input, not their outputs.
@@ -136,15 +159,15 @@ export function buildCraftingGraph(data: RecipesAllResponse): CraftingGraph {
       getItem(ingredients[0].item_type, ingredients[0].item_id).operations.push(recipe.id);
     }
 
-    function addOutput(stack: CraftingIngredient, lists: Set<number>) {
+    function addOutput(stack: CraftingIngredient, lists?: Set<number>) {
       if (!(stack.quantity > 0)) return;
       const item = getItem(stack.item_type, stack.item_id);
-      const key = `${recipe.id}:${stack.quantity}`;
-      if (!item.recipes.some((output) => output.recipeId === recipe.id)) {
+      // All outputs of this recipe are visited together, including nested lists.
+      if (item.recipes.at(-1)?.recipeId !== recipe.id) {
         const outcome = outcomes?.get(itemKey(stack.item_type, stack.item_id));
         const expectedQuantity = outcome?.expectedQuantity ?? stack.quantity;
         const edge: RecipeOutput = {
-          key,
+          key: `${recipe.id}:${stack.quantity}`,
           recipeId: recipe.id,
           quantity: stack.quantity,
           expectedQuantity,
@@ -156,7 +179,7 @@ export function buildCraftingGraph(data: RecipesAllResponse): CraftingGraph {
             : stack.quantity,
           minQuantity: outcome?.minQuantity ?? stack.quantity,
           recrafting:
-            /recraft/i.test(recipe.name) ||
+            recrafting ||
             ingredients.some(
               (input) => input.item_type === stack.item_type && input.item_id === stack.item_id,
             ),
@@ -166,9 +189,10 @@ export function buildCraftingGraph(data: RecipesAllResponse): CraftingGraph {
         if (recipe.kind === "craft" && !edge.recrafting) item.craftingRecipes.push(edge);
       }
       const listId = stack.item_type === "Item" ? data.item_desc[stack.item_id]?.item_list_id : 0;
-      if (!listId || lists.has(listId)) return;
+      if (!listId || lists?.has(listId)) return;
       const list = data.item_list_desc[listId];
       if (!list) return;
+      lists ??= new Set();
       lists.add(listId);
       for (const possibility of list.possibilities) {
         if (!(possibility.probability > 0)) continue;
@@ -176,77 +200,72 @@ export function buildCraftingGraph(data: RecipesAllResponse): CraftingGraph {
       }
       lists.delete(listId);
     }
-    for (const output of source.crafted_item_stacks) addOutput(output, new Set());
+    for (const output of source.crafted_item_stacks) addOutput(output);
   }
 
-  // Relax ranks through the AND/OR graph, not through all possible paths. A
-  // finite rank identifies a productive route; self-recrafting cannot create one.
-  const dependents = new Map<
-    BuildingGraphItem,
-    { output: BuildingGraphItem; inputs: BuildingGraphItem[] }[]
-  >();
+  // Process inputs in breadth-first order. The last input to become available
+  // determines a recipe's rank, so the first recipe to reach an item wins its
+  // minimum rank. Cycles without a productive route stay at Infinity.
+  const dependents = new Map<BuildingGraphItem, { output: BuildingGraphItem; pending: number }[]>();
   const queue: BuildingGraphItem[] = [];
-  function update(item: BuildingGraphItem, rank: number) {
-    if (rank >= item.rank) return;
+  function enqueue(item: BuildingGraphItem, rank: number) {
+    if (item.rank !== Infinity) return;
     item.rank = rank;
     queue.push(item);
   }
   for (const item of items.values()) {
-    if (!item.craftingRecipes.length || item.gatherOnly) update(item, 0);
+    if (!item.craftingRecipes.length || item.gatherOnly) enqueue(item, 0);
+  }
+  for (const item of items.values()) {
+    if (item.rank === 0) continue;
     for (const output of item.craftingRecipes) {
-      const recipe = recipes.get(output.recipeId)!;
-      const inputs = [
-        ...new Set(recipe.ingredients.map((input) => getItem(input.item_type, input.item_id))),
-      ];
-      const dependent = { output: item, inputs };
-      if (!inputs.length) update(item, 1);
-      for (const input of inputs) {
-        const entries = dependents.get(input) ?? [];
+      const inputs = recipes.get(output.recipeId)!.ingredients;
+      if (!inputs.length) {
+        enqueue(item, 1);
+        continue;
+      }
+      // Repeated stacks count once per occurrence on both sides of the counter.
+      const dependent = { output: item, pending: inputs.length };
+      for (const stack of inputs) {
+        const input = getItem(stack.item_type, stack.item_id);
+        let entries = dependents.get(input);
+        if (!entries) {
+          entries = [];
+          dependents.set(input, entries);
+        }
         entries.push(dependent);
-        dependents.set(input, entries);
       }
     }
   }
   for (let i = 0; i < queue.length; i++) {
-    for (const { output, inputs } of dependents.get(queue[i]!) ?? []) {
-      update(output, 1 + Math.max(0, ...inputs.map((input) => input.rank)));
+    const item = queue[i]!;
+    for (const dependent of dependents.get(item) ?? []) {
+      if (--dependent.pending === 0) enqueue(dependent.output, item.rank + 1);
     }
   }
-  // Among equally shallow productive routes, prefer the lower expected crafting
-  // action cost, including prerequisite rarity odds. Rank order keeps this DAG-
-  // based; it never explores alternative trees or recrafting cycles.
+  // The queue is already in rank order. Among equally shallow routes, prefer
+  // the lower expected action cost, including prerequisite rarity odds.
   const unitCosts = new Map<BuildingGraphItem, number>();
-  for (const item of [...items.values()].sort((a, b) => a.rank - b.rank)) {
-    if (!item.craftingRecipes.length || item.gatherOnly) {
+  for (const item of queue) {
+    if (item.rank === 0) {
       unitCosts.set(item, 0);
       continue;
     }
-    let bestRank = Infinity;
     let bestCost = Infinity;
     for (const output of item.craftingRecipes) {
       const recipe = recipes.get(output.recipeId)!;
-      const rank =
-        1 +
-        Math.max(
-          0,
-          ...recipe.ingredients.map(
-            (input) => items.get(itemKey(input.item_type, input.item_id))!.rank,
-          ),
-        );
-      if (!Number.isFinite(rank)) continue;
-      const cost =
-        (recipe.actions +
-          recipe.ingredients.reduce(
-            (sum, input) =>
-              sum +
-              input.quantity *
-                (unitCosts.get(items.get(itemKey(input.item_type, input.item_id))!) ?? Infinity),
-            0,
-          )) /
-        output.expectedQuantity;
-      if (rank < bestRank || (rank === bestRank && cost < bestCost)) {
+      let rank = 1;
+      let inputCost = 0;
+      for (const stack of recipe.ingredients) {
+        const input = getItem(stack.item_type, stack.item_id);
+        rank = Math.max(rank, input.rank + 1);
+        if (rank > item.rank) break;
+        inputCost += stack.quantity * unitCosts.get(input)!;
+      }
+      if (rank !== item.rank) continue;
+      const cost = (recipe.actions + inputCost) / output.expectedQuantity;
+      if (item.defaultRecipe === null || cost < bestCost) {
         item.defaultRecipe = output.key;
-        bestRank = rank;
         bestCost = cost;
       }
     }
@@ -557,12 +576,12 @@ export function buildCraftingPlan(
     node.attempts = estimateCraftingAttempts(output, needed, expectedDemand);
     node.actions = recipe.actions * node.attempts;
     node.totalActions = node.actions;
-    node.experienceIncomplete = recipe.experience == null;
+    node.experienceIncomplete = recipe.experiencePerProgress == null;
     node.stepExperienceKnown = !node.experienceIncomplete;
-    if (recipe.experience)
+    if (recipe.experiencePerProgress != null)
       node.experience = node.totalExperience = estimateXp(
         node.actions,
-        recipe.experience[0]?.quantity ?? 0,
+        recipe.experiencePerProgress,
         averageDemand,
       );
     ancestors.add(key);

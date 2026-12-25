@@ -1,5 +1,5 @@
 use super::{DbBackend, NonZeroUsize, Statement, Writer};
-use entity::{deployable_state, experience_state, progressive_action_state};
+use entity::{deployable_state, experience_state, progressive_action_state, traveler_task_state};
 
 pub(crate) fn experience(rows: &[experience_state::Model]) -> Statement {
     arrays!(rows, "INSERT INTO experience_state (entity_id, skill_id, experience, region)
@@ -9,9 +9,8 @@ pub(crate) fn experience(rows: &[experience_state::Model]) -> Statement {
 }
 
 #[cfg(test)]
-use entity::{building_state, traveler_task_state};
+use entity::building_state;
 
-#[cfg(test)]
 pub(crate) fn traveler_tasks(rows: &[traveler_task_state::Model]) -> Statement {
     arrays!(rows, "INSERT INTO traveler_task_state (entity_id, player_entity_id, traveler_id, task_id, completed, region)
         SELECT * FROM unnest($1::bigint[], $2::bigint[], $3::integer[], $4::integer[], $5::boolean[], $6::smallint[])
@@ -41,8 +40,8 @@ pub(crate) fn deployable_writer() -> Writer<'static, deployable_state::Entity> {
     }
 }
 
-fn deployables(rows: &[deployable_state::Model]) -> Statement {
-    // As in the live writer, appearance_override_id is insert-only on conflict.
+pub(crate) fn deployables(rows: &[deployable_state::Model]) -> Statement {
+    // appearance_override_id is insert-only on conflict.
     arrays!(rows, "INSERT INTO deployable_state (entity_id, owner_id, claim_entity_id, direction,
             deployable_description_id, nickname, hidden, appearance_override_id, region)
         SELECT * FROM unnest($1::bigint[], $2::bigint[], $3::bigint[], $4::integer[], $5::integer[], $6::text[],

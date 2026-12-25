@@ -118,6 +118,12 @@ Graceful shutdown drains accepted rows and flushes partial batches without
 waiting for that timer. A crash can still lose queued rows. Craft and claim
 event writers expose `worker_db_flush_rows` to measure the resulting SQL batch sizes.
 
+Player and username removals have a 30-second grace period for regional
+transfers. On shutdown the workers flush confirmed removals and retain
+unconfirmed rows in PostgreSQL. The next complete source snapshot checks
+them again. A genuine deletion may remain visible until that snapshot and
+another grace period have elapsed.
+
 Inventory **snapshot** upserts flush at the existing 3,000-row comparison
 boundary or earlier when the next changed row would put the estimated bind
 payload over **1 MiB**. Configure the byte budget with
@@ -135,8 +141,23 @@ After migrations, the API opens the global SpacetimeDB connection and up to
 from PostgreSQL. The sockets process handshake and disconnect events during
 that load. Table subscriptions and HTTP serving start only after the load
 succeeds, so live updates cannot be overwritten by the startup reads.
+Ranking reconstruction begins as soon as the player and skill streams
+finish. Independent caches can load alongside it. The global connection
+looks up existing PostgreSQL partitions during startup and adds any
+cache-only regions after the baseline is ready.
 
-Two positive limits under `[spacetimedb]` control regional startup. Both default to `1`:
+By default, upstream synchronization shares the server's Tokio runtime.
+For experiments, `sync_threads = 1` under `[spacetimedb]` (or
+`BITCRAFT_HUB_API__SPACETIMEDB__SYNC_THREADS=1`) gives the global and
+regional SDK connections, table workers and their database writers a
+separate runtime with one async worker. A larger positive value gives it
+more workers. Omit the setting to restore shared scheduling. HTTP, client
+WebSockets, broadcasting and the separate map resource sync stay on the
+main runtime. This does not pin a CPU or limit SDK burst decoding, blocking
+operations or Rayon. The [replay results](rust/api-server/api/benches/backend/sync-threads.md)
+show lower CPU use but slower catch-up and longer HTTP tail latency.
+
+Two positive limits under `[spacetimedb]` control regional startup. Both default to `3`:
 
 - `handshake_slots` (`BITCRAFT_HUB_API__SPACETIMEDB__HANDSHAKE_SLOTS`) limits
   how many regions can connect or wait for a snapshot slot at once.
@@ -146,8 +167,15 @@ Two positive limits under `[spacetimedb]` control regional startup. Both default
 With `handshake_slots = 2` and `startup_slots = 3`, three regions can load
 snapshots while two more connect and wait to subscribe. First attempts acquire
 handshake slots in configuration order. Reconnects share both limits. By default,
-a region releases its snapshot slot when the SDK reports its snapshot applied
-or the attempt ends. The global connection uses no regional slots.
+a region releases its snapshot slot after the core snapshot callbacks
+finish or the attempt ends. Set both limits to `1` for serial startup on
+smaller hosts. The global connection uses no regional slots.
+
+The API requests the core snapshot first, with a 180-second deadline.
+Equipment presets, activity, health/stamina/buffs and character stats
+become available independently. An optional reply still missing 30 seconds
+after core readiness triggers a warning. Late replies still apply on the
+same connection. `region-status` reports core readiness.
 
 A regional disconnect preserves its last in-memory snapshot. The API pauses
 live player updates for that region and excludes its stale claim index from XP
@@ -165,6 +193,25 @@ On memory-constrained hosts, set `wait_for_resource_health = true` under
 resource-health snapshot queued by that attempt. This bounds concurrent
 snapshots but can delay **all tables** in later regions by minutes during a
 cold backfill. Subscribed regions continue processing live events.
+
+**Timing an upgrade.** Use the timestamp of `Starting up server` as the
+baseline. `App state ready` includes the migration check and cache load.
+For each `Regional subscription ready`, `wait_ms` measures the wait for a
+snapshot slot after authentication and cache loading, and `elapsed_ms`
+measures admission through the SDK callbacks. At that point live traffic
+can flow while database workers are still applying snapshots. The global
+connection logs dispatch of shared tables and player names separately from
+the empire snapshot commit.
+
+Check `Reconciled staged resource health snapshot` and, with map sync enabled,
+`Loaded atlas resource subscription snapshot` for **each** region. These
+follow their respective commits. Health snapshots bypass the live batch
+timer. The `worker_initial_queue_seconds` and `worker_initial_processing_seconds`
+metrics for `worker="resource_health_state"` are available with either
+setting of `wait_for_resource_health`. Atlas `writer_wait_ms` measures time
+waiting for the previous region's transaction. Other table workers can
+still be writing; see the [restart replay](rust/api-server/api/benches/backend/service.md#snapshot-only-restarts)
+for how to measure the last database activity under a fixed workload.
 
 When `[spacetimedb].database` is set, the global connection supplies the shared
 description tables (including equipment, tools, food and buffs), player names,
@@ -214,7 +261,11 @@ game reports for the same large map tile; those reports do not carry a tower ID.
 
 With live updates enabled, `[spacetimedb].database` selects the authoritative
 global module. Each successful subscription reconciles the PostgreSQL mirror,
-including rows removed while offline. Under `rust/api-server`, `entity/src/empire.rs`
+including rows removed while offline. A single writer processes empire
+messages in order. One additional message may wait in its queue while the
+SDK processes the directory and shared tables. The writer drains before
+reconnecting; a failed write stops that connection for a fresh snapshot.
+Under `rust/api-server`, `entity/src/empire.rs`
 defines the mirror tables, `entity/src/empire/views.rs` defines the response
 types, and `service/src/query/{empires,watchtowers}.rs` contains their read queries.
 Useful joins for the frontend:
@@ -305,6 +356,10 @@ from the repository root:
 ```
 
 #### WebSocket compatibility and website updates
+
+The main browser socket retries unexpected disconnects indefinitely while
+enabled. The randomized delay starts at 0.75–1 second and doubles up to a
+15-second cap. Opening a connection resets the delay and restores topics.
 
 The browser includes the generated package in its connection URL:
 `/websocket?encoding=Protobuf&protocol=bitcraft.websocket.v1`. An omitted

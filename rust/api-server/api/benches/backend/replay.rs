@@ -115,7 +115,7 @@ async fn replay_backend() {
                 "stamina_state" => paired!(StaminaState, entity_id, 4, |_old, row| {
                     state
                         .player_stats
-                        .stamina(REGION, row.entity_id, Some(row.clone()));
+                        .stamina(REGION, row.entity_id, Some(row.stamina));
                 }),
                 _ => {}
             }

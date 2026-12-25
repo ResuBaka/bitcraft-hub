@@ -5,6 +5,7 @@ import type { RegionStatus } from "~/types/RegionStatus";
 import type { InboundWebSocketMessages } from "~/types/InboundWebSocketMessages";
 import type { OutboundWebSocketMessages } from "~/types/OutboundWebSocketMessages";
 import { claimWebsocketReload } from "~/utils/websocketVersion";
+import { websocketReconnect } from "~/utils/websocketReconnect";
 import { WebsocketTopicRegistry } from "~/utils/websocketTopicRegistry";
 
 export const useWebsocketStore = defineStore("websocket", () => {
@@ -85,11 +86,7 @@ export const useWebsocketStore = defineStore("websocket", () => {
         useFallback(event.reason);
       },
       onMessage: handleMessage,
-      autoReconnect: {
-        retries: 5,
-        delay: 5000,
-        onFailed() {},
-      },
+      autoReconnect: websocketReconnect,
       immediate: false,
       onConnected: (ws) => {
         // Decode binary frames synchronously so ordered deltas stay ordered.

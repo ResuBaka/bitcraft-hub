@@ -1,11 +1,11 @@
 use crate::AppState;
 use crate::websocket::batched_worker::BatchTimer;
-use crate::websocket::snapshot_write::staged;
+use crate::websocket::initial_sync::bigint_keys_filter;
+use crate::websocket::snapshot_write::{Writer, staged, traveler_tasks};
 use crate::websocket::worker_channel::UnboundedReceiver;
 use crate::websocket::{OutboundWebSocketMessages, SpacetimeUpdateMessages, WorkerReceiveMetrics};
 use game_module::module_bindings::TravelerTaskState;
-use migration::sea_query;
-use sea_orm::{ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter};
+use sea_orm::{EntityTrait, QueryFilter};
 use std::time::Duration;
 
 pub(crate) fn start_worker_traveler_task_state(
@@ -16,17 +16,6 @@ pub(crate) fn start_worker_traveler_task_state(
 ) {
     global_app_state.shutdown.clone().spawn_worker(async move {
         let receive_metrics = WorkerReceiveMetrics::new("traveler_task_state");
-        let on_conflict =
-            sea_query::OnConflict::column(::entity::traveler_task_state::Column::EntityId)
-                .update_columns([
-                    ::entity::traveler_task_state::Column::PlayerEntityId,
-                    ::entity::traveler_task_state::Column::TravelerId,
-                    ::entity::traveler_task_state::Column::TaskId,
-                    ::entity::traveler_task_state::Column::Completed,
-                    ::entity::traveler_task_state::Column::Region,
-                ])
-                .to_owned();
-
         let mut messages = Vec::new();
         let mut messages_delete = Vec::new();
         loop {
@@ -40,13 +29,14 @@ pub(crate) fn start_worker_traveler_task_state(
                         receive_metrics.record(1);
                         match msg {
                             SpacetimeUpdateMessages::Initial { data, database_name, .. } => {
-                                insert_multiple_traveler_task_state(&global_app_state, &on_conflict, &mut messages).await;
+                                insert_multiple_traveler_task_state(&global_app_state, &mut messages).await;
                                 if !messages_delete.is_empty()
                                     && let Err(error) = ::entity::traveler_task_state::Entity::delete_many()
-                                        .filter(::entity::traveler_task_state::Column::EntityId.is_in(std::mem::take(&mut messages_delete)))
+                                        .filter(bigint_keys_filter(entity::traveler_task_state::Column::EntityId, &messages_delete))
                                         .exec(&global_app_state.conn).await {
                                     tracing::error!(%error, "Could not flush traveler task deletes before initial sync");
                                 }
+                                messages_delete.clear();
                                 let incoming = data.into_iter().map(|value| ::entity::traveler_task_state::ModelBuilder::new(value).with_region(database_name).build());
                                 if let Err(error) = staged::TASKS.reconcile(
                                     &global_app_state.conn, database_name, batch_size, incoming,
@@ -54,32 +44,22 @@ pub(crate) fn start_worker_traveler_task_state(
                                     tracing::error!(%error, region = database_name, "Could not reconcile initial traveler tasks");
                                 }
                             }
-                            SpacetimeUpdateMessages::Insert { new, database_name, .. } => {
+                            SpacetimeUpdateMessages::Insert { new, database_name, .. }
+                            | SpacetimeUpdateMessages::Update { new, database_name, .. } => {
                                 let model: ::entity::traveler_task_state::Model = ::entity::traveler_task_state::ModelBuilder::new(new).with_region(database_name).build();
 
                                 let _ = global_app_state.tx.send(OutboundWebSocketMessages::TravelerTaskState(model.clone()));
 
                                 queue_upsert(&mut messages, &mut messages_delete, model);
                                 if messages.len() >= batch_size {
-                                    insert_multiple_traveler_task_state(&global_app_state, &on_conflict, &mut messages)
-                                        .await;
-                                }
-                            }
-                            SpacetimeUpdateMessages::Update { new, database_name, .. } => {
-                                let model: ::entity::traveler_task_state::Model = ::entity::traveler_task_state::ModelBuilder::new(new).with_region(database_name).build();
-
-                                let _ = global_app_state.tx.send(OutboundWebSocketMessages::TravelerTaskState(model.clone()));
-
-                                queue_upsert(&mut messages, &mut messages_delete, model);
-                                if messages.len() >= batch_size {
-                                    insert_multiple_traveler_task_state(&global_app_state, &on_conflict, &mut messages)
+                                    insert_multiple_traveler_task_state(&global_app_state, &mut messages)
                                         .await;
                                 }
                             }
                             SpacetimeUpdateMessages::Remove { delete, .. } => {
                                 let model: ::entity::traveler_task_state::Model = ::entity::traveler_task_state::ModelBuilder::new(delete).build();
                                 let id = model.entity_id;
-                                let _ = global_app_state.tx.send(OutboundWebSocketMessages::TravelerTaskStateDelete(model.clone()));
+                                let _ = global_app_state.tx.send(OutboundWebSocketMessages::TravelerTaskStateDelete(model));
 
                                 queue_delete(&mut messages, &mut messages_delete, id);
                                 if messages_delete.len() >= batch_size {
@@ -97,20 +77,13 @@ pub(crate) fn start_worker_traveler_task_state(
                 }
             }
 
-            if !messages.is_empty() {
-                insert_multiple_traveler_task_state(&global_app_state, &on_conflict, &mut messages)
-                    .await;
-            }
+            insert_multiple_traveler_task_state(&global_app_state, &mut messages).await;
 
             if !messages_delete.is_empty() {
                 tracing::debug!("TravelerTaskState::Remove");
                 for chunk_ids in messages_delete.chunks(1000) {
-                    let chunk_ids = chunk_ids.to_vec();
                     if let Err(error) = ::entity::traveler_task_state::Entity::delete_many()
-                        .filter(
-                            ::entity::traveler_task_state::Column::EntityId
-                                .is_in(chunk_ids.clone()),
-                        )
+                        .filter(bigint_keys_filter(entity::traveler_task_state::Column::EntityId, chunk_ids))
                         .exec(&global_app_state.conn)
                         .await
                     {
@@ -160,22 +133,12 @@ fn queue_delete(
 
 async fn insert_multiple_traveler_task_state(
     global_app_state: &AppState,
-    on_conflict: &sea_query::OnConflict,
     messages: &mut Vec<::entity::traveler_task_state::Model>,
 ) {
-    if messages.is_empty() {
-        return;
-    }
-    let insert = ::entity::traveler_task_state::Entity::insert_many(
-        std::mem::take(messages)
-            .into_iter()
-            .map(|model| model.into_active_model()),
-    )
-    .on_conflict(on_conflict.clone())
-    .exec(&global_app_state.conn)
-    .await;
-
-    if let Err(err) = insert {
+    if let Err(err) = Writer::<entity::traveler_task_state::Entity>::Fixed(traveler_tasks)
+        .write(&global_app_state.conn, messages)
+        .await
+    {
         tracing::error!("Error inserting TravelerTaskState: {}", err)
     }
 }
@@ -183,8 +146,8 @@ async fn insert_multiple_traveler_task_state(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use entity::traveler_task_state::{Column, Entity, Model};
-    use sea_orm::{DbBackend, MockDatabase, QueryTrait, Transaction};
+    use entity::traveler_task_state::Model;
+    use sea_orm::{DbBackend, MockDatabase, MockExecResult, Transaction};
 
     fn task(entity_id: i64, completed: bool) -> Model {
         Model {
@@ -209,23 +172,15 @@ mod tests {
         assert!(deletes.is_empty());
 
         let db = MockDatabase::new(DbBackend::Postgres)
-            .append_query_results([vec![task(1, true)]])
+            .append_exec_results([MockExecResult::default()])
             .into_connection();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let state = AppState::new(db, tx, Default::default());
-        let on_conflict = sea_query::OnConflict::column(Column::EntityId)
-            .update_column(Column::Completed)
-            .to_owned();
-        let mut expected = Entity::insert_many(
-            [task(2, false), task(1, true)].map(IntoActiveModel::into_active_model),
-        )
-        .on_conflict(on_conflict.clone())
-        .build(DbBackend::Postgres);
-        expected.sql.push_str(" RETURNING \"entity_id\"");
-        insert_multiple_traveler_task_state(&state, &on_conflict, &mut messages).await;
+        let expected = traveler_tasks(&[task(2, false), task(1, true)]);
+        insert_multiple_traveler_task_state(&state, &mut messages).await;
         assert!(messages.is_empty());
         assert_eq!(
-            state.conn.into_transaction_log(),
+            state.conn.clone().into_transaction_log(),
             [Transaction::one(expected)]
         );
     }

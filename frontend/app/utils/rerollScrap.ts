@@ -54,19 +54,10 @@ export function buildScrapSources(
   }
 
   const sourceOptions = new Map<string, ScrapSource[]>();
-  // Use the lowest rarity as the family target so every normal craft drop counts.
-  const families = new Map<string, number>();
-  for (const item of catalog.gear.values()) {
-    const key = JSON.stringify([item.tier, item.tag, item.name]);
-    const previous = families.get(key);
-    if (
-      previous === undefined ||
-      rarityRank(item.rarity) < rarityRank(catalog.gear.get(previous)!.rarity)
-    )
-      families.set(key, item.id);
-  }
   const materialPlanner = buildMaterialPlanner(graph, scrapKeys, preferences.recipes);
-  for (const gearId of families.values()) {
+  for (const family of catalog.families.values()) {
+    // Use the lowest rarity as the target so every normal craft drop counts.
+    const gearId = family.reduce((a, b) => rarityRank(b.rarity) < rarityRank(a.rarity) ? b : a).id;
     const outputs = yields.get(gearId);
     if (!outputs?.size) continue;
     const policy = rerollPolicy(catalog, gearId, {

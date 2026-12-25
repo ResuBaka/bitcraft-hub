@@ -2,6 +2,7 @@
 const configStore = useConfigStore();
 const websocketStore = useWebsocketStore();
 const colorMode = useColorMode();
+const open = defineModel<boolean>("open", { default: false });
 
 // Keep the config in sync with the existing appearance selector as well.
 watch(
@@ -20,6 +21,7 @@ useHead(() => {
     /^\d+$/.test(id) ? [`a[href="/claims/${id}"]`] : [],
   );
   return {
+    bodyAttrs: { class: { "with-grain": configStore.background_grain } },
     style: selectors.length
       ? [{
           key: "highlighted-entities",
@@ -31,15 +33,7 @@ useHead(() => {
 </script>
 
 <template>
-  <USlideover title="Settings" description="Preferences are saved automatically in this browser.">
-    <UButton
-      icon="i-lucide-settings"
-      color="neutral"
-      variant="ghost"
-      aria-label="Open settings"
-      title="Settings"
-    />
-
+  <USlideover v-model:open="open" title="Settings" description="Preferences are saved automatically in this browser.">
     <template #body>
       <div class="space-y-8">
         <section class="space-y-4" aria-labelledby="settings-display">
@@ -47,6 +41,11 @@ useHead(() => {
           <UFormField label="Appearance" name="appearance">
             <UColorModeSelect id="appearance" class="w-full" />
           </UFormField>
+          <USwitch
+            v-model="configStore.background_grain"
+            label="Background grain"
+            description="Add a fine texture to the page, cards and panels."
+          />
           <USwitch
             v-model="configStore.show_region_as_number"
             label="Show region numbers"

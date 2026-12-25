@@ -56,6 +56,10 @@ type Plan =
 type Cached = { plan: Plan; expires: number; status: ResourcesStatus };
 type Cluster = ReturnType<typeof placeResourceClusters>[number];
 const compact = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
+const VIEW_REFRESH_MS = 32;
+const REQUEST_INTERVAL_MS = 160;
+const SETTLED_LEAD_MS = 80;
+const LIMITED_INTERVAL_MS = 250;
 
 function paintCluster(style: Style, color: string) {
   const marker = style.getImage() as CircleStyle;
@@ -87,6 +91,19 @@ function shadedResourceIcon(image: HTMLImageElement, scale: number) {
 
 function intersects(a: ClaimDetailBounds, b: ClaimDetailBounds) {
   return a.minX <= b.maxX && a.maxX >= b.minX && a.minZ <= b.maxZ && a.maxZ >= b.minZ;
+}
+
+// A cache preview, a socket reset and a live refresh can all return the
+// same rows. Compare the numeric tuples before rebuilding pixels or geometry.
+function sameRows(a: (number | undefined)[][], b: (number | undefined)[][]) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const left = a[i]!;
+    const right = b[i]!;
+    if (left.length !== right.length) return false;
+    for (let j = 0; j < left.length; j++) if (left[j] !== right[j]) return false;
+  }
+  return true;
 }
 
 export function createAtlasResourcesOverlay(
@@ -200,12 +217,15 @@ export function createAtlasResourcesOverlay(
   let currentDisabledRegions: ReadonlySet<number> | undefined;
   let enabledRegions = regions;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let scheduledAt = 0;
   let syncTimer: ReturnType<typeof setTimeout> | undefined;
   let pending: { controller: AbortController; plan: Plan; invalidated: boolean } | undefined;
   let liveTimer: ReturnType<typeof setTimeout> | undefined;
   let nextLiveRefreshAt = 0;
-  let nextRequestAt = 0;
-  let detailCache: Cached | undefined;
+  let nextMotionAt = 0;
+  let backoffUntil = 0;
+  let waitingForReset = false;
+  let detailCache: (Cached & { nodes: AtlasResourcesResponse["nodes"] }) | undefined;
   let clusterCache:
     | (Cached & {
         samples: AtlasResourceClustersResponse["clusters"];
@@ -262,15 +282,29 @@ export function createAtlasResourcesOverlay(
     }, 16_000);
   }
 
-  function schedule() {
-    if (!settings().enabled || signal.aborted || timer !== undefined) return;
+  function requestAt() {
+    const moving = view.getInteracting() || view.getAnimating();
+    return Math.max(backoffUntil, nextMotionAt - (moving ? 0 : SETTLED_LEAD_MS));
+  }
+
+  function scheduleAt(at: number) {
+    // A moveend can bring an already queued drag refresh forward.
+    if (timer !== undefined && scheduledAt <= at) return;
+    clearTimeout(timer);
+    scheduledAt = at;
     timer = setTimeout(
       () => {
         timer = undefined;
+        waitingForReset = false;
         refresh();
       },
-      Math.max(32, nextRequestAt - Date.now()),
+      Math.max(0, at - Date.now()),
     );
+  }
+
+  function schedule() {
+    if (!currentIds || signal.aborted || timer !== undefined) return;
+    scheduleAt(Math.max(Date.now() + VIEW_REFRESH_MS, requestAt()));
   }
 
   function requestPlan(extent: number[], resolution: number, ids: string): Plan | undefined {
@@ -361,7 +395,7 @@ export function createAtlasResourcesOverlay(
     );
   }
 
-  function refresh() {
+  function refresh(subscribing = false) {
     if (signal.aborted) return;
     const { enabled, ids, disabledRegions } = settings();
     const regionsChanged = disabledRegions !== currentDisabledRegions;
@@ -409,17 +443,38 @@ export function createAtlasResourcesOverlay(
       if (cache.status === "partial") retryWhenSynced();
       return;
     }
-    if (pending) return;
-    if (nextRequestAt > Date.now()) {
-      schedule();
+    // Give the first socket reset up to one normal refresh interval (32 ms)
+    // to start the query. A later reset still invalidates any in-flight data.
+    if (
+      subscribing &&
+      !detailCache &&
+      !clusterCache &&
+      (!pending || pending.controller.signal.aborted)
+    )
+      waitingForReset = true;
+    if (waitingForReset) {
+      setStatus("loading");
+      scheduleAt(Date.now() + VIEW_REFRESH_MS);
       return;
     }
+    if (pending) return;
+    const at = requestAt();
+    const started = Date.now();
+    if (at > started) {
+      scheduleAt(at);
+      return;
+    }
+    clearTimeout(timer);
+    timer = undefined;
     const controller = new AbortController();
     const request = { controller, plan, invalidated: false };
     pending = request;
-    nextRequestAt = Date.now() + 250;
+    // Let a settled camera or filter change start early once. Charge that
+    // time to the next interval, including across rapid selection changes.
+    nextMotionAt = Math.max(started, nextMotionAt) + REQUEST_INTERVAL_MS;
     if (!hasClusters && !details) setStatus("loading");
     let completed = false;
+    let limited = false;
     const canPublish = () => {
       if (controller.signal.aborted || signal.aborted) return false;
       const current = currentPlan(currentIds);
@@ -442,20 +497,22 @@ export function createAtlasResourcesOverlay(
       if (plan.mode === "detail") {
         const publish = (data: AtlasResourcesResponse, fresh: boolean) => {
           if (!canPublish()) return;
-          const nodes = data.nodes.filter(([, , id]) => selected.has(id));
-          // Swap in the populated frame instead of clearing the displayed one.
-          layer.setSource(
-            new VectorSource({
-              wrapX: false,
-              features: Array.from(
-                groupResourceNodes(nodes),
-                ({ resourceId, spacing, points }) =>
-                  new Feature({ geometry: new MultiPoint(points), resourceId, spacing }),
-              ),
-            }),
-          );
+          if (!detailCache || !sameRows(detailCache.nodes, data.nodes)) {
+            const nodes = data.nodes.filter(([, , id]) => selected.has(id));
+            layer.setSource(
+              new VectorSource({
+                wrapX: false,
+                features: Array.from(
+                  groupResourceNodes(nodes),
+                  ({ resourceId, spacing, points }) =>
+                    new Feature({ geometry: new MultiPoint(points), resourceId, spacing }),
+                ),
+              }),
+            );
+          }
           detailCache = {
             plan,
+            nodes: data.nodes,
             expires: fresh && !request.invalidated ? Date.now() + 15_000 : 0,
             status: data.truncated ? "truncated" : data.nodes.length ? "ready" : "empty",
           };
@@ -470,13 +527,24 @@ export function createAtlasResourcesOverlay(
           shouldPreview ? (cached) => publish(cached, false) : undefined,
         );
         completed = !controller.signal.aborted && !signal.aborted;
+        limited = data.truncated;
         publish(data, true);
       } else {
         const publish = (data: AtlasResourceClustersResponse, fresh: boolean) => {
           if (!canPublish()) return;
           const { level } = plan.query;
+          const previous = clusterCache;
+          const unchanged =
+            previous &&
+            previous.level === level &&
+            containsClaimBounds(previous.plan.query, plan.query) &&
+            containsClaimBounds(plan.query, previous.plan.query) &&
+            sameRows(previous.samples, data.clusters);
           clusterCache = {
-            drawDensity: resourceDensity(data.clusters, plan.query),
+            drawDensity: unchanged
+              ? previous.drawDensity
+              : resourceDensity(data.clusters, plan.query),
+            radius: unchanged ? previous.radius : undefined,
             plan,
             level,
             samples: data.clusters,
@@ -495,12 +563,13 @@ export function createAtlasResourcesOverlay(
           shouldPreview ? (cached) => publish(cached, false) : undefined,
         );
         completed = !controller.signal.aborted && !signal.aborted;
+        limited = data.partial;
         publish(data, true);
       }
     })()
       .catch((error: unknown) => {
         if (controller.signal.aborted || signal.aborted) return;
-        nextRequestAt = Date.now() + 1_000;
+        backoffUntil = Date.now() + 1_000;
         const waitingForSync =
           error instanceof Error && "statusCode" in error && error.statusCode === 503;
         setStatus(waitingForSync ? "sync" : "error");
@@ -508,13 +577,24 @@ export function createAtlasResourcesOverlay(
       })
       .finally(() => {
         pending = undefined;
-        if (completed && !request.invalidated) refresh();
-        else if (request.invalidated && !controller.signal.aborted) scheduleLiveRefresh();
-        else if (controller.signal.aborted) schedule();
+        // Include decoding and layout in the cost. Keep the old interval for
+        // capped views even when the API answered quickly.
+        const elapsed = Date.now() - started;
+        const interval = limited ? LIMITED_INTERVAL_MS : Math.min(LIMITED_INTERVAL_MS, 2 * elapsed);
+        backoffUntil = Math.max(backoffUntil, started + interval);
+        if (controller.signal.aborted || (completed && !request.invalidated)) refresh();
+        else if (request.invalidated) scheduleLiveRefresh();
       });
   }
 
   function clearFrames() {
+    clearTimeout(timer);
+    timer = undefined;
+    waitingForReset = false;
+    clearTimeout(liveTimer);
+    liveTimer = undefined;
+    clearTimeout(syncTimer);
+    syncTimer = undefined;
     pending?.controller.abort();
     detailCache = clusterCache = undefined;
     layer.getSource()?.clear(true);
@@ -538,6 +618,13 @@ export function createAtlasResourcesOverlay(
 
   function invalidate(changes?: AtlasResourceChange[]) {
     if (signal.aborted || !settings().enabled) return;
+    if (!changes && waitingForReset) {
+      waitingForReset = false;
+      clearTimeout(timer);
+      timer = undefined;
+      refresh();
+      return;
+    }
     const affected = (plan: Plan) => {
       if (!changes) return true;
       const { query } = plan;

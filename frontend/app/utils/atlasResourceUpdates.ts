@@ -11,12 +11,12 @@ export function connectAtlasResourceUpdates(
   let regions = "none";
   let socket: WebSocket | undefined;
   let retry: ReturnType<typeof setTimeout> | undefined;
+  let fallback: ReturnType<typeof setInterval> | undefined;
   let delay = 1_000;
-  let ready = false;
 
   function reconnect() {
-    ready = false;
     if (signal.aborted || regions === "none") return;
+    startFallback();
     retry = setTimeout(connect, delay);
     delay = Math.min(delay * 2, 15_000);
   }
@@ -41,7 +41,8 @@ export function connectAtlasResourceUpdates(
       try {
         const update = JSON.parse(data);
         if (update?.type === "reset") {
-          ready = true;
+          clearInterval(fallback);
+          fallback = undefined;
           delay = 1_000;
           onChange();
         } else if (update?.type === "changed" && Array.isArray(update.changes)) {
@@ -58,30 +59,33 @@ export function connectAtlasResourceUpdates(
     });
   }
 
-  function setScope(next: string) {
-    if (regions === next) return;
-    regions = next;
+  // Keep a stationary map fresh while the stream is unavailable.
+  function startFallback() {
+    fallback ??= setInterval(() => onChange(), 30_000);
+  }
+
+  function disconnect() {
     clearTimeout(retry);
+    clearInterval(fallback);
+    fallback = undefined;
     const previous = socket;
     socket = undefined;
     previous?.close();
-    ready = false;
-    delay = 1_000;
-    connect();
   }
 
-  // If the stream is unavailable (including an older API), a stationary map
-  // still refreshes periodically. Connected clients refresh on invalidation.
-  const fallback = setInterval(() => {
-    if (!ready && regions !== "none") onChange();
-  }, 30_000);
-  signal.addEventListener(
-    "abort",
-    () => {
-      clearInterval(fallback);
-      setScope("none");
-    },
-    { once: true },
-  );
+  // A new subscription starts with a reset. The caller can coalesce its
+  // initial load with that message if the connection opens quickly.
+  function setScope(next: string) {
+    if (signal.aborted || regions === next) return false;
+    disconnect();
+    regions = next;
+    if (regions === "none") return false;
+    delay = 1_000;
+    startFallback();
+    connect();
+    return !!socket;
+  }
+
+  signal.addEventListener("abort", disconnect, { once: true });
   return setScope;
 }

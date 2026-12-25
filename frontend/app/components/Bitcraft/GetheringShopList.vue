@@ -1,26 +1,17 @@
 <script setup lang="ts">
 import { iconAssetUrlNameRandom } from "~/composables/iconAssetName";
-import type { CargoDesc } from "~/types/CargoDesc";
-import type { ItemDesc } from "~/types/ItemDesc";
+import type { RecipeMetadata } from "~/utils/craftingPlan";
+import { formatNumber } from "~/utils/formatNumber";
 import { rarityToTextClass, tierToTextClass } from "~/utils";
 
 const props = defineProps<{
   id: number;
   type: "Cargo" | "Item";
   quantity: number;
-  item_desc: { [key in number]?: ItemDesc };
-  cargo_desc: { [key in number]?: CargoDesc };
+  item_desc: RecipeMetadata["item_desc"];
+  cargo_desc: RecipeMetadata["cargo_desc"];
 }>();
-const desc = computed(() => {
-  let desc: ItemDesc | CargoDesc | undefined;
-
-  if (props.type === "Item") {
-    desc = props.item_desc[props.id];
-  } else {
-    desc = props.cargo_desc[props.id];
-  }
-  return desc;
-});
+const desc = computed(() => props.type === "Item" ? props.item_desc[props.id] : props.cargo_desc[props.id]);
 
 const iconUrl = computed(() => {
   const iconName = desc.value?.icon_asset_name;
@@ -69,7 +60,7 @@ const iconUrl = computed(() => {
       </div>
     </div>
     <UBadge color="neutral" variant="soft">
-      {{ Intl.NumberFormat().format(quantity) }}
+      {{ formatNumber(quantity) }}
     </UBadge>
   </div>
 </template>

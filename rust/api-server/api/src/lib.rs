@@ -135,19 +135,21 @@ async fn serve_with_shutdown(
 
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<OutboundWebSocketMessages>();
 
-    let mut state = AppState::with_leaderboard_config(
+    let state = AppState::with_leaderboard_config(
         database_connection.clone(),
         tx.clone(),
         config.tech_tier_research_map.clone(),
         config.leaderboard.clone(),
+        shutdown.clone(),
     );
-    state.shutdown = shutdown.clone();
 
     tracing::info!("App state initialized");
     let server_url = config.server_url()?;
     // Bind before spawning workers: bind failure must not leave sync running.
     let listener = tokio::net::TcpListener::bind(&server_url).await?;
     let mut broadcaster = None;
+    // Keep the sync I/O driver alive through the worker drain and pool close.
+    let sync_runtime;
     let (db_loaded, db_ready) = tokio::sync::watch::channel(false);
 
     if config.live_updates_ws {
@@ -166,6 +168,11 @@ async fn serve_with_shutdown(
                     );
                 }
             }
+            sync_runtime = config
+                .spacetimedb
+                .sync_threads
+                .map(websocket::sync_runtime)
+                .transpose()?;
             broadcaster = Some(tokio::spawn(broadcast_message(state.clone(), rx)));
 
             let tmp_config = config.clone();
@@ -178,6 +185,9 @@ async fn serve_with_shutdown(
                 }
             }
 
+            // Only the sync root and its descendants inherit this runtime.
+            // Drop the enter guard before spawning the HTTP server or awaiting.
+            let _entered = sync_runtime.as_ref().map(|runtime| runtime.enter());
             websocket::start_websocket_bitcraft_logic(tmp_config, state.clone(), db_ready);
         }
     } else {
@@ -197,7 +207,7 @@ async fn serve_with_shutdown(
             _ = stop.cancelled() => return Ok::<(), anyhow::Error>(()),
             result = serve_state.fill_state_from_db(None) => result?,
         }
-        tracing::info!("App state ready");
+        tracing::info!(elapsed_ms = started.elapsed().as_millis(), "App state ready");
         world_map::resource_updates::start(&serve_state);
         if live_updates {
             leaderboard::start_live_updates(serve_state.clone());
@@ -1344,6 +1354,11 @@ fn create_app(config: &Config, state: AppState, prometheus: PrometheusHandle) ->
         .route(
             "/metrics",
             get(|State(app_state): State<AppState>| async move {
+                // Collect before rendering so even the first scrape reports
+                // this process, before allocating the response buffers.
+                collector.collect();
+                #[cfg(target_os = "linux")]
+                startup_memory::record_rss_components();
                 let encoder = prometheus::TextEncoder::new();
 
                 metrics::gauge!("database_connection_pool_idle")
@@ -1355,17 +1370,20 @@ fn create_app(config: &Config, state: AppState, prometheus: PrometheusHandle) ->
                 app_state.clients_state.record_queue_metrics().await;
 
                 let metric_families = app_state.metrics_registry.gather();
-                let prometheus_body = encoder.encode_to_string(&metric_families);
-                let metrics_body = prometheus.render();
-                collector.collect();
-
-                let mut leaderboard_buckets = String::new();
+                let prometheus_body = encoder.encode_to_string(&metric_families).map_err(|err| {
+                    error!("Error: {:?}", err);
+                    (StatusCode::INTERNAL_SERVER_ERROR, "Unexpected error")
+                })?;
+                let mut body = prometheus.render();
+                body.push('\n');
+                body.push_str(&prometheus_body);
+                body.push('\n');
                 let _ = writeln!(
-                    leaderboard_buckets,
+                    body,
                     "# HELP leaderboard_bucket_count Bucket distribution for leaderboards"
                 );
                 let _ = writeln!(
-                    leaderboard_buckets,
+                    body,
                     "# TYPE leaderboard_bucket_count gauge"
                 );
 
@@ -1385,49 +1403,40 @@ fn create_app(config: &Config, state: AppState, prometheus: PrometheusHandle) ->
                 };
 
                 append_bucket_metrics(
-                    &mut leaderboard_buckets,
+                    &mut body,
                     "global_experience",
                     &app_state.ranking_system.global_leaderboard,
                 );
                 append_bucket_metrics(
-                    &mut leaderboard_buckets,
+                    &mut body,
                     "level",
                     &app_state.ranking_system.level_leaderboard,
                 );
                 append_bucket_metrics(
-                    &mut leaderboard_buckets,
+                    &mut body,
                     "xp_per_hour",
                     &app_state.ranking_system.xp_per_hour,
                 );
                 append_bucket_metrics(
-                    &mut leaderboard_buckets,
+                    &mut body,
                     "time_played",
                     &app_state.ranking_system.time_played,
                 );
                 append_bucket_metrics(
-                    &mut leaderboard_buckets,
+                    &mut body,
                     "time_signed_in",
                     &app_state.ranking_system.time_signed_in,
                 );
 
                 for (skill_id, board) in app_state.ranking_system.skill_boards() {
                     append_bucket_metrics(
-                        &mut leaderboard_buckets,
+                        &mut body,
                         &format!("skill_{skill_id}"),
                         &board,
                     );
                 }
 
-                if let Err(err) = prometheus_body {
-                    error!("Error: {:?}", err);
-
-                    Err((StatusCode::INTERNAL_SERVER_ERROR, "Unexpected error"))
-                } else {
-                    let prometheus_body = prometheus_body.unwrap();
-                    Ok(format!(
-                        "{metrics_body}\n{prometheus_body}\n{leaderboard_buckets}"
-                    ))
-                }
+                Ok::<_, (StatusCode, &'static str)>(body)
             }),
         )
         .layer(CompressionLayer::new())
@@ -1451,6 +1460,7 @@ fn create_app(config: &Config, state: AppState, prometheus: PrometheusHandle) ->
 
 fn record_app_state_metrics(app_state: &AppState) {
     app_state.ranking_system.record_memory_metrics();
+    app_state.atlas_roads.record_memory_metrics();
     metrics::gauge!("app_state_cache_size", &[("cache", "mobile_entity_state")])
         .set(app_state.mobile_entity_state.len() as f64);
     metrics::gauge!("app_state_cache_size", &[("cache", "player_state")])
@@ -1554,8 +1564,20 @@ fn record_app_state_metrics(app_state: &AppState) {
         .set(app_state.npc_desc.len() as f64);
 }
 
+// Axum, workers and SDK callbacks all clone this handle. Share the configuration
+// and cache handles as a unit; individual caches still own their own locks.
 #[derive(Clone)]
-struct AppState {
+struct AppState(Arc<AppStateData>);
+
+impl std::ops::Deref for AppState {
+    type Target = AppStateData;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+struct AppStateData {
     shutdown: shutdown::Shutdown,
     tech_tier_research_map: TechTierResearchMap,
     conn: DatabaseConnection,
@@ -1573,14 +1595,15 @@ struct AppState {
     claim_member_state: Arc<claims::member_cache::MembersByClaim>,
     player_to_claim_id_cache: Arc<claims::member_cache::ClaimsByPlayer>,
     claim_local_state: Arc<dashmap::DashMap<u64, entity::claim_local_state::Model>>,
+    claim_map_cache: Arc<claims::ClaimMapCache>,
     claim_state: Arc<dashmap::DashMap<i64, entity::claim_state::Model>>,
     claim_tile_state: Arc<scc::HashMap<u64, entity::claim_tile_state::Model>>,
     claim_locations: Arc<claims::claim_location::ClaimLocationSubscriptions>,
     player_action_state: Arc<dashmap::DashMap<u64, entity::player_action_state::Model>>,
-    crafting_recipe_desc: Arc<dashmap::DashMap<i32, entity::crafting_recipe::Model>>,
+    crafting_recipe_desc: Arc<dashmap::DashMap<i32, Arc<entity::crafting_recipe::Model>>>,
     claim_tech_desc: Arc<dashmap::DashMap<i32, entity::claim_tech_desc::Model>>,
     catalog: Arc<catalog::Catalog>,
-    item_list_desc: Arc<dashmap::DashMap<i32, entity::item_list_desc::Model>>,
+    item_list_desc: dashmap::DashMap<i32, Arc<entity::item_list_desc::Model>>,
     // Small, rarely edited definition table. XP handlers read one coherent set per player.
     skill_desc: Arc<parking_lot::RwLock<skill_descriptions::SkillDefinitions>>,
     building_desc: Arc<dashmap::DashMap<i64, entity::building_desc::Model>>,
@@ -1594,7 +1617,7 @@ struct AppState {
     traveler_task_desc: Arc<dashmap::DashMap<i32, entity::traveler_task_desc::Model>>,
     user_state: Arc<dashmap::DashMap<Identity, u64>>,
     trade_order_state: Arc<trading_orders::TradeOrderCache>,
-    deployable_state: Arc<dashmap::DashMap<i64, entity::deployable_state::Model>>,
+    deployable_state: dashmap::DashMap<i64, deployable_state::CachedDeployable>,
     buy_order_state: Arc<auction_listing_state::OrderMap>,
     sell_order_state: Arc<auction_listing_state::OrderMap>,
     npc_desc: Arc<dashmap::DashMap<i32, entity::npc_desc::Model>>,
@@ -1626,7 +1649,13 @@ impl AppState {
         tx: UnboundedSender<OutboundWebSocketMessages>,
         tech_tier_research_map: TechTierResearchMap,
     ) -> Self {
-        Self::with_leaderboard_config(conn, tx, tech_tier_research_map, Default::default())
+        Self::with_leaderboard_config(
+            conn,
+            tx,
+            tech_tier_research_map,
+            Default::default(),
+            Default::default(),
+        )
     }
 
     fn with_leaderboard_config(
@@ -1634,6 +1663,7 @@ impl AppState {
         tx: UnboundedSender<OutboundWebSocketMessages>,
         tech_tier_research_map: TechTierResearchMap,
         leaderboard_config: config::LeaderboardConfig,
+        shutdown: shutdown::Shutdown,
     ) -> Self {
         let metrics_registry = prometheus::Registry::new();
 
@@ -1643,8 +1673,8 @@ impl AppState {
 
         let clients_state = Arc::new(ClientsState::new());
         let tx = websocket::subscriptions::OutboundSender::new(tx, clients_state.interest.clone());
-        Self {
-            shutdown: shutdown::Shutdown::default(),
+        Self(Arc::new(AppStateData {
+            shutdown,
             tech_tier_research_map,
             conn,
             tx,
@@ -1662,6 +1692,7 @@ impl AppState {
             claim_member_state: Arc::new(dashmap::DashMap::new()),
             player_to_claim_id_cache: Arc::new(dashmap::DashMap::new()),
             claim_local_state: Arc::new(dashmap::DashMap::new()),
+            claim_map_cache: Arc::default(),
             claim_tile_state: Arc::new(scc::HashMap::new()),
             claim_locations: Arc::new(claims::claim_location::ClaimLocationSubscriptions::default()),
             claim_state: Arc::new(dashmap::DashMap::new()),
@@ -1669,7 +1700,7 @@ impl AppState {
             crafting_recipe_desc: Arc::new(dashmap::DashMap::new()),
             claim_tech_desc: Arc::new(dashmap::DashMap::new()),
             catalog: Arc::default(),
-            item_list_desc: Arc::new(dashmap::DashMap::new()),
+            item_list_desc: dashmap::DashMap::new(),
             skill_desc: Arc::default(),
             building_desc: Arc::new(dashmap::DashMap::new()),
             building_nickname_state: Arc::new(dashmap::DashMap::new()),
@@ -1682,11 +1713,11 @@ impl AppState {
             buy_order_state: Arc::new(auction_listing_state::OrderMap::new()),
             sell_order_state: Arc::new(auction_listing_state::OrderMap::new()),
             user_state: Arc::new(dashmap::DashMap::new()),
-            deployable_state: Arc::new(dashmap::DashMap::new()),
+            deployable_state: dashmap::DashMap::new(),
             npc_desc: Arc::new(dashmap::DashMap::new()),
             ranking_system: Arc::new(RankingSystem::with_bucket_config(leaderboard_config)),
             live_leaderboards: Arc::new(leaderboard::live::LiveBoards::default()),
-        }
+        }))
     }
 
     async fn fill_state_from_db(
@@ -1697,17 +1728,6 @@ impl AppState {
             memory.snapshot("fill_state_begin");
         }
         use state_loading::stream_into;
-        // Count before any ranking ingestion. This is a capacity hint, not a
-        // membership snapshot: experience-only/new players can still grow it.
-        let player_count = ::entity::player_state::Entity::find()
-            .count(&self.conn)
-            .await?;
-        self.ranking_system
-            .reserve_player_capacity(usize::try_from(player_count)?);
-        if let Some(memory) = memory {
-            memory.snapshot("ranking_capacity_reserved");
-            eprintln!("startup_ranking_capacity player_hint={player_count}");
-        }
         // Deserializing recipe and item JSON can monopolize the task polling
         // the other startup streams. Run those two CPU-heavy loads separately.
         // Cancelling startup also cancels both readers.
@@ -1725,12 +1745,13 @@ impl AppState {
         let recipes = self.crafting_recipe_desc.clone();
         let recipes = AbortOnDropHandle::new(tokio::spawn(async move {
             stream_into(::entity::crafting_recipe::Entity::find(), &conn, |value| {
-                recipes.insert(value.id, value);
+                recipes.insert(value.id, Arc::new(value));
             })
             .await
         }));
         let mut cargo = catalog::Rows::new();
-        let (items, ..) = tokio::try_join!(
+        let (_, items, ..) = tokio::try_join!(
+            self.load_rankings(memory),
             async { items.await? },
             async { recipes.await? },
             stream_into(::entity::cargo_desc::Entity::find(), &self.conn, |value| {
@@ -1758,9 +1779,6 @@ impl AppState {
                     self.claim_tech_desc.insert(value.id, value);
                 }
             ),
-            stream_into(::entity::skill_desc::Entity::find(), &self.conn, |value| {
-                self.skill_desc.write().insert(value.id, value);
-            }),
             stream_into(
                 ::entity::building_desc::Entity::find(),
                 &self.conn,
@@ -1779,20 +1797,7 @@ impl AppState {
                 ::entity::item_list_desc::Entity::find(),
                 &self.conn,
                 |value| {
-                    self.item_list_desc.insert(value.id, value);
-                }
-            ),
-            stream_into(
-                ::entity::player_state::Entity::find(),
-                &self.conn,
-                |value| {
-                    self.ranking_system
-                        .time_played
-                        .update(value.entity_id, i64::from(value.time_played));
-                    self.ranking_system
-                        .time_signed_in
-                        .update(value.entity_id, i64::from(value.time_signed_in));
-                    self.player_state.insert(value.entity_id, value);
+                    self.item_list_desc.insert(value.id, Arc::new(value));
                 }
             ),
         )?;
@@ -1815,6 +1820,49 @@ impl AppState {
                 self.player_state.len()
             );
         }
+
+        Ok(())
+    }
+
+    // Only player sign-in time and skill categories are prerequisites for
+    // XP. Other caches can continue loading while the ranking stream runs.
+    async fn load_rankings(
+        &self,
+        memory: Option<&startup_memory::StartupMemory>,
+    ) -> anyhow::Result<()> {
+        use state_loading::stream_into;
+        tokio::try_join!(
+            async {
+                // Reserve before any ranking ingestion. Experience-only or
+                // newly added players can still grow the allocation.
+                let player_count = ::entity::player_state::Entity::find()
+                    .count(&self.conn)
+                    .await?;
+                self.ranking_system
+                    .reserve_player_capacity(usize::try_from(player_count)?);
+                if let Some(memory) = memory {
+                    memory.snapshot("ranking_capacity_reserved");
+                    eprintln!("startup_ranking_capacity player_hint={player_count}");
+                }
+                stream_into(
+                    ::entity::player_state::Entity::find(),
+                    &self.conn,
+                    |value| {
+                        self.ranking_system
+                            .time_played
+                            .update(value.entity_id, i64::from(value.time_played));
+                        self.ranking_system
+                            .time_signed_in
+                            .update(value.entity_id, i64::from(value.time_signed_in));
+                        self.player_state.insert(value.entity_id, value);
+                    },
+                )
+                .await
+            },
+            stream_into(::entity::skill_desc::Entity::find(), &self.conn, |value| {
+                self.skill_desc.write().insert(value.id, value);
+            }),
+        )?;
 
         // Skills are loaded before subscriptions start. Resolve the category
         // and board once per skill rather than taking two locks per score.
@@ -2308,6 +2356,7 @@ pub async fn main() -> anyhow::Result<()> {
                 tx,
                 config.tech_tier_research_map.clone(),
                 config.leaderboard.clone(),
+                Default::default(),
             );
             memory.snapshot("empty_app_state");
             state.fill_state_from_db(Some(&memory)).await?;

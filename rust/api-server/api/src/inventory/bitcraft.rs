@@ -326,7 +326,7 @@ impl InventoryStateWorker {
                 .get(&model.owner_entity_id)
         {
             player_owner_id = deployable_state.owner_id;
-            nickname = Some(deployable_state.nickname.clone());
+            nickname = Some(deployable_state.nickname.to_string());
         }
 
         if self.global_app_state.tx.is_interested(

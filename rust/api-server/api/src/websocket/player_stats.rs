@@ -51,9 +51,13 @@ fn character_row_changed(
     state: &AppState,
     region: Region,
     id: u64,
-    row: Option<CharacterStatsState>,
+    row: Option<&CharacterStatsState>,
 ) {
-    let Some(change) = state.player_stats.character_stats(region, id, row) else {
+    let values = row.map_or(&[][..], |row| row.values.as_slice());
+    let Some(change) = state
+        .player_stats
+        .character_stats(region, id, values.into())
+    else {
         return;
     };
     let Ok(id) = i64::try_from(id) else { return };
@@ -82,14 +86,14 @@ fn character_row_changed(
 
 pub(super) fn listen(ctx: &DbConnection, region: Region, state: AppState) {
     macro_rules! listen_table {
-        ($table:ident, $update:ident, $convert:path) => {{
+        ($table:ident, $update:ident, $convert:expr) => {{
             let table = ctx.db.$table();
             let target = state.clone();
             table.on_initial_rows(move |_, rows| {
                 for row in rows.iter() {
                     target
                         .player_stats
-                        .$update(region, row.entity_id, Some($convert(row)));
+                        .$update(region, row.entity_id, Some(($convert)(row)));
                 }
             });
             let target = state.clone();
@@ -97,7 +101,7 @@ pub(super) fn listen(ctx: &DbConnection, region: Region, state: AppState) {
                 if !matches!(ctx.event, Event::SubscribeApplied) {
                     target
                         .player_stats
-                        .$update(region, row.entity_id, Some($convert(row)));
+                        .$update(region, row.entity_id, Some(($convert)(row)));
                     changed(&target, Some(row.entity_id));
                 }
             });
@@ -105,7 +109,7 @@ pub(super) fn listen(ctx: &DbConnection, region: Region, state: AppState) {
             table.on_update(move |_, _, row| {
                 target
                     .player_stats
-                    .$update(region, row.entity_id, Some($convert(row)));
+                    .$update(region, row.entity_id, Some(($convert)(row)));
                 changed(&target, Some(row.entity_id));
             });
             let target = state.clone();
@@ -115,8 +119,8 @@ pub(super) fn listen(ctx: &DbConnection, region: Region, state: AppState) {
             });
         }};
     }
-    listen_table!(health_state, health, Clone::clone);
-    listen_table!(stamina_state, stamina, Clone::clone);
+    listen_table!(health_state, health, |row: &HealthState| row.health);
+    listen_table!(stamina_state, stamina, |row: &StaminaState| row.stamina);
     listen_table!(active_buff_state, buffs, std::convert::identity);
     let table = ctx.db.character_stats_state();
     let target = state.clone();
@@ -124,28 +128,75 @@ pub(super) fn listen(ctx: &DbConnection, region: Region, state: AppState) {
         for row in rows {
             let _ = target
                 .player_stats
-                .character_stats(region, row.entity_id, Some(row));
+                .character_stats(region, row.entity_id, row.values.into());
         }
     });
     let target = state.clone();
     table.on_insert(move |ctx, row| {
         if !matches!(ctx.event, Event::SubscribeApplied) {
-            character_row_changed(&target, region, row.entity_id, Some(row.clone()));
+            character_row_changed(&target, region, row.entity_id, Some(row));
         }
     });
     let target = state.clone();
     table.on_update(move |_, _, row| {
-        character_row_changed(&target, region, row.entity_id, Some(row.clone()))
+        character_row_changed(&target, region, row.entity_id, Some(row))
     });
     let target = state.clone();
     table.on_delete(move |_, row| character_row_changed(&target, region, row.entity_id, None));
-
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use sea_orm::{DbBackend, MockDatabase};
+
+    #[tokio::test]
+    #[ignore = "profile: shared app state and borrowed character callbacks"]
+    async fn profile_app_state() {
+        use std::{hint::black_box, time::Instant};
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let tiers = (2..=10).map(|tier| (tier * 100, tier)).collect();
+        let state = AppState::new(Default::default(), tx, tiers);
+        state.player_stats.reset(1);
+        state.player_stats.character_ready(1);
+        let start = Instant::now();
+        for _ in 0..500_000 {
+            black_box(state.clone());
+        }
+        eprintln!(
+            "state_bytes={} clone_drop_ns={:.2}",
+            size_of::<AppState>(),
+            start.elapsed().as_nanos() as f64 / 500_000.
+        );
+        let mut row = CharacterStatsState {
+            entity_id: 42,
+            values: vec![1.0; 96],
+        };
+        for pattern in ["same", "sparse", "dense"] {
+            let start = Instant::now();
+            for i in 0..500_000 {
+                let value = (i % 2) as f32;
+                match pattern {
+                    "sparse" => row.values[47] = value,
+                    "dense" => row.values.fill(value),
+                    _ => {}
+                }
+                character_row_changed(&state, 1, 42, Some(black_box(&row)));
+            }
+            let elapsed = start.elapsed();
+            let snapshot = state.player_stats.character_snapshot(1, 42);
+            assert_eq!(
+                snapshot.values.unwrap(),
+                row.values.iter().copied().map(Some).collect::<Vec<_>>()
+            );
+            eprintln!(
+                "{pattern}_ns={:.2} revision={:?}",
+                elapsed.as_nanos() as f64 / 500_000.,
+                snapshot.revision
+            );
+        }
+    }
 
     #[tokio::test]
     async fn detailed_delta_only_reaches_its_player_topic() {
@@ -230,17 +281,7 @@ mod tests {
         );
         state.player_stats.reset(1);
         state.player_stats.ready(1);
-        state.player_stats.health(
-            1,
-            42,
-            Some(HealthState {
-                entity_id: 42,
-                last_health_decrease_timestamp:
-                    spacetimedb_sdk::Timestamp::from_micros_since_unix_epoch(0),
-                health: 37.0,
-                died_timestamp: 0,
-            }),
-        );
+        state.player_stats.health(1, 42, Some(37.0));
         changed(&state, Some(42));
         match rx.try_recv().unwrap() {
             OutboundWebSocketMessages::PlayerStatsChanged {

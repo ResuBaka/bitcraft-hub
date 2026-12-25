@@ -1,4 +1,7 @@
-use crate::websocket::snapshot_write::staged;
+use crate::websocket::{
+    initial_sync::bigint_keys_filter,
+    snapshot_write::{passive_crafts, staged},
+};
 use crate::{
     AppState,
     websocket::{
@@ -8,7 +11,7 @@ use crate::{
 };
 use entity::passive_craft_state::{Column, Entity, Model};
 use game_module::module_bindings::PassiveCraftState;
-use sea_orm::{ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, sea_query};
+use sea_orm::{ConnectionTrait, EntityTrait, QueryFilter};
 use std::{
     collections::{HashMap, HashSet},
     time::Duration,
@@ -28,18 +31,13 @@ impl Pending {
         self.upserts.remove(&id);
         self.deletes.insert(id);
     }
-    async fn flush(&mut self, state: &AppState, conflict: &sea_query::OnConflict) -> bool {
-        let rows: Vec<_> = self
-            .upserts
-            .drain()
-            .map(|(_, row)| row.into_active_model())
-            .collect();
+    async fn flush(&mut self, state: &AppState) -> bool {
+        // A VALUES list caches SQL and parameter metadata for every batch
+        // length on every connection. Use one statement shape per operation.
+        let rows: Vec<_> = self.upserts.drain().map(|(_, row)| row).collect();
         let mut success = true;
         if !rows.is_empty()
-            && let Err(error) = Entity::insert_many(rows)
-                .on_conflict(conflict.clone())
-                .exec(&state.conn)
-                .await
+            && let Err(error) = state.conn.execute_raw(passive_crafts(&rows)).await
         {
             tracing::error!(%error, "Could not persist passive crafts");
             success = false;
@@ -47,7 +45,7 @@ impl Pending {
         let ids: Vec<_> = self.deletes.drain().collect();
         for chunk in ids.chunks(1000) {
             if let Err(error) = Entity::delete_many()
-                .filter(Column::EntityId.is_in(chunk.iter().copied()))
+                .filter(bigint_keys_filter(Column::EntityId, chunk))
                 .exec(&state.conn)
                 .await
             {
@@ -60,12 +58,11 @@ impl Pending {
     async fn snapshot(
         &mut self,
         state: &AppState,
-        conflict: &sea_query::OnConflict,
         rows: Vec<PassiveCraftState>,
         region: entity::shared::Region,
         batch_size: usize,
     ) {
-        if !self.flush(state, conflict).await {
+        if !self.flush(state).await {
             tracing::error!(region, "Passive craft snapshot aborted after failed flush");
             return;
         }
@@ -90,9 +87,6 @@ pub(crate) fn start_worker(
 ) {
     state.shutdown.clone().spawn_worker(async move {
         let metrics = WorkerReceiveMetrics::new("passive_craft_state");
-        let conflict = sea_query::OnConflict::column(Column::EntityId).update_columns([
-            Column::OwnerEntityId, Column::RecipeId, Column::BuildingEntityId, Column::Timestamp, Column::Status, Column::Slot, Column::Region,
-        ]).to_owned();
         let mut pending = Pending::default();
         let mut changed_buildings = HashSet::new();
         let mut changed_players = HashSet::new();
@@ -104,7 +98,7 @@ pub(crate) fn start_worker(
                     msg = rx.recv() => {
                         let Some(msg) = msg else { break; }; timer.start(); metrics.record(1);
                         match msg {
-                            SpacetimeUpdateMessages::Initial { data, database_name, .. } => { pending.snapshot(&state, &conflict, data, database_name, batch_size).await; changed_buildings.clear(); changed_players.clear(); passive_updates.clear(); crate::crafting::notifications::all(&state); },
+                            SpacetimeUpdateMessages::Initial { data, database_name, .. } => { pending.snapshot(&state, data, database_name, batch_size).await; changed_buildings.clear(); changed_players.clear(); passive_updates.clear(); crate::crafting::notifications::all(&state); },
                             SpacetimeUpdateMessages::Insert { new, database_name, .. } => { changed_buildings.insert(new.building_entity_id as i64); changed_players.insert(new.owner_entity_id as i64); pending.upsert(Model::from_wire(new, database_name)); },
                             SpacetimeUpdateMessages::Update { old, new, database_name, .. } => {
                                 if old.entity_id == new.entity_id && old.owner_entity_id == new.owner_entity_id && old.building_entity_id == new.building_entity_id && old.recipe_id == new.recipe_id {
@@ -122,7 +116,7 @@ pub(crate) fn start_worker(
                     else => break,
                 }
             }
-            if pending.flush(&state, &conflict).await { crate::crafting::notifications::passive(&state, &mut passive_updates).await; crate::crafting::notifications::players(&state, &mut changed_players); crate::crafting::notifications::buildings(&state, &mut changed_buildings).await; } else { changed_buildings.clear(); changed_players.clear(); passive_updates.clear(); }
+            if pending.flush(&state).await { crate::crafting::notifications::passive(&state, &mut passive_updates).await; crate::crafting::notifications::players(&state, &mut changed_players); crate::crafting::notifications::buildings(&state, &mut changed_buildings).await; } else { changed_buildings.clear(); changed_players.clear(); passive_updates.clear(); }
             if rx.is_closed() && rx.is_empty() { break; }
         }
     });
@@ -149,11 +143,6 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         AppState::new(db, tx, Default::default())
     }
-    fn conflict() -> sea_query::OnConflict {
-        sea_query::OnConflict::column(Column::EntityId)
-            .update_columns([Column::Status, Column::Region])
-            .to_owned()
-    }
     #[test]
     fn coalesces_updates_and_deletes() {
         let mut pending = Pending::default();
@@ -168,14 +157,11 @@ mod tests {
     async fn snapshot_flushes_before_reconciliation() {
         let model = Model::from_wire(wire(1), 4);
         let db = MockDatabase::new(DbBackend::Postgres)
-            .append_query_results([vec![model.clone()]])
-            .append_exec_results(vec![sea_orm::MockExecResult::default(); 5])
+            .append_exec_results(vec![sea_orm::MockExecResult::default(); 6])
             .into_connection();
         let mut pending = Pending::default();
         pending.upsert(model);
-        pending
-            .snapshot(&state(db.clone()), &conflict(), vec![], 4, 100)
-            .await;
+        pending.snapshot(&state(db.clone()), vec![], 4, 100).await;
         let log = db.into_transaction_log();
         assert_eq!(log.len(), 2);
         assert!(format!("{:?}", log[0]).contains("INSERT INTO"));
@@ -184,12 +170,12 @@ mod tests {
     #[tokio::test]
     async fn failed_flush_prevents_snapshot_reconciliation() {
         let db = MockDatabase::new(DbBackend::Postgres)
-            .append_query_errors([DbErr::Custom("failure".into())])
+            .append_exec_errors([DbErr::Custom("failure".into())])
             .into_connection();
         let mut pending = Pending::default();
         pending.upsert(Model::from_wire(wire(1), 4));
         pending
-            .snapshot(&state(db.clone()), &conflict(), vec![wire(1)], 4, 100)
+            .snapshot(&state(db.clone()), vec![wire(1)], 4, 100)
             .await;
         assert_eq!(db.into_transaction_log().len(), 1);
     }
@@ -207,13 +193,7 @@ mod tests {
             .append_exec_errors([DbErr::Custom("write failed".into())])
             .into_connection();
         Pending::default()
-            .snapshot(
-                &state(db.clone()),
-                &conflict(),
-                vec![wire(1), wire(2), wire(3)],
-                7,
-                1,
-            )
+            .snapshot(&state(db.clone()), vec![wire(1), wire(2), wire(3)], 7, 1)
             .await;
         let log = db.into_transaction_log();
         assert_eq!(log.len(), 1);
@@ -230,7 +210,6 @@ mod tests {
     #[tokio::test]
     async fn live_update_notifies_claim_after_persistence() {
         use crate::websocket::OutboundWebSocketMessages;
-        let project = Model::from_wire(wire(1), 4);
         let building = entity::building_state::Model {
             entity_id: 4,
             claim_entity_id: 42,
@@ -240,7 +219,7 @@ mod tests {
             region: 4,
         };
         let db = MockDatabase::new(DbBackend::Postgres)
-            .append_query_results([vec![project]])
+            .append_exec_results([sea_orm::MockExecResult::default()])
             .append_query_results([vec![building]])
             .into_connection();
         let (out, mut notifications) = tokio::sync::mpsc::unbounded_channel();
@@ -283,7 +262,7 @@ mod tests {
             region: 4,
         };
         let db = MockDatabase::new(DbBackend::Postgres)
-            .append_query_results([vec![Model::from_wire(updated.clone(), 4)]])
+            .append_exec_results([sea_orm::MockExecResult::default()])
             .append_query_results([vec![building]])
             .into_connection();
         let (out, mut notifications) = tokio::sync::mpsc::unbounded_channel();

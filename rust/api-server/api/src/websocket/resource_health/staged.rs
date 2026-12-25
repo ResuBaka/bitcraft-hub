@@ -23,7 +23,7 @@ async fn copy_blocks(
     buf.extend_from_slice(HEADER);
     let mut expected = 0;
     for block in blocks {
-        expected += block.health.len() as u64;
+        expected += block.ids.len() as u64;
         for row in block.into_rows(region) {
             buf.extend_from_slice(&3_i16.to_be_bytes());
             buf.extend_from_slice(&8_i32.to_be_bytes());
@@ -56,18 +56,21 @@ async fn apply(conn: &mut PgConnection, region: Region) -> sqlx::Result<(bool, u
     sqlx::query("ANALYZE pg_temp.health_stage")
         .execute(&mut *conn)
         .await?;
+    // Seek to the first region at or above the target. An equality EXISTS
+    // can scan millions of earlier rows when each region is common.
     let cold_merge = sqlx::query_scalar::<_, bool>(
         "SELECT current_setting('server_version_num')::integer >= 150000
-            AND NOT EXISTS (SELECT FROM resource_health_state WHERE region = $1)",
+            AND (SELECT region FROM resource_health_state
+                 WHERE region >= $1 ORDER BY region LIMIT 1) IS DISTINCT FROM $1",
     )
     .bind(region)
     .fetch_one(&mut *conn)
     .await?;
 
-    // Even an empty region may have IDs currently stored in a different region.
-    // The conflict key is global, and one health worker serializes all regions.
-    let written = if cold_merge {
-        sqlx::query(
+    // One health worker serializes all regions. An empty region has no stale
+    // keys to prune, but an incoming key may belong to another region.
+    if cold_merge {
+        let written = sqlx::query(
             "MERGE INTO resource_health_state dst USING pg_temp.health_stage src
              ON dst.entity_id = src.entity_id
              WHEN MATCHED AND (dst.region, dst.health) IS DISTINCT FROM (src.region, src.health)
@@ -77,28 +80,46 @@ async fn apply(conn: &mut PgConnection, region: Region) -> sqlx::Result<(bool, u
         )
         .execute(&mut *conn)
         .await?
-    } else {
-        // On restarts, scope the comparison to avoid scanning unrelated regions.
-        sqlx::query(
-            "INSERT INTO resource_health_state AS dst (entity_id, region, health)
-             SELECT src.entity_id, src.region, src.health FROM pg_temp.health_stage src
-             LEFT JOIN resource_health_state old ON old.entity_id = src.entity_id AND old.region = $1
-             WHERE old.entity_id IS NULL OR old.health <> src.health
-             ON CONFLICT (entity_id) DO UPDATE SET region = EXCLUDED.region, health = EXCLUDED.health
-             WHERE (dst.region, dst.health) IS DISTINCT FROM (EXCLUDED.region, EXCLUDED.health)",
-        )
-        .bind(region)
-        .execute(&mut *conn)
-        .await?
-    };
-    let deleted = sqlx::query(
-        "DELETE FROM resource_health_state dst WHERE dst.region = $1 AND NOT EXISTS
-            (SELECT FROM pg_temp.health_stage src WHERE src.entity_id = dst.entity_id)",
+        .rows_affected();
+        return Ok((true, written, 0));
+    }
+
+    // On restart almost all nodes are unchanged. Compare both directions in
+    // one pass, filtering the saved side *before* the join. Health is NOT NULL
+    // on both sides, so NULL in the diff means the node has disappeared.
+    sqlx::query(
+        "CREATE TEMP TABLE health_diff ON COMMIT DROP AS
+         SELECT entity_id, src.health FROM pg_temp.health_stage src
+         FULL JOIN (
+             SELECT entity_id, health FROM resource_health_state WHERE region = $1
+         ) old USING (entity_id)
+         WHERE src.health IS DISTINCT FROM old.health",
     )
     .bind(region)
     .execute(&mut *conn)
     .await?;
-    Ok((cold_merge, written.rows_affected(), deleted.rows_affected()))
+    // Let PostgreSQL choose indexed deletes for a small diff and a join for
+    // a large replacement (including an empty incoming snapshot).
+    sqlx::query("ANALYZE pg_temp.health_diff")
+        .execute(&mut *conn)
+        .await?;
+    let written = sqlx::query_scalar::<_, i64>(update_then_insert!(
+        "SELECT entity_id, $1::smallint, health FROM pg_temp.health_diff WHERE health IS NOT NULL"
+    ))
+    .bind(region)
+    .fetch_one(&mut *conn)
+    .await?;
+    // Check once before the join: stale statistics can put the entire
+    // region on the outer side even when the diff has no deletions.
+    let deleted = sqlx::query(
+        "DELETE FROM resource_health_state dst USING pg_temp.health_diff diff
+         WHERE diff.health IS NULL AND dst.entity_id = diff.entity_id AND dst.region = $1
+           AND EXISTS (SELECT FROM pg_temp.health_diff WHERE health IS NULL)",
+    )
+    .bind(region)
+    .execute(&mut *conn)
+    .await?;
+    Ok((false, written as u64, deleted.rows_affected()))
 }
 
 pub(super) async fn reconcile(
@@ -169,6 +190,7 @@ async fn cold_and_warm_snapshots_move_ids_prune_only_their_region_and_reject_dup
     db.execute_unprepared(
         "CREATE TEMP TABLE resource_health_state (
         entity_id bigint PRIMARY KEY, region smallint NOT NULL, health integer NOT NULL);
+        CREATE INDEX ON resource_health_state (region);
         INSERT INTO resource_health_state VALUES (-1, 8, 3), (-2, 8, 4), (-3, 8, 5)",
     )
     .await?;
@@ -193,6 +215,47 @@ async fn cold_and_warm_snapshots_move_ids_prune_only_their_region_and_reject_dup
     )
     .await?;
     let expected = vec![(-3, 8, 5), (-2, 7, 0), (-1, 7, i32::MAX), (0, 7, 1)];
+    assert_eq!(read().await?, expected);
+    // An absent region past the end of the index and an update-only
+    // snapshot must both leave all other keys intact.
+    reconcile(&db, 9, Vec::new()).await?;
+    for (health, expected_updates) in [(1, 0), (2, 1), (1, 1)] {
+        let mut tx = pool.begin().await?;
+        sqlx::query("CREATE TEMP TABLE health_stage (LIKE resource_health_state) ON COMMIT DROP")
+            .execute(&mut *tx)
+            .await?;
+        copy_blocks(
+            &mut tx,
+            7,
+            Block::pack(vec![
+                hp(0, health),
+                hp(u64::MAX, i32::MAX),
+                hp(u64::MAX - 1, 0),
+            ]),
+        )
+        .await?;
+        let (_, updated, deleted) = apply(&mut tx, 7).await?;
+        assert_eq!((updated, deleted), (expected_updates, 0));
+        tx.commit().await?;
+    }
+    assert_eq!(read().await?, expected);
+    // Both sides contain the same HP for distinct IDs. The new ID must
+    // still be inserted, and only the missing ID in this region pruned.
+    {
+        let mut tx = pool.begin().await?;
+        sqlx::query("CREATE TEMP TABLE health_stage (LIKE resource_health_state) ON COMMIT DROP")
+            .execute(&mut *tx)
+            .await?;
+        copy_blocks(
+            &mut tx,
+            7,
+            Block::pack(vec![hp(4, 1), hp(u64::MAX, i32::MAX), hp(u64::MAX - 1, 0)]),
+        )
+        .await?;
+        assert_eq!(apply(&mut tx, 7).await?, (false, 1, 1));
+        tx.commit().await?;
+    }
+    let expected = vec![(-3, 8, 5), (-2, 7, 0), (-1, 7, i32::MAX), (4, 7, 1)];
     assert_eq!(read().await?, expected);
 
     // Check failure inside a caller-owned transaction so we can inspect the

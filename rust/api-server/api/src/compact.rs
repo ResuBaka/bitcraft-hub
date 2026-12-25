@@ -26,6 +26,55 @@ pub(crate) enum EntityIds {
     Full(Box<[u64]>),
 }
 
+/// One column of a snapshot block. The ID column supplies the row count.
+/// A uniform column (e.g. dimension) needs no per-row allocation.
+pub(crate) enum Column<N, W> {
+    Constant(W),
+    Narrow(Box<[N]>),
+    Wide(Box<[W]>),
+}
+
+impl<N, W> Column<N, W>
+where
+    N: Copy + TryFrom<W>,
+    W: Copy + Eq + From<N>,
+{
+    pub(crate) fn new(values: impl ExactSizeIterator<Item = W> + Clone) -> Self {
+        let mut check = values.clone();
+        if let Some(first) = check.next()
+            && check.all(|v| v == first)
+        {
+            return Self::Constant(first);
+        }
+        let mut narrow = Vec::with_capacity(values.len());
+        for value in values.clone() {
+            let Ok(value) = N::try_from(value) else {
+                // Only this column of this block needs the original width.
+                return Self::Wide(values.collect());
+            };
+            narrow.push(value);
+        }
+        Self::Narrow(narrow.into_boxed_slice())
+    }
+
+    pub(crate) fn get(&self, index: usize) -> W {
+        match self {
+            Self::Constant(value) => *value,
+            Self::Narrow(values) => W::from(values[index]),
+            Self::Wide(values) => values[index],
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> usize {
+        match self {
+            Self::Constant(_) => 0,
+            Self::Narrow(values) => std::mem::size_of_val(&**values),
+            Self::Wide(values) => std::mem::size_of_val(&**values),
+        }
+    }
+}
+
 impl EntityIds {
     pub(crate) fn new(ids: impl ExactSizeIterator<Item = u64> + Clone) -> Self {
         let (min, max) = ids

@@ -43,7 +43,7 @@ pub(crate) fn start_worker_traveler_task_desc(
                         receive_metrics.record(1);
                         match msg {
                             SpacetimeUpdateMessages::Initial { data, .. } => {
-                                let filter = |keys: &[i32]| sea_orm::Condition::all().add(::entity::traveler_task_desc::Column::Id.is_in(keys.iter().copied()));
+                                let filter = |keys: &[i32]| crate::websocket::initial_sync::integer_keys_filter(::entity::traveler_task_desc::Column::Id, keys);
                                 if let Err(error) = flush_before_snapshot::<::entity::traveler_task_desc::Entity, _>(
                                     &global_app_state.conn, &on_conflict, &mut messages, &mut messages_delete, filter,
                                 ).await {

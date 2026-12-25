@@ -123,16 +123,14 @@ pub(super) async fn get(
     let rows = if metadata.is_empty() || regions.ids().is_some_and(|ids| ids.is_empty()) {
         Vec::new()
     } else {
-        // location_state stores overworld offset cells, like the claim border index.
+        // The projection already contains only matching overworld offset cells.
         Row::find_by_statement(Statement::from_sql_and_values(
             DbBackend::Postgres,
-            "SELECT b.building_description_id, l.x, l.z
-             FROM location_state l JOIN building_state b
-               ON b.entity_id = l.entity_id AND b.region = l.region
-             WHERE l.dimension = 1 AND l.x BETWEEN $1 AND $2 AND l.z BETWEEN $3 AND $4
-                AND b.building_description_id = ANY($5::integer[])
-                AND (cardinality($7::smallint[]) = 0 OR l.region = ANY($7::smallint[]))
-             ORDER BY l.x, l.z, l.entity_id LIMIT $6",
+            "SELECT building_description_id, x, z FROM atlas_building
+             WHERE x BETWEEN $1 AND $2 AND z BETWEEN $3 AND $4
+                AND building_description_id = ANY($5::integer[])
+                AND (cardinality($7::smallint[]) = 0 OR region = ANY($7::smallint[]))
+             ORDER BY x, z, entity_id LIMIT $6",
             [
                 i64::from(bounds.min_x).into(),
                 i64::from(bounds.max_x).into(),
@@ -218,15 +216,16 @@ mod tests {
         use std::collections::BTreeMap;
         use tower::ServiceExt;
 
+        let row = BTreeMap::from([
+            ("building_description_id", Value::from(17_i32)),
+            ("x", Value::from(13_i64)),
+            ("z", Value::from(11_i64)),
+        ]);
         let conn = MockDatabase::new(DbBackend::Postgres)
-            .append_query_results([[BTreeMap::from([
-                ("building_description_id", Value::from(17_i32)),
-                ("x", Value::from(13_i64)),
-                ("z", Value::from(11_i64)),
-            ])]])
+            .append_query_results([vec![row.clone()], vec![row; MAX_MARKERS + 1]])
             .into_connection();
         let (tx, _) = tokio::sync::mpsc::unbounded_channel();
-        let state = AppState::new(conn, tx, Default::default());
+        let state = AppState::new(conn.clone(), tx, Default::default());
         state.building_desc.insert(
             17,
             Model {
@@ -256,6 +255,16 @@ mod tests {
             },
         );
         let app = super::super::get_routes().with_state(state);
+        let request = |max_x: i32, group: &str| {
+            app.clone().oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/world-map/buildings?minX=0&minZ=0&maxX={max_x}&maxZ=25&groups={group}"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+        };
         for (max_x, group, status, markers) in [
             (
                 9000,
@@ -272,23 +281,18 @@ mod tests {
             (25, "storage", StatusCode::OK, serde_json::json!([])),
             (
                 25,
+                "crafting&regions=none",
+                StatusCode::OK,
+                serde_json::json!([]),
+            ),
+            (
+                25,
                 "crafting",
                 StatusCode::OK,
                 serde_json::json!([{"group":"crafting","tier":5,"x":13,"z":11}]),
             ),
         ] {
-            let response = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .uri(format!(
-                            "/world-map/buildings?minX=0&minZ=0&maxX={max_x}&maxZ=25&groups={group}"
-                        ))
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
+            let response = request(max_x, group).await.unwrap();
             assert_eq!(response.status(), status);
             if status == StatusCode::OK {
                 let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
@@ -298,5 +302,21 @@ mod tests {
                 );
             }
         }
+
+        let response = request(25, "crafting&regions=7,2,7").await.unwrap();
+        let bytes = to_bytes(response.into_body(), 256 * 1024).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["truncated"], true);
+        assert_eq!(body["markers"].as_array().unwrap().len(), MAX_MARKERS);
+
+        let log = conn.into_transaction_log();
+        assert_eq!(log.len(), 2, "disabled filters must skip the query");
+        let statement = &log[1].statements()[0];
+        assert!(statement.sql.contains("FROM atlas_building"));
+        assert!(statement.sql.contains("ORDER BY x, z, entity_id LIMIT $6"));
+        let values = &statement.values.as_ref().unwrap().0;
+        assert_eq!(values[4], Value::from(vec![17_i32]));
+        assert_eq!(values[5], Value::from((MAX_MARKERS + 1) as i64));
+        assert_eq!(values[6], Value::from(vec![2_i16, 7]));
     }
 }

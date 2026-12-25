@@ -43,6 +43,36 @@ function nodes(root: CraftingPlanNode): CraftingPlanNode[] {
 }
 
 describe("normalized crafting graph", () => {
+  test("ranks repeated inputs and empty recipes before comparing equal-depth costs", () => {
+    const graph = crafting.buildCraftingGraph(
+      data(
+        recipe(1, 10, [[20, 1], [20, 1], [40, 1]]),
+        recipe(2, 10, [[30, 1]]),
+        recipe(3, 20, []),
+        recipe(4, 30, [[40, 1]]),
+        recipe(5, 50, [[20, 1], [20, 1]]),
+        recipe(6, 50, [[10, 1]]),
+      ),
+    );
+    expect(graph.items.get("Item:20")!.rank).toBe(1);
+    expect(graph.items.get("Item:10")!.rank).toBe(2);
+    expect(graph.items.get("Item:10")!.defaultRecipe).toBe("2:1");
+    expect(graph.items.get("Item:50")!.rank).toBe(2);
+    expect(graph.items.get("Item:50")!.defaultRecipe).toBe("5:1");
+  });
+
+  test("catalog projection keeps keyed display data and drop lists without full descriptions", () => {
+    const input = data();
+    input.item_desc[7] = { name: "Hammer", tag: "Tools", item_list_id: 9, description: "Unused" } as any;
+    input.cargo_desc[7] = { name: "Cart", tier: 2, description: "Unused" } as any;
+    const catalog = crafting.buildCraftingCatalog(input);
+    expect(catalog.item_desc[7]).toMatchObject({ name: "Hammer", tag: "Tools", item_list_id: 9 });
+    expect(catalog.cargo_desc[7]).toMatchObject({ name: "Cart", tier: 2 });
+    expect(catalog.item_desc[7]).not.toHaveProperty("description");
+    expect(catalog.cargo_desc[7]).not.toHaveProperty("description");
+    expect(catalog.item_list_desc).toBe(input.item_list_desc);
+  });
+
   test("default route accounts for rare prerequisites, not just final-step odds", () => {
     const input = data(
       recipe(1, 100, [[20, 1]]),

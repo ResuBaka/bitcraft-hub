@@ -95,6 +95,11 @@ export function roadOverviewPixels(
   return pixels;
 }
 
+function borderLevel(resolution: number) {
+  const width = SMALL_HEX_WIDTH / resolution;
+  return width < 5 ? 0 : width < 10 ? 1 : width < 24 ? 2 : 3;
+}
+
 // Cache paths in chunk-local coordinates. Only the four corners of each
 // visible chunk need to be transformed by OpenLayers on the next pan.
 function roadPaths(chunk: OverviewChunk) {
@@ -126,8 +131,8 @@ function roadPaths(chunk: OverviewChunk) {
       ctx.fill(path);
       ctx.stroke(path);
     }
-    const width = SMALL_HEX_WIDTH / resolution;
-    if (width < 5) return;
+    const level = borderLevel(resolution);
+    if (!level) return;
     if (!borders) {
       borders = new Path2D();
       for (const edge of roadHexBorders(runs)) {
@@ -135,10 +140,86 @@ function roadPaths(chunk: OverviewChunk) {
         borders.lineTo(edge[1]![0]!, edge[1]![1]!);
       }
     }
-    ctx.lineWidth = resolution * (width < 10 ? 0.6 : width < 24 ? 0.8 : 1.15);
-    ctx.strokeStyle = `rgba(12,21,29,${width < 10 ? 0.16 : width < 24 ? 0.27 : 0.36})`;
+    ctx.lineWidth = resolution * (level === 1 ? 0.6 : level === 2 ? 0.8 : 1.15);
+    ctx.strokeStyle = `rgba(12,21,29,${level === 1 ? 0.16 : level === 2 ? 0.27 : 0.36})`;
     ctx.stroke(borders);
   };
+}
+
+// Replaying thousands of hex edges each frame can saturate the canvas
+// rasterizer even when the JS frame is cheap. Only reuse pixels in motion;
+// at rest always draw the original paths at the exact view resolution.
+export function createPavingMotionCache() {
+  const cache = new Map<
+    OverviewChunk,
+    { image: HTMLCanvasElement; resolution: number; width: number }
+  >();
+  const budget = 6 * 1024 * 1024; // RGBA pixels, shared across the overlay
+  let pixels = 0;
+  let palette: PavingPalette | undefined;
+  let saturation: number | undefined;
+  let moving = false;
+  let canPaint = false;
+  function clear() {
+    cache.clear();
+    pixels = 0;
+  }
+  function beginFrame(interacting: boolean, animating: boolean) {
+    moving = interacting || animating;
+    // Warm at most one chunk per drag frame. Intermediate animation zooms
+    // are short-lived and should never displace a useful texture.
+    canPaint = interacting && !animating;
+  }
+  function get(
+    chunk: OverviewChunk,
+    width: number,
+    height: number,
+    resolution: number,
+    factor: number,
+    overrides: PavingPalette,
+    paint: (ctx: CanvasRenderingContext2D) => void,
+  ) {
+    if (!moving || chunk.runs.length < 24 || width > 1024) return;
+    if (palette !== overrides || saturation !== factor) {
+      clear();
+      palette = overrides;
+      saturation = factor;
+    }
+    const previous = cache.get(chunk);
+    if (
+      previous &&
+      Math.abs(width / previous.width - 1) < 0.25 &&
+      borderLevel(previous.resolution) === borderLevel(resolution)
+    ) {
+      cache.delete(chunk);
+      cache.set(chunk, previous);
+      return previous;
+    }
+    if (!canPaint) return;
+    canPaint = false;
+    if (previous) {
+      cache.delete(chunk);
+      pixels -= previous.image.width * previous.image.height;
+    }
+    const image = document.createElement("canvas");
+    // Include a gutter for fractional translation at shared clip edges.
+    image.width = Math.ceil(width) + 4;
+    image.height = Math.ceil(height) + 4;
+    const context = image.getContext("2d");
+    if (!context) return;
+    context.translate(2, 2);
+    paint(context);
+    const entry = { image, resolution, width };
+    cache.set(chunk, entry);
+    pixels += image.width * image.height;
+    for (const [key, oldest] of cache) {
+      if (pixels <= budget) break;
+      cache.delete(key);
+      pixels -= oldest.image.width * oldest.image.height;
+    }
+    return entry;
+  }
+  return { beginFrame, get, clear };
 }
 
 export function roadTileFeatures(
@@ -146,6 +227,7 @@ export function roadTileFeatures(
   tile: RoadTile,
   saturation: () => number,
   palette: () => PavingPalette,
+  motionCache?: ReturnType<typeof createPavingMotionCache>,
 ) {
   const scale = data.scale ?? 1;
   const size = ROAD_OVERVIEW_CHUNK_SIZE;
@@ -246,10 +328,27 @@ export function roadTileFeatures(
               context.imageSmoothingEnabled = true;
               context.drawImage(texture, left - dx, top - dy, width + 2 * dx, height + 2 * dy);
             } else {
-              context.translate(left + dx / 4, bottom - dy / 2);
-              context.scale(dx / SMALL_HEX_WIDTH, -dy / SMALL_HEX_ROW_HEIGHT);
-              paths ??= roadPaths(chunk);
-              paths(context, colorFor, resolution);
+              const paint = (ctx: CanvasRenderingContext2D) => {
+                ctx.translate(dx / 4, height - dy / 2);
+                ctx.scale(dx / SMALL_HEX_WIDTH, -dy / SMALL_HEX_ROW_HEIGHT);
+                paths ??= roadPaths(chunk);
+                paths(ctx, colorFor, resolution);
+              };
+              const cached = motionCache?.get(
+                chunk,
+                width,
+                height,
+                resolution,
+                factor,
+                overrides,
+                paint,
+              );
+              context.translate(left, top);
+              if (cached) {
+                const scale = width / cached.width;
+                context.scale(scale, scale);
+                context.drawImage(cached.image, -2, -2);
+              } else paint(context);
             }
             context.restore();
           },

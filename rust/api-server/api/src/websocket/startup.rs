@@ -95,7 +95,7 @@ pub(super) async fn run<F, R>(
 ) -> anyhow::Result<()>
 where
     F: Future<Output = anyhow::Result<()>>,
-    R: Future<Output = anyhow::Result<()>>,
+    R: Future<Output = anyhow::Result<super::OptionalSubscriptions>>,
 {
     tokio::pin!(connection);
     tokio::select! {
@@ -106,9 +106,14 @@ where
         }
         result = ready => {
             match result {
-                Ok(()) => {
+                Ok(mut optional) => {
                     drop(permit);
-                    connection.await
+                    // Pending features share the SDK driver's lifetime, never
+                    // the startup slot. Disconnect drops all pending callbacks.
+                    tokio::select! {
+                        result = &mut connection => result,
+                        _ = optional.finish() => connection.await,
+                    }
                 }
                 Err(error) => {
                     // Continue driving the *same* SDK runner to disconnect; do
@@ -162,7 +167,11 @@ mod tests {
         let attempt = wait_for_identity(&timing, std::future::pending(), &stop);
         tokio::pin!(attempt);
         assert!(futures::poll!(attempt.as_mut()).is_pending());
-        assert!(wait_for_identity(&timing, async { Ok(()) }, &stop).await.is_err());
+        assert!(
+            wait_for_identity(&timing, async { Ok(()) }, &stop)
+                .await
+                .is_err()
+        );
         timing.connected();
         assert!(attempt.await.unwrap());
     }
@@ -229,12 +238,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn absent_snapshot_releases_slot_while_connection_keeps_running() {
+    async fn pending_optional_snapshot_releases_slot_while_connection_keeps_running() {
         let gate = Arc::new(Semaphore::new(1));
         let permit = Arc::new(gate.clone().acquire_owned().await.unwrap());
         let listener = Arc::downgrade(&permit);
         let (applied, ready) = oneshot::channel();
         let (disconnected, finished) = oneshot::channel();
+        let mut optional = super::super::OptionalSubscriptions::default();
+        let pending = optional.pending(14, "presets", || panic!("never applied"));
         let stop = CancellationToken::new();
         let task = tokio::spawn(async move {
             run(
@@ -244,7 +255,7 @@ mod tests {
                 },
                 async {
                     ready.await?;
-                    Ok(())
+                    Ok(optional)
                 },
                 &stop,
                 permit,
@@ -265,6 +276,7 @@ mod tests {
         );
         disconnected.send(()).unwrap();
         task.await.unwrap();
+        assert!(pending.is_closed());
         drop(next);
     }
 
@@ -305,7 +317,15 @@ mod tests {
                 stop.cancelled().await;
                 Ok(())
             };
-            let connection = run(driver, async { Ok(ready.await?) }, &stop, permit);
+            let connection = run(
+                driver,
+                async {
+                    ready.await?;
+                    Ok(Default::default())
+                },
+                &stop,
+                permit,
+            );
             tokio::pin!(connection);
             assert!(futures::poll!(connection.as_mut()).is_pending());
             live.send(()).unwrap();
@@ -386,7 +406,7 @@ mod tests {
             driver,
             async {
                 ready.await?;
-                Ok(())
+                Ok(Default::default())
             },
             &stop,
             permit,

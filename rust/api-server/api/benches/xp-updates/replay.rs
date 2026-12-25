@@ -340,10 +340,13 @@ async fn replay_xp_parity() {
     let mut scores = DefaultHasher::new();
     let mut events = DefaultHasher::new();
     let mut count = 0;
+    let mut subscribed = std::time::Duration::ZERO;
     for (old, new, _) in ops.messages {
         let id = new.entity_id as i64;
         let stacks = new.experience_stacks.clone();
+        let start = std::time::Instant::now();
         worker.handle_update(new, REGION, old).await;
+        subscribed += start.elapsed();
         id.hash(&mut scores);
         for board in [
             &ranking.global_leaderboard,
@@ -368,6 +371,10 @@ async fn replay_xp_parity() {
         }
     }
     assert!(count > ops.updates);
+    println!(
+        "subscribed_ns={}",
+        subscribed.as_nanos() / ops.updates as u128
+    );
     println!(
         "scores={:016x} notifications={count} payloads={:016x}",
         scores.finish(),

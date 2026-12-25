@@ -111,6 +111,68 @@ async fn replay<E: EntityTrait>(
 
 #[tokio::test]
 #[ignore = "requires SNAPSHOT_WRITER_TEST_URL; uses a private logged schema"]
+async fn item_rows() {
+    use entity::item_desc::{Column::*, Entity, Model};
+    use entity::shared::JsonRarity;
+    // The column added after the initial migration comes last here.
+    let ddl = "CREATE TABLE item_desc (id integer PRIMARY KEY, name text NOT NULL,
+        description text NOT NULL, volume integer NOT NULL, durability integer NOT NULL,
+        secondary_knowledge_id integer NOT NULL, model_asset_name text NOT NULL,
+        icon_asset_name text NOT NULL, tier integer NOT NULL, tag text NOT NULL,
+        rarity json NOT NULL, compendium_entry boolean NOT NULL, item_list_id integer NOT NULL,
+        convert_to_on_durability_zero integer NOT NULL)";
+    replay::<Entity>(
+        "item_desc",
+        ddl,
+        OnConflict::column(Id)
+            .update_columns([
+                Name,
+                Description,
+                Volume,
+                Durability,
+                ConvertToOnDurabilityZero,
+                SecondaryKnowledgeId,
+                ModelAssetName,
+                IconAssetName,
+                Tier,
+                Tag,
+                Rarity,
+                CompendiumEntry,
+                ItemListId,
+            ])
+            .to_owned(),
+        true,
+        3000,
+        |i, pass| {
+            let v = i + i32::from(pass != Pass::Insert);
+            Model {
+                id: i,
+                name: format!("猫 '{v}'"),
+                description: format!("\\\"{v}\"\n"),
+                volume: -v,
+                durability: v,
+                convert_to_on_durability_zero: v + 1,
+                secondary_knowledge_id: v + 2,
+                model_asset_name: format!("model{v}"),
+                icon_asset_name: format!("icon{v}"),
+                tier: v % 10,
+                tag: format!("tag{v}"),
+                rarity: if v % 2 == 0 {
+                    JsonRarity::Default
+                } else {
+                    JsonRarity::Legendary
+                },
+                compendium_entry: v % 3 == 0,
+                item_list_id: v + 3,
+            }
+        },
+        Writer::Fixed(items),
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires SNAPSHOT_WRITER_TEST_URL; uses a private logged schema"]
 async fn passive_craft_rows() {
     use craft::Column::*;
     let ddl = "CREATE TABLE passive_craft_state(

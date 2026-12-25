@@ -2,10 +2,13 @@ type Station = { name: string; id: string; functionTypes: number[] };
 
 type ProjectOwner = { is_member: boolean; owner_name: string | null; owner_id: string };
 
+const compareNames = new Intl.Collator(undefined, { sensitivity: "base", numeric: true }).compare;
+const compareIds = new Intl.Collator(undefined, { numeric: true }).compare;
+
 export function compareProjectOwners(a: ProjectOwner, b: ProjectOwner): number {
   return Number(b.is_member) - Number(a.is_member) ||
-    (a.owner_name ?? a.owner_id).localeCompare(b.owner_name ?? b.owner_id, undefined, { sensitivity: "base", numeric: true }) ||
-    a.owner_id.localeCompare(b.owner_id, undefined, { numeric: true });
+    compareNames(a.owner_name ?? a.owner_id, b.owner_name ?? b.owner_id) ||
+    compareIds(a.owner_id, b.owner_id);
 }
 
 export function compareStations(a: Station, b: Station): number {
@@ -17,6 +20,6 @@ export function compareStations(a: Station, b: Station): number {
     if (difference) return difference;
   }
   return a.functionTypes.length - b.functionTypes.length ||
-    a.name.localeCompare(b.name, undefined, { sensitivity: "base", numeric: true }) ||
-    a.id.localeCompare(b.id, undefined, { numeric: true });
+    compareNames(a.name, b.name) ||
+    compareIds(a.id, b.id);
 }

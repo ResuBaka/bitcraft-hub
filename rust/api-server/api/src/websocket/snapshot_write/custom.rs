@@ -1,6 +1,30 @@
 use super::{DbBackend, DbErr, NonZeroUsize, Statement, Writer};
 use entity::{extraction_recipe_desc as recipe, player_state};
 
+// Plain scalar fields and a JSON string enum. Encode directly into one
+// buffer instead of cloning all strings into per-row SQL expressions.
+// Explicit columns keep this independent of physical migration order.
+pub(crate) fn items(rows: &[entity::item_desc::Model]) -> Statement {
+    let payload = serde_json::to_string(rows).expect("item fields are JSON scalars");
+    Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "INSERT INTO item_desc (id, name, description, volume, durability,
+            convert_to_on_durability_zero, secondary_knowledge_id, model_asset_name,
+            icon_asset_name, tier, tag, rarity, compendium_entry, item_list_id)
+        SELECT id, name, description, volume, durability,
+            convert_to_on_durability_zero, secondary_knowledge_id, model_asset_name,
+            icon_asset_name, tier, tag, rarity, compendium_entry, item_list_id
+        FROM json_populate_recordset(NULL::item_desc, $1::json)
+        ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, description = EXCLUDED.description,
+            volume = EXCLUDED.volume, durability = EXCLUDED.durability,
+            convert_to_on_durability_zero = EXCLUDED.convert_to_on_durability_zero,
+            secondary_knowledge_id = EXCLUDED.secondary_knowledge_id, model_asset_name = EXCLUDED.model_asset_name,
+            icon_asset_name = EXCLUDED.icon_asset_name, tier = EXCLUDED.tier, tag = EXCLUDED.tag,
+            rarity = EXCLUDED.rarity, compendium_entry = EXCLUDED.compendium_entry, item_list_id = EXCLUDED.item_list_id",
+        [payload.into()],
+    )
+}
+
 pub(crate) fn players(rows: &[player_state::Model]) -> Statement {
     arrays!(rows, "INSERT INTO player_state (entity_id, time_played, session_start_timestamp, time_signed_in,
             sign_in_timestamp, signed_in, teleport_location, traveler_tasks_expiration, region)

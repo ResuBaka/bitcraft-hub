@@ -12,16 +12,15 @@ import type { ClaimDescriptionStateWithInventoryAndPlayTime } from "~/types/Clai
 import type { ClaimTechDesc } from "~/types/ClaimTechDesc";
 import { getClaimMaxSupplies } from "~/utils/claimSupplies";
 import { primarySkills as memberSkills, secondarySkills as memberSecondarySkills, skillOrder } from "~/utils/skillOrder";
-import type { ExpendedRefrence } from "~/types/ExpendedRefrence";
 import type { InventoryChangelog } from "~/types/InventoryChangelog";
-import type { InventoryLocationEntry } from "~/types/InventoryLocationEntry";
 import type { ItemCargo } from "~/types/ItemCargo";
 import type { ItemsAndCargollResponse } from "~/types/ItemsAndCargollResponse";
+import { projectDescriptions } from "~/utils/itemCatalog";
 import type { TravelerTaskDesc } from "~/types/TravelerTaskDesc";
 import { raritySort } from "~/utils";
 import type { BuildingDescriptionsResponse } from "~/types/BuildingDescriptionsResponse";
-import { claimPageData, type ClaimPageData, type ClaimPageMember, type ClaimPageTool } from "~/utils/claimPageData";
-import { claimTabSlug, getClaimTab, getLegacyClaimTab, type ClaimTab } from "~/utils/claimTabs";
+import { claimPageData, unpackLocation, type ClaimInventoryItem, type ClaimLocation, type ClaimPageData, type ClaimPageMember, type ClaimPageTool } from "~/utils/claimPageData";
+import { claimTabs, claimTabSlug, getClaimTab, getLegacyClaimTab, type ClaimTab } from "~/utils/claimTabs";
 import { socialUrls } from "~/utils/socialMetadata";
 
 const ClaimMarket = defineAsyncComponent(() => import("~/components/Bitcraft/Claim/ClaimMarket.vue"));
@@ -97,8 +96,8 @@ const inventory_changes_start_day = ref<string>();
 const inventory_changes_end_day = ref<string>();
 
 const locationModalOpen = ref(false);
-const selectedInventoryItem = ref<ExpendedRefrence | null>(null);
-const selectedLocationEntries = shallowRef<InventoryLocationEntry[]>([]);
+const selectedInventoryItem = shallowRef<ClaimInventoryItem | null>(null);
+const selectedLocationEntries = computed(() => selectedInventoryItem.value?.locations.map(unpackLocation) ?? []);
 
 const rarityBuildings = ref<string | null>(null);
 const tierBuildings = ref<number | null>(null);
@@ -119,7 +118,7 @@ const tmpPage = (route.query.page as string) ?? null;
 
 const tierToColor: Record<number, string> = useTierColor();
 
-const sortToolInventory = (a: ExpendedRefrence, b: ExpendedRefrence) => {
+const sortToolInventory = (a: ClaimInventoryItem, b: ClaimInventoryItem) => {
   if (a.item.tier !== b.item.tier) {
     return b.item.tier - a.item.tier;
   }
@@ -160,14 +159,8 @@ const { data: travelerTasksFetch, pending: travelerTasksPending } = useClaimTabD
 
 type TravelerItem = { name: string; tier: number; icon_asset_name: string };
 function travelerItems({ item_desc, cargo_desc }: ItemsAndCargollResponse) {
-  function compact(entries: Record<number, TravelerItem>) {
-    const result: Record<number, TravelerItem> = {};
-    for (const [id, { name, tier, icon_asset_name }] of Object.entries(entries)) {
-      result[Number(id)] = { name, tier, icon_asset_name };
-    }
-    return result;
-  }
-  return { Item: compact(item_desc), Cargo: compact(cargo_desc) };
+  const compact = ({ name, tier, icon_asset_name }: TravelerItem) => ({ name, tier, icon_asset_name });
+  return { Item: projectDescriptions(item_desc, compact), Cargo: projectDescriptions(cargo_desc, compact) };
 }
 
 const { data: travelerCatalog, pending: travelerItemsPending } =
@@ -710,51 +703,21 @@ const upgradesByTier = computed(() => {
   return Array.from(tiers.entries()).sort((a, b) => a[0] - b[0]);
 });
 
-const tabItems = computed<{ value: ClaimTab; label: string }[]>(() => {
-  return [
-    {
-      value: "members",
-      label: `Members (${memberCount.value})`,
-    },
-    {
-      value: "marketplace",
-      label: `Marketplace`,
-    },
-    {
-      value: "player_items",
-      label: `Member items (${inventorysPlayers.value.length || 0})`,
-    },
-    {
-      value: "player_offline_items",
-      label: `Member Offline items (${inventorysPlayersOffline.value.length || 0})`,
-    },
-    {
-      value: "player_tools",
-      label: `Member tools (${inventorysPlayersTools.value.length || 0})`,
-    },
-    {
-      value: "player_offline_tools",
-      label: `Member Offline tools (${inventorysPlayersOfflineTools.value.length || 0})`,
-    },
-    {
-      value: "building_items",
-      label: `Building items (${inventorysBuildings.value.length || 0})`,
-    },
-    { value: "buildings", label: `Buildings (${claim.value?.buildingCount ?? 0})` },
-    { value: "crafting", label: "Crafting" },
-    { value: "leaderboards", label: "Leaderboards" },
-    { value: "xp_history", label: "XP history" },
-    {
-      value: "upgrades",
-      label: `Upgrades (${upgradesSorted.value.length || 0})`,
-    },
-    {
-      value: "inventory_changelogs",
-      label: "Inventory changes",
-    },
-    { value: "traveler_tasks", label: "Traveler tasks" },
-    { value: "events", label: "Events" },
-  ];
+const tabItems = computed(() => {
+  const counts: Partial<Record<ClaimTab, number>> = {
+    members: memberCount.value,
+    player_items: inventorysPlayers.value.length,
+    player_offline_items: inventorysPlayersOffline.value.length,
+    player_tools: inventorysPlayersTools.value.length,
+    player_offline_tools: inventorysPlayersOfflineTools.value.length,
+    building_items: inventorysBuildings.value.length,
+    buildings: claim.value?.buildingCount ?? 0,
+    upgrades: upgradesSorted.value.length,
+  };
+  return claimTabs.map(({ value, label }) => ({
+    value,
+    label: counts[value] === undefined ? label : `${label} (${counts[value]})`,
+  }));
 });
 
 const uniqueSortedNumbers = (list: number[]) => {
@@ -860,12 +823,12 @@ const getToolLabel = (item: ClaimPageTool | undefined) => {
   return `T${item.tier} ${rarity}`.trim();
 };
 
-const isBankLocation = (location: InventoryLocationEntry) => {
+const isBankLocation = (location: ClaimLocation) => {
   const buildingName = location.building_name ?? location.owner_name ?? "";
   return location.owner_type === "Building" && buildingName.includes("Bank");
 };
 
-const formatLocationOwner = (location: InventoryLocationEntry) => {
+const formatLocationOwner = (location: ClaimLocation) => {
   const ownerId = location.owner_entity_id.toString();
   const fallbackName = location.owner_name ?? `#${ownerId}`;
 
@@ -882,7 +845,7 @@ const formatLocationOwner = (location: InventoryLocationEntry) => {
   return `Unknown: ${fallbackName}`;
 };
 
-const locationOwnerLink = (location: InventoryLocationEntry) => {
+const locationOwnerLink = (location: ClaimLocation) => {
   const ownerId = location.owner_entity_id.toString();
 
   if (location.owner_type === "Player") {
@@ -896,25 +859,13 @@ const locationOwnerLink = (location: InventoryLocationEntry) => {
   return null;
 };
 
-const bankOwnerLink = (location: InventoryLocationEntry) => {
+const bankOwnerLink = (location: ClaimLocation) => {
   const playerId = location.player_owner_entity_id.toString();
   return { name: "players-id", params: { id: playerId } };
 };
 
-const openItemLocationModal = (
-  inventory: ExpendedRefrence,
-  section: string,
-  source: "inventory" | "tool" = "inventory",
-) => {
+const openItemLocationModal = (inventory: ClaimInventoryItem) => {
   selectedInventoryItem.value = inventory;
-  const locations =
-    source === "tool"
-      ? (claimFetch.value?.tool_inventory_locations?.[section] ?? [])
-      : (claimFetch.value?.inventory_locations?.[section] ?? []);
-  selectedLocationEntries.value =
-    locations.find(
-      (entry) => entry.item_id === inventory.item_id && entry.item_type === inventory.item_type,
-    )?.locations ?? [];
   locationModalOpen.value = true;
 };
 
@@ -1144,7 +1095,6 @@ watch(
                 :total="inventorysBuildings.length"
                 :items-per-page="inventoryPageSize"
                 search-placeholder="Search items"
-                location-section="buildings"
                 :tier-to-color="tierToColor"
                 :number-format="numberFormat"
                 :open-item-location-modal="openItemLocationModal"
@@ -1166,7 +1116,6 @@ watch(
                 :total="inventorysPlayers.length"
                 :items-per-page="inventoryPageSize"
                 search-placeholder="Search items"
-                location-section="players"
                 :tier-to-color="tierToColor"
                 :number-format="numberFormat"
                 :open-item-location-modal="openItemLocationModal"
@@ -1188,8 +1137,6 @@ watch(
                 :total="inventorysPlayersTools.length"
                 :items-per-page="inventoryPageSize"
                 search-placeholder="Search tools"
-                location-section="players"
-                tool-mode
                 show-total-items
                 :tier-to-color="tierToColor"
                 :number-format="numberFormat"
@@ -1212,7 +1159,6 @@ watch(
                 :total="inventorysPlayersOffline.length"
                 :items-per-page="inventoryPageSize"
                 search-placeholder="Search items"
-                location-section="players_offline"
                 :tier-to-color="tierToColor"
                 :number-format="numberFormat"
                 :open-item-location-modal="openItemLocationModal"
@@ -1234,8 +1180,6 @@ watch(
                 :total="inventorysPlayersOfflineTools.length"
                 :items-per-page="inventoryPageSize"
                 search-placeholder="Search tools"
-                location-section="players_offline"
-                tool-mode
                 show-total-items
                 :tier-to-color="tierToColor"
                 :number-format="numberFormat"
@@ -1316,7 +1260,7 @@ watch(
       </div>
     </template>
 
-    <UModal v-model:open="locationModalOpen">
+    <UModal v-model:open="locationModalOpen" @after:leave="selectedInventoryItem = null">
       <template #content>
         <UCard :ui="{ body: 'p-4' }">
           <template #header>

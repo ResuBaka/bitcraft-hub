@@ -1,4 +1,4 @@
-//! Opt-in startup diagnostics. Linux reports RSS and lifetime high-water RSS;
+//! Process metrics and opt-in startup diagnostics. Linux reports RSS and lifetime high-water RSS;
 //! neither is a measurement of live Rust allocations.
 use std::time::Instant;
 
@@ -29,17 +29,36 @@ impl StartupMemory {
     }
 }
 
+fn kib(status: &str, key: &str) -> Option<u64> {
+    status.lines().find_map(|line| {
+        let mut fields = line.strip_prefix(key)?.split_whitespace();
+        let value = fields.next()?.parse().ok()?;
+        (fields.next()? == "kB").then_some(value)
+    })
+}
+
 fn parse_status(status: &str) -> (Option<u64>, Option<u64>) {
-    let value = |key: &str| {
-        status.lines().find_map(|line| {
-            line.strip_prefix(key)?
-                .split_whitespace()
-                .next()?
-                .parse()
-                .ok()
-        })
+    (kib(status, "VmRSS:"), kib(status, "VmHWM:"))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn record_rss_components() {
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+        return;
     };
-    (value("VmRSS:"), value("VmHWM:"))
+    // Sample all three counters from one status read. The kernel reports
+    // KiB; Prometheus uses bytes. Anonymous RSS includes stacks and free
+    // allocator pages still mapped into the process.
+    for (key, kind) in [
+        ("RssAnon:", "anonymous"),
+        ("RssFile:", "file"),
+        ("RssShmem:", "shared"),
+    ] {
+        if let Some(value) = kib(&status, key) {
+            metrics::gauge!("process_resident_memory_component_bytes", "kind" => kind)
+                .set(value as f64 * 1024.0);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -69,6 +88,16 @@ mod tests {
             parse_status("Name:\tapi\nVmHWM:\t2048 kB\nVmRSS:\t1024 kB\n"),
             (Some(1024), Some(2048))
         );
+    }
+
+    #[test]
+    fn rss_components_are_independent_and_missing_fields_are_not_zero() {
+        let status = "VmRSS:\t120 kB\nRssAnon:\t90 kB\nRssFile: 30 kB\nRssShmem: 0 kB\n";
+        assert_eq!(kib(status, "RssAnon:"), Some(90));
+        assert_eq!(kib(status, "RssFile:"), Some(30));
+        assert_eq!(kib(status, "RssShmem:"), Some(0));
+        assert_eq!(kib("RssAnon: 2 MB", "RssAnon:"), None);
+        assert_eq!(kib("VmRSS: 120 kB", "RssAnon:"), None);
     }
 
     #[test]

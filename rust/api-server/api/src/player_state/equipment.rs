@@ -270,6 +270,8 @@ pub(crate) fn subscribe_presets(
     let applied = cache.clone();
     optional.subscribe(
         ctx,
+        region,
+        "equipment_presets",
         ["SELECT * FROM equipment_preset_state"],
         move || applied.data.write().presets_ready = true,
         move |err| {

@@ -1,12 +1,12 @@
 use crate::AppState;
 use crate::websocket::batched_worker::BatchTimer;
+use crate::websocket::initial_sync::bigint_keys_filter;
+use crate::websocket::snapshot_write::{Writer, deployables};
 use crate::websocket::worker_channel::UnboundedReceiver;
 use crate::websocket::{SpacetimeUpdateMessages, WorkerReceiveMetrics};
 use entity::deployable_state;
 use game_module::module_bindings::DeployableStateV2;
-use migration::{OnConflict, sea_query};
-use sea_orm::QueryFilter;
-use sea_orm::{ColumnTrait, EntityTrait, IntoActiveModel};
+use sea_orm::{EntityTrait, QueryFilter};
 use std::time::Duration;
 
 pub(crate) fn start_worker_deployable_state(
@@ -17,18 +17,6 @@ pub(crate) fn start_worker_deployable_state(
 ) {
     global_app_state.shutdown.clone().spawn_worker(async move {
         let receive_metrics = WorkerReceiveMetrics::new("deployable_state_v2");
-        let on_conflict = sea_query::OnConflict::column(deployable_state::Column::EntityId)
-            .update_columns([
-                deployable_state::Column::OwnerId,
-                deployable_state::Column::ClaimEntityId,
-                deployable_state::Column::Direction,
-                deployable_state::Column::DeployableDescriptionId,
-                deployable_state::Column::Nickname,
-                deployable_state::Column::Hidden,
-                deployable_state::Column::Region,
-            ])
-            .to_owned();
-
         let mut messages = Vec::new();
         let mut messages_delete = Vec::new();
         loop {
@@ -42,13 +30,14 @@ pub(crate) fn start_worker_deployable_state(
                         receive_metrics.record(1);
                         match msg {
                             SpacetimeUpdateMessages::Initial { data, database_name, .. } => {
-                                insert_multiple_deployable_state(&global_app_state, &on_conflict, &mut messages).await;
+                                insert_multiple_deployable_state(&global_app_state, &mut messages).await;
                                 if !messages_delete.is_empty()
                                     && let Err(error) = deployable_state::Entity::delete_many()
-                                        .filter(deployable_state::Column::EntityId.is_in(std::mem::take(&mut messages_delete)))
+                                        .filter(bigint_keys_filter(deployable_state::Column::EntityId, &messages_delete))
                                         .exec(&global_app_state.conn).await {
                                     tracing::error!(%error, "Could not flush deployable deletes before initial sync");
                                 }
+                                messages_delete.clear();
                                 let incoming = data.into_iter().map(|value| deployable_state::ModelBuilder::new(value).with_region(database_name).build());
                                 if let Err(error) = crate::websocket::initial_sync::reconcile::<deployable_state::Entity, _, _, _, _, _>(
                                     &global_app_state.conn,
@@ -58,36 +47,23 @@ pub(crate) fn start_worker_deployable_state(
                                     batch_size,
                                     incoming,
                                     |model| model.entity_id,
-                                    |ids| sea_query::Condition::all().add(deployable_state::Column::EntityId.is_in(ids.iter().copied())),
-                                    |model, _| { global_app_state.deployable_state.insert(model.entity_id, model.clone()); },
+                                    |ids| bigint_keys_filter(deployable_state::Column::EntityId, ids),
+                                    |model, _| global_app_state.cache_deployable(model),
                                 ).await {
                                     tracing::error!(%error, region = database_name, "Could not reconcile initial deployables");
                                 }
                             }
-                            SpacetimeUpdateMessages::Insert { new, database_name, .. } => {
+                            SpacetimeUpdateMessages::Insert { new, database_name, .. }
+                            | SpacetimeUpdateMessages::Update { new, database_name, .. } => {
                                 let model: ::entity::deployable_state::Model = ::entity::deployable_state::ModelBuilder::new(new).with_region(database_name).build();
-                                global_app_state.deployable_state.insert(model.entity_id, model.clone());
+                                global_app_state.cache_deployable(&model);
                                 if let Some(index) = messages_delete.iter().position(|value| *value == model.entity_id) {
                                     messages_delete.remove(index);
                                 }
-                                if let Some(index) = messages.iter().position(|value: &::entity::deployable_state::ActiveModel| value.entity_id.as_ref() == &model.entity_id) {
+                                if let Some(index) = messages.iter().position(|value| value.entity_id == model.entity_id) {
                                     messages.remove(index);
                                 }
-                                messages.push(model.into_active_model());
-                                if messages.len() >= batch_size {
-                                    break;
-                                }
-                            }
-                            SpacetimeUpdateMessages::Update { new, database_name, .. } => {
-                                let model: ::entity::deployable_state::Model = ::entity::deployable_state::ModelBuilder::new(new).with_region(database_name).build();
-                                global_app_state.deployable_state.insert(model.entity_id, model.clone());
-                                if let Some(index) = messages_delete.iter().position(|value| *value == model.entity_id) {
-                                    messages_delete.remove(index);
-                                }
-                                if let Some(index) = messages.iter().position(|value: &::entity::deployable_state::ActiveModel| value.entity_id.as_ref() == &model.entity_id) {
-                                    messages.remove(index);
-                                }
-                                messages.push(model.into_active_model());
+                                messages.push(model);
                                 if messages.len() >= batch_size {
                                     break;
                                 }
@@ -97,7 +73,7 @@ pub(crate) fn start_worker_deployable_state(
                                 global_app_state.deployable_state.remove(&model.entity_id);
                                 let id = model.entity_id;
 
-                                if let Some(index) = messages.iter().position(|value| value.entity_id.as_ref() == &model.entity_id) {
+                                if let Some(index) = messages.iter().position(|value| value.entity_id == id) {
                                     messages.remove(index);
                                 }
                                 messages_delete.push(id);
@@ -118,21 +94,13 @@ pub(crate) fn start_worker_deployable_state(
                 }
             }
 
-            if !messages.is_empty() {
-                //tracing::info!("Processing {} messages in batch", messages.len());
-                insert_multiple_deployable_state(&global_app_state, &on_conflict, &mut messages)
-                    .await;
-                // Your batch processing logic here
-            }
+            insert_multiple_deployable_state(&global_app_state, &mut messages).await;
 
             if !messages_delete.is_empty() {
                 tracing::debug!("DeployableStateV2::Remove");
                 for chunk_ids in messages_delete.chunks(1000) {
-                    let chunk_ids = chunk_ids.to_vec();
                     if let Err(error) = ::entity::deployable_state::Entity::delete_many()
-                        .filter(
-                            ::entity::deployable_state::Column::EntityId.is_in(chunk_ids.clone()),
-                        )
+                        .filter(bigint_keys_filter(deployable_state::Column::EntityId, chunk_ids))
                         .exec(&global_app_state.conn)
                         .await
                     {
@@ -159,18 +127,13 @@ pub(crate) fn start_worker_deployable_state(
 
 async fn insert_multiple_deployable_state(
     global_app_state: &AppState,
-    on_conflict: &OnConflict,
-    messages: &mut Vec<::entity::deployable_state::ActiveModel>,
+    messages: &mut Vec<deployable_state::Model>,
 ) {
-    if messages.is_empty() {
-        return;
-    }
-    let insert = ::entity::deployable_state::Entity::insert_many(std::mem::take(messages))
-        .on_conflict(on_conflict.clone())
-        .exec(&global_app_state.conn)
-        .await;
-
-    if let Err(err) = insert {
+    // Keep a live flush atomic even when the nickname payload is large.
+    if let Err(err) = Writer::<deployable_state::Entity>::Fixed(deployables)
+        .write(&global_app_state.conn, messages)
+        .await
+    {
         tracing::error!("Error inserting deployable_state: {}", err)
     }
 }

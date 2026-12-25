@@ -1148,7 +1148,6 @@ mod initial_tests {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let state = AppState::new(Default::default(), tx, Default::default());
         state.claim_locations.reset(7);
-        state.claim_locations.finish_initial(7);
         state.claim_locations.claims_initial(
             7,
             &[ClaimTileState {
@@ -1166,6 +1165,7 @@ mod initial_tests {
                 dimension: 1,
             }],
         );
+        state.claim_locations.finish_initial(7);
         state.mobile_entity_state.insert(
             1,
             entity::mobile_entity_state::Model {

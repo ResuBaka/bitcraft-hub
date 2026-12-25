@@ -14,15 +14,18 @@ import TileLayer from "ol/layer/Tile.js";
 import VectorLayer from "ol/layer/Vector.js";
 import type { Pixel } from "ol/pixel.js";
 import Projection from "ol/proj/Projection.js";
+import type RenderFeature from "ol/render/Feature.js";
 import VectorSource from "ol/source/Vector.js";
 import XYZ from "ol/source/XYZ.js";
 import { Circle as CircleStyle, Fill, Stroke, Style, Text } from "ol/style.js";
 import TileGrid from "ol/tilegrid/TileGrid.js";
 import AtlasLayerGroup from "~/components/Atlas/LayerGroup.vue";
-
+import AtlasLayerSearch from "~/components/Atlas/LayerSearch.vue";
 import AtlasPointerReadout from "~/components/Atlas/PointerReadout.vue";
 import AtlasResourceKey from "~/components/Atlas/ResourceKey.vue";
 import { withAtlasBrowserCache, type AtlasFetch } from "~/utils/atlasBrowserCache";
+import { claimMarkerCellSize, createClaimMarkers } from "~/utils/atlasClaimMarkers";
+import { atlasLayerOptions, type AtlasLayerOption } from "~/utils/atlasLayerSearch";
 import {
   ATLAS_LAYER_ORDER,
   ATLAS_LABEL_GROUP,
@@ -74,7 +77,6 @@ import {
 import {
   atlasTileKey,
   claimBadgeSize,
-  compareClaimMarkerPriority,
   CURRENT_WORLD_LAYOUT,
   isAtlasEventRegion,
   LARGE_HEX_WIDTH,
@@ -196,6 +198,8 @@ function cachedMapQuery<Query extends object, Data>(endpoint: string): AtlasFetc
   );
 }
 const atlas = shallowRef<WorldMapLayout>();
+const layersOpen = ref(false);
+const searchingLayers = ref(false);
 const openLayerOptions = ref<string>();
 const displayPreferences = useAtlasPreferences();
 const {
@@ -260,7 +264,16 @@ function setLayerOptionsOpen(layer: string, open: boolean) {
 }
 
 function onLayerMenuToggle(event: Event) {
-  if (!(event.currentTarget as HTMLDetailsElement).open) openLayerOptions.value = undefined;
+  layersOpen.value = (event.currentTarget as HTMLDetailsElement).open;
+  if (!layersOpen.value) {
+    openLayerOptions.value = undefined;
+    searchingLayers.value = false;
+  }
+}
+
+function closeLayerMenu() {
+  layersButton.value?.click();
+  layersButton.value?.focus({ preventScroll: true });
 }
 const oceanBackdropStyle = computed(() => {
   const color = atlas.value?.backgroundColor;
@@ -383,6 +396,9 @@ const selectableClaimTiers = computed(() =>
 const visibleClaimTiers = computed(() =>
   claimTiers.value ? new Set(claimTiers.value) : undefined,
 );
+const layerOptions = computed(() =>
+  atlasLayerOptions(selectableClaimTiers.value, resourceTypes.value),
+);
 const detailStatus = ref<ClaimDetailsStatus>("idle");
 const {
   terrain: showTerrain,
@@ -423,7 +439,6 @@ let setPlayersVisible: ((visible: boolean, regions?: string) => void) | undefine
 let playersOverlay: ReturnType<typeof createAtlasPlayersOverlay> | undefined;
 let refreshRoads: ((retry?: boolean) => void) | undefined;
 let refreshResources: (() => void) | undefined;
-let setResourceUpdateScope: ((scope: string) => void) | undefined;
 let setResourceIcons: ReturnType<typeof createAtlasResourcesOverlay>["setIcons"] | undefined;
 let setResourceColors: ReturnType<typeof createAtlasResourcesOverlay>["setColors"] | undefined;
 let refreshTerrainHexes: (() => void) | undefined;
@@ -490,7 +505,7 @@ function toggleFavoriteResource(type: Pick<AtlasResourceType, "id" | "name">) {
   monitor.toggle("favorites", { kind: "resource", id: String(type.id), name: type.name });
 }
 
-function showFavoriteResource(id: number, enabled: boolean) {
+function setResourceVisible(id: number, enabled: boolean) {
   if (
     enabled &&
     !resourceIds.value.includes(id) &&
@@ -674,17 +689,76 @@ function setClaimTier(tier: number, visible: boolean) {
       : [...enabled].sort((a, b) => a - b);
 }
 
-function makeClaimLayer(scale: AtlasMarkerScale) {
+function layerOptionChecked(row: AtlasLayerOption) {
+  switch (row.kind) {
+    case "layer":
+      return layers[row.key];
+    case "display":
+      return displayPreferences[row.key];
+    case "tier":
+      return showClaims.value && isClaimTierVisible(row.key);
+    case "detail":
+      return showClaims.value && claimDetails[row.key];
+    case "building":
+      return showBuildings.value && buildingGroups.value.includes(row.key);
+    case "resource":
+      return showResources.value && resourceIds.value.includes(row.key);
+  }
+}
+
+function layerOptionDisabled(row: AtlasLayerOption) {
+  if (row.kind === "display") return row.key === "showRegionNames" && !hasNames.value;
+  if (row.kind === "layer" && row.key === "terrain") return !terrainRegions.value;
+  if (!currentHasTerrain.value) return true;
+  return (
+    row.kind === "resource" &&
+    resourceIds.value.length >= MAX_RESOURCE_FILTERS &&
+    !resourceIds.value.includes(row.key)
+  );
+}
+
+function toggleLayerOption(row: AtlasLayerOption, enabled: boolean) {
+  if (layerOptionDisabled(row)) return;
+  switch (row.kind) {
+    case "layer":
+      layers[row.key] = enabled;
+      break;
+    case "display":
+      displayPreferences[row.key] = enabled;
+      break;
+    case "resource":
+      setResourceVisible(row.key, enabled);
+      break;
+    case "building":
+      buildingGroups.value = MAP_BUILDING_GROUPS.filter((group) =>
+        group === row.key ? enabled : buildingGroups.value.includes(group),
+      );
+      if (enabled) showBuildings.value = true;
+      break;
+    case "detail":
+      claimDetails[row.key] = enabled;
+      if (enabled) showClaims.value = true;
+      break;
+    case "tier":
+      setClaimTier(row.key, enabled);
+      if (enabled) showClaims.value = true;
+      break;
+  }
+}
+
+function makeClaimLayer(scale: AtlasMarkerScale, view: View, signal: AbortSignal) {
   const styles = new Map<string, Style>();
+  let markers = createClaimMarkers([]);
+  let cellSize: number | undefined;
   const layer = new VectorLayer({
-    source: new VectorSource<Feature<Point>>({ wrapX: false }),
+    source: new VectorSource<RenderFeature>({ wrapX: false }),
     visible: false,
     declutter: ATLAS_LABEL_GROUP,
     zIndex: ATLAS_LAYER_ORDER.claims,
     updateWhileAnimating: true,
     updateWhileInteracting: true,
     renderBuffer: 64,
-    renderOrder: (a, b) => compareClaimMarkerPriority(a.get("claim"), b.get("claim")),
+    renderOrder: (a, b) => a.get("rank") - b.get("rank"),
     style: (feature, resolution) => {
       const claim = feature.get("claim") as WorldMapClaim;
       if (disabledRegionIds.value.has(claim.region) || !isClaimTierVisible(claim.tier)) return;
@@ -713,8 +787,36 @@ function makeClaimLayer(scale: AtlasMarkerScale) {
       return scale.apply(style);
     },
   });
-  scale.track(layer);
-  return layer;
+  function refresh(force = false) {
+    if (!layer.getVisible()) return;
+    const next = claimMarkerCellSize(view.getResolution() ?? 0, iconFactor.value);
+    if (cellSize === next && (!force || !next)) {
+      if (force) layer.changed();
+      return;
+    }
+    cellSize = next;
+    const features = markers.candidates(
+      next,
+      disabledRegionIds.value,
+      visibleClaimTiers.value,
+      selectedClaim.value?.id,
+    );
+    layer.setSource(new VectorSource({ wrapX: false, features }));
+  }
+  function setClaims(rows: WorldMapClaim[]) {
+    markers = createClaimMarkers(rows);
+    cellSize = undefined;
+    if (!rows.length) layer.getSource()?.clear(true);
+    else refresh();
+  }
+  const onZoom = () => refresh();
+  view.on("change:resolution", onZoom);
+  signal.addEventListener("abort", () => view.un("change:resolution", onZoom), { once: true });
+  layer.on("change:visible", () => refresh(true));
+  scale.track(layer, () => refresh(true));
+  invalidateClaims = () => refresh(true);
+  findClaim = (id) => markers.find(id);
+  return { layer, setClaims };
 }
 
 function zoomBy(amount: number) {
@@ -820,7 +922,6 @@ async function load() {
   visibleTrackedPlayers.value = new Set();
   refreshRoads = undefined;
   refreshResources = undefined;
-  setResourceUpdateScope = undefined;
   setResourceIcons = undefined;
   setResourceColors = undefined;
   refreshTerrainHexes = undefined;
@@ -894,7 +995,25 @@ async function load() {
   const labels = createAtlasMarkerScale(infoFactor.value);
   markerScale = scale;
   labelScale = labels;
-  const claims = terrain ? makeClaimLayer(scale) : undefined;
+  const resolution = raster?.resolutions[0] ?? getWidth(world) / 512;
+  const finestTerrainResolution = raster?.resolutions.at(-1);
+  const view = new View({
+    projection,
+    center: getCenter(world),
+    maxResolution: resolution * 4,
+    minResolution:
+      finestTerrainResolution === undefined
+        ? resolution / 2
+        : finestTerrainResolution <= TERRAIN_HEX_MAX_SOURCE_RESOLUTION
+          ? TERRAIN_MIN_RESOLUTION
+          : finestTerrainResolution / 4,
+    resolution,
+    extent: buffer(world, getWidth(world) * 0.14),
+    showFullExtent: true,
+    enableRotation: false,
+  });
+  const claimMarkers = terrain ? makeClaimLayer(scale, view, request.signal) : undefined;
+  const claims = claimMarkers?.layer;
   if (claims) {
     const host = document.createElement("div");
     claimPopoverHost.value = host;
@@ -928,21 +1047,18 @@ async function load() {
   });
   labels.track(regions);
   invalidateRegions = () => regions.changed();
-  if (claims && source) {
+  if (claimMarkers && source) {
     let claimScope: string | undefined;
     let claimRequest: AbortController | undefined;
     request.signal.addEventListener("abort", () => claimRequest?.abort(), { once: true });
     let requestedId: string | undefined;
-    invalidateClaims = () => claims.changed();
-    findClaim = (id) =>
-      claims.getSource()?.getFeatureById(id)?.get("claim") as WorldMapClaim | undefined;
     setClaimsVisible = async (visible) => {
-      claims.setVisible(visible);
+      claimMarkers.layer.setVisible(visible);
       const scope = regionScope.value;
       if (scope !== claimScope) {
         claimScope = scope;
         claimRequest?.abort();
-        claims.getSource()?.clear(true);
+        claimMarkers.setClaims([]);
         claimStatus.value = "idle";
       }
       if (!visible) return;
@@ -969,42 +1085,17 @@ async function load() {
         if (signal.aborted) return;
         if (!Array.isArray(results)) throw new Error("Invalid claim markers");
         observedTiers.value = [...new Set(results.map((claim) => claim.tier))];
-        const features = results
-          .filter((row) => row.id === claim || !disabledRegionIds.value.has(row.region))
-          .map((claim) => {
-            const feature = new Feature({
-              geometry: new Point(smallHexCenter(claim.x, claim.z)),
-              claim,
-            });
-            feature.setId(claim.id);
-            return feature;
-          });
-        claims.getSource()?.clear(true);
-        claims.getSource()?.addFeatures(features);
-        claimStatus.value = features.length ? "ready" : "empty";
+        const rows = results.filter(
+          (row) => row.id === claim || !disabledRegionIds.value.has(row.region),
+        );
+        claimMarkers.setClaims(rows);
+        claimStatus.value = rows.length ? "ready" : "empty";
         openRequestedClaim();
       } catch {
         if (!signal.aborted) claimStatus.value = "error";
       }
     };
   }
-  const resolution = raster?.resolutions[0] ?? getWidth(world) / 512;
-  const finestTerrainResolution = raster?.resolutions.at(-1);
-  const view = new View({
-    projection,
-    center: getCenter(world),
-    maxResolution: resolution * 4,
-    minResolution:
-      finestTerrainResolution === undefined
-        ? resolution / 2
-        : finestTerrainResolution <= TERRAIN_HEX_MAX_SOURCE_RESOLUTION
-          ? TERRAIN_MIN_RESOLUTION
-          : finestTerrainResolution / 4,
-    resolution,
-    extent: buffer(world, getWidth(world) * 0.14),
-    showFullExtent: true,
-    enableRotation: false,
-  });
   const canvas = new OlMap({
     target: target.value,
     layers: [...(terrain ? [terrain] : []), regions, ...(claims ? [claims] : [])],
@@ -1216,15 +1307,22 @@ async function load() {
       cachedMapQuery(`${source}resource-clusters`),
       scale,
     );
-    refreshResources = resourceOverlay.refresh;
-    setResourceUpdateScope = connectAtlasResourceUpdates(
+    const setResourceUpdateScope = connectAtlasResourceUpdates(
       config.public.api.websocket,
       request.signal,
       (changes) => {
-        resourceOverlay.invalidate(changes);
+        resourceOverlay?.invalidate(changes);
         invalidateNearbyResources(changes);
       },
     );
+    refreshResources = () => {
+      const subscribing = setResourceUpdateScope(
+        (showResources.value || nearbyOrigin.value) && resourceIds.value.length
+          ? (regionScope.value ?? "")
+          : "none",
+      );
+      resourceOverlay?.refresh(subscribing);
+    };
     setResourceIcons = resourceOverlay.setIcons;
     setResourceIcons(resourceIcons.value);
     setResourceColors = resourceOverlay.setColors;
@@ -1302,7 +1400,7 @@ async function load() {
       // During a drag, postrender will already update the readout for this frame.
       if (!event.dragging) updatePointerCoordinates();
     });
-    viewport.addEventListener(
+    viewport?.addEventListener(
       "pointerleave",
       () => {
         pointer = undefined;
@@ -1415,7 +1513,7 @@ async function load() {
       otherSpaceCamera = camera && camera.space !== space ? camera : undefined;
       if (camera?.space === space) {
         overview = false;
-        view.setZoom(view.getConstrainedZoom(camera.zoom));
+        view.setZoom(view.getConstrainedZoom(camera.zoom) ?? camera.zoom);
         view.setCenter(view.getConstrainedCenter([camera.x, camera.z]));
       } else {
         fitWorld?.();
@@ -1437,7 +1535,6 @@ async function load() {
   playersOverlay?.setShowNames(showPlayerNames.value);
   refreshRoads?.();
   refreshResources?.();
-  updateResourceUpdateScope();
 }
 
 function terrainLayer(data: WorldMapAtlas, projection: Projection, base: string) {
@@ -1547,18 +1644,13 @@ watch(
   (colors) => playersOverlay?.setColors(colors),
 );
 watch(showRoads, () => refreshRoads?.());
-watch([showResources, resourceIds], () => refreshResources?.());
-function updateResourceUpdateScope() {
-  setResourceUpdateScope?.(
-    (showResources.value || nearbyOrigin.value) && resourceIds.value.length
-      ? (regionScope.value ?? "")
-      : "none",
-  );
-}
-watch([showResources, resourceIds, regionScope, nearbyOrigin], updateResourceUpdateScope);
-watch([showResources, openLayerOptions, currentHasTerrain], ([enabled, menu, available]) => {
-  if (available && (enabled || menu === "resources")) void loadResourceCatalog();
-});
+watch([showResources, resourceIds, nearbyOrigin], () => refreshResources?.());
+watch(
+  [showResources, searchingLayers, openLayerOptions, currentHasTerrain],
+  ([enabled, searching, menu, available]) => {
+    if (available && (enabled || searching || menu === "resources")) void loadResourceCatalog();
+  },
+);
 watch(
   [
     showTerrain,
@@ -1786,7 +1878,21 @@ onBeforeUnmount(() => {
     <div class="atlas-layer-stack">
       <details name="atlas-menu" class="atlas-menu atlas-layer-menu" @toggle="onLayerMenuToggle">
         <summary ref="layersButton" class="atlas-menu-button">Layers</summary>
-        <div class="atlas-panel">
+        <AtlasLayerSearch
+          v-if="layersOpen"
+          class="atlas-panel"
+          :options="layerOptions"
+          :checked="layerOptionChecked"
+          :disabled="layerOptionDisabled"
+          :resource-count="resourceIds.length"
+          :resource-color="resourceColor"
+          :icons="resourceIcons"
+          :catalog-status="resourceCatalogStatus"
+          @searching="searchingLayers = $event"
+          @toggle="toggleLayerOption"
+          @retry="loadResourceCatalog"
+          @close="closeLayerMenu"
+        >
           <fieldset class="atlas-layer-options">
             <legend class="atlas-eyebrow">Show on map</legend>
             <label
@@ -2047,7 +2153,7 @@ onBeforeUnmount(() => {
               <button type="button" @click="setClaimsVisible?.(true)">Retry</button>
             </p>
           </div>
-        </div>
+        </AtlasLayerSearch>
       </details>
       <aside
         v-if="atlas && showResources && selectedResourceTypes.length"
@@ -2114,7 +2220,7 @@ onBeforeUnmount(() => {
           :resource-ids="resourceIds"
           :show-resources="showResources"
           @toggle="monitor.toggle"
-          @resource="showFavoriteResource"
+          @resource="setResourceVisible"
           @locate="locateTrackedPlayer"
           @player-color="monitor.setPlayerColor"
           @retry="monitor.refreshRosters"
@@ -2604,6 +2710,8 @@ onBeforeUnmount(() => {
 .atlas-layer-menu .atlas-panel {
   position: static;
   margin-top: 0.4rem;
+  width: min(19rem, calc(100vw - 1.7rem));
+  overflow: hidden;
 }
 .atlas-layer-stack:has(.atlas-resource-legend) .atlas-panel {
   max-height: min(32rem, 42dvh);

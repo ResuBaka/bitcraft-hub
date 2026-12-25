@@ -3,7 +3,7 @@ import type { UseFetchOptions } from "nuxt/app";
 
 const nil = new Uint8Array([0xc0]);
 
-function decode<T>(buffer: ArrayBuffer): T {
+export function decodeMsPack<T>(buffer: ArrayBuffer): T {
   try {
     return unpack(new Uint8Array(buffer));
   } catch (cause) {
@@ -37,7 +37,7 @@ export function useFetchMsPack<ResponseT, DataT = ResponseT>(
     headers: { Accept: "application/vnd.msgpack" },
     responseType: "arrayBuffer",
     transform(response) {
-      const decoded = decode<ResponseT>(response);
+      const decoded = decodeMsPack<ResponseT>(response);
       return options?.transform ? options.transform(decoded) : (decoded as unknown as DataT);
     },
   };

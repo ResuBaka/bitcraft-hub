@@ -15,8 +15,15 @@ For the standalone DashMap, ClashMap, Papaya, and SCC Heaptrack comparison, see
 [cache-map profiling](cache-maps/README.md).
 For player equipment reads, metadata refreshes and regional writes, see
 the [equipment cache replay](equipment/README.md).
+For shared state handles, character updates, recipe responses and the regional
+claim index, see [AppState memory and latency](backend/app-state.md).
 
 ## Heaptrack allocation profiling
+
+See [live heap and retention across repeated traffic](backend/heap-retention.md)
+for the replay setup and how to attribute live allocations to individual
+stacks. [Allocation and batch costs](backend/heap-batches.md) covers the
+follow-up measurements, SQL changes and incomplete claim snapshots.
 
 See the [2026-11-22 ingestion memory profile](memory-profile-2026-11-22.md)
 for measured startup, full-sync allocation stacks and proposed changes.
@@ -261,7 +268,7 @@ result vector (previously 72 MiB capacity).
 
 Startup now counts `player_state` before ingestion and uses that count as a
 ranking capacity hint. The shared ID map/vector, immediate/published score and
-presence arrays, ranks, sorted order and merge scratch are reserved without
+presence arrays, physical slots, block heads and sorted order are reserved without
 creating members or changing lengths. Skill boards created later inherit the
 hint, and all structures can still grow beyond it (for example, experience-only
 players or concurrent database changes).
@@ -297,14 +304,19 @@ streaming; actual whole-process peak/RSS savings require a rebuilt comparison.
 
 ### Reconciliation scratch buffers and composite filters
 
-The shared reconciler reuses incoming-row, existing-key and changed-active-model
-vectors plus its existing-row lookup map across comparison batches. Rows are moved
-with `drain(..)`; the map is cleared before awaiting writes so only its backing
-allocation survives. Scratch storage is local to one snapshot and grows only with
-the configured comparison batch size, not the snapshot length. Full-row comparison
-queries now stream directly into the lookup map, avoiding intermediate result/model
-vectors. The stream is dropped before writes; partial/decode failures abort before
-observing the batch or deleting stale rows. SQL construction still allocates per batch.
+The shared reconciler looks up each streamed database row by key in the incoming
+batch. It keeps the first matching position and a comparison flag, then drops
+the database row, including any nested JSON. Once the whole read succeeds, it
+observes the incoming models in order and retains the changed subset in place.
+Only the first occurrence of a key can consume a match. Scratch capacity is
+reused within one snapshot. The stale-key set still spans the whole snapshot.
+
+For generic SeaORM writes with more than 256 changed rows and distinct keys,
+the worker builds one statement of up to 256 rows at a time. These statements
+commit together within the original comparison batch. Repeated changed keys
+use a single statement so PostgreSQL still detects conflicting updates.
+The extra round trips can matter with a remote database. Fixed-shape and
+byte-limited writers retain their own limits.
 
 Composite-key filters sort one owned key copy and build exact per-entity groups
 from contiguous slices, replacing the grouping hash table and its per-entity
@@ -312,10 +324,9 @@ vectors. Caller keys are unchanged; each entity condition still pairs its ID wit
 only its own component IDs. SQL expression/value allocations remain. Sorting adds
 O(n log n) work, so latency as well as allocations should be compared.
 
-These changes have not yet been measured in a rebuilt equivalent six-minute
-Heaptrack run; no peak-heap or allocation-count savings are claimed. Incoming,
-comparison and write failures still prevent stale deletion, and a partial incoming
-batch is not observed or written after a stream error.
+See the [full server memory comparison](backend/service.md#snapshot-memory).
+Incoming, comparison and write failures still prevent stale deletion, and a
+partial incoming batch is not observed or written after a stream error.
 
 ### Housing-related query/write overlap
 
@@ -569,6 +580,8 @@ tested without raw row bytes. Decoder/network buffers that are still in use and
 allocator-retained pages are not forcibly reclaimed. Production RSS results for
 this change remain pending a rebuild/restart.
 
+## Leaderboard benchmarks
+
 Run the current implementation in release mode:
 
 ```sh
@@ -581,14 +594,12 @@ players; and initial population.
 
 The harness publishes the initial ranking before measuring reads. Update timings
 include both ingestion and synchronous index publication, rather than just
-enqueueing work. They exclude the live worker's 20 ms refresh pacing, OS thread
+enqueueing work. They exclude the live worker's 100 ms refresh pacing, OS thread
 scheduling, database traffic and contention between concurrent requests.
 
-The dense implementation uses sparse repositioning for up to 128 changed players
-and a sorted batch merge for larger batches. Small score changes and large jumps
-can have different costs: cached rank positions must be refreshed for every
-player crossed. These microbenchmarks are not a replacement for a production
-load test.
+See [live ranks at one million players](leaderboard-live.md) for the current
+block offsets, in-place merge, memory figures, XP replay and reconnect tests.
+The development comparison below predates these changes.
 
 The development comparison against the tree-based implementation from commit
 `f4d9cd8b` is isolated under `/tmp/opencode/ranking-performance`. That comparison
@@ -673,7 +684,8 @@ The `/metrics` endpoint now exposes:
 - `leaderboard_active_players{leaderboard=...}`: current members of each board.
 - `leaderboard_score_slots{leaderboard=...}`: logical dense slots in each board.
 - `leaderboard_buffer_capacity_bytes{leaderboard=...}`: all score, presence,
-  sorted-player, rank and reusable-work Vec payload capacities (not total heap/RSS).
+  sorted-player, physical slot, block head and reusable-work Vec payload
+  capacities (not total heap/RSS).
 - `leaderboard_pending_changes{leaderboard=...}` and
   `leaderboard_pending_change_capacity{leaderboard=...}`: pending-map length and
   capacity. Map allocator overhead and the publisher's in-flight buffer are not
@@ -687,8 +699,8 @@ live ranking buffers from other allocations and allocator retention.
 
 The current publisher uses a 100 ms minimum interval between completed
 publications instead of 20 ms. An 800 ms experiment increased large-batch merge
-work; 100 ms is intended to keep more batches within the 128-player sparse-update
-threshold, but does not guarantee it under load. The first publication after startup/idle can run
+work; 100 ms helps keep more batches within the board's sparse-update
+threshold. The first publication after startup/idle can run
 immediately. Immediate score updates and per-event WebSocket notifications are
 unchanged, but rank fields still use the last published ranking and can be older.
 This is pacing, not a hard latency bound: publishing and scheduling add time.
@@ -697,8 +709,8 @@ Shutdown still drains pending rankings and can wait for the remaining interval.
 Sparse score updates first compare the adjacent player in the direction of
 movement, using the existing score/player-ID tie order. If the rank stays the
 same, only score/bucket bookkeeping changes: there is no binary search, array
-rotation, or rank-position rewrite. Actual moves retain directional binary search;
-insertions/deletions and the large-batch merge path are unchanged. Longer intervals
+rotation, or rank-position rewrite. Actual moves retain directional binary search
+and shift whole blocks by changing their offsets. Longer intervals
 may shift more batches into that merge path, so CPU gains require a rebuilt live
 capture; historical microbenchmarks above exclude refresh pacing.
 
@@ -734,7 +746,7 @@ Run from `rust/api-server`. These optimizations are enabled by default.
 
 | Feature | What changes | What to compare |
 |---|---|---|
-| Location (default) | Coalesce into plain models and bind typed SQLx arrays. Filter unchanged locations before snapshot upserts; guard live updates too. | `location_db_unchanged_rows_total`, `location_db_received_rows_total{operation="upsert"}`, PostgreSQL updates and WAL |
+| Location (default) | Coalesce at SDK widths and bind typed SQLx arrays. Filter unchanged locations before snapshot upserts; guard live updates too. | `location_db_unchanged_rows_total`, `location_db_received_rows_total{operation="upsert"}`, PostgreSQL updates and WAL |
 | Health (default) | Binary COPY into a transaction-local table. For empty regions on PostgreSQL 15+, use MERGE. Otherwise compare within the region and upsert differences on the global entity key. | `Reconciled staged resource health snapshot` logs: `cold_merge`, `copied`, `written`, `deleted`, `elapsed_ms` |
 | Vault (default) | Read one packed value per vault. Use packed pages of at most 32,768 records for oversized saved vaults or partitioned input. | `vault_state/snapshot.rs` CPU, database CPU and vault comparison time |
 | Roads (default) | Stage surface locations linearly, join against paving, then build counts by chunk. Use keyed `foldhash` for internal indexes and a bounded FIFO for unmatched live updates. | Join CPU and peak heap in both snapshot orders, eviction cost at 2,048 pending locations |
@@ -776,6 +788,7 @@ FIXED_SHAPE_TEST_DATABASE_URL="${SYNC_TEST_URL:?set SYNC_TEST_URL}" RESOURCE_HEA
 VAULT_TEST_DATABASE_URL="$SYNC_TEST_URL" \
 cargo test --locked -p api --lib --features "$features" -- --ignored --test-threads=1 \
   generated_fixed_shape_statements_execute_on_postgres snapshots_skip_unchanged_rows_but_apply_moves \
+  description_write_parts_commit cancelled_copy_discards_connection_before_pool_reuse \
   mirrors_health_and_reconciles_despawned_nodes cold_and_warm_snapshots_move_ids \
   postgres_entity_snapshot_handles_moves postgres_packed_vaults_group_sparse_ids \
   staged_snapshots_move_keys jsonb_comparison_matches_typed_decode partial_housing_keeps_absent_rows \
@@ -832,7 +845,9 @@ Attribute allocations in `api/src/compact.rs` to the calling index or worker.
   markers but resolve only player orders. Tests: `player_state::equipment::tests`,
   `trading_orders::` and `inventory::stats::tests`.
 - Resource-health and location workers pack complete vectors before enqueueing.
-  Blocks preserve input order and use checked full-width fallbacks. They are
+  Blocks preserve input order. Uniform columns store a single value. Other
+  health columns use two bytes per row if every value fits `u16`, four otherwise.
+  Location columns likewise use independent checked widths. The blocks are
   storage units, not flush or reconciliation boundaries. Run `compact::tests`,
   `websocket::resource_health::` and `location_state::bitcraft::` with both worker
   queue backends. Compare sent minus received alongside heap bytes.
@@ -862,12 +877,19 @@ separately. Atlas streams use their own queues.
 
 Set `BITCRAFT_HUB_API__SPACETIMEDB__WAIT_FOR_RESOURCE_HEALTH=true` to hold
 regional startup slots through resource-health reconciliation (default: false).
-With this option on, compare `bitcraft_regional_snapshot_wait_seconds` with
+With either setting, compare `bitcraft_regional_snapshot_wait_seconds` with
 `worker_initial_queue_seconds` and `worker_initial_processing_seconds` for
 `worker="resource_health_state"`. These distinguish time waiting to subscribe
 from time in the worker queue and time processing a snapshot. Slots limit
-concurrent snapshots, not bytes or the number of live messages. Both snapshot
-and live resource-health writes use the same three-array PostgreSQL upsert.
+concurrent snapshots, not bytes or the number of live messages. A complete
+health snapshot ends the live batch wait. On restart the worker compares
+staged and saved health in a single region-scoped full join, then applies
+the changes and deletions in the same transaction. Live health writes use
+three PostgreSQL arrays. Batches of at least 128 distinct upserts and
+warm snapshot changes update existing keys first, then insert missing
+keys in the same statement. See the [health backlog replay](backend/service.md#resource-health-backlog)
+for the synthetic live workload and the [startup replay](backend/service.md#snapshot-only-restarts)
+for timings through the last observed database statement.
 
 Inventory expanded descriptions are immutable `Arc<Model>` snapshots with unchanged
 JSON, MessagePack, and TypeScript shapes. The inventory worker caches at most 256

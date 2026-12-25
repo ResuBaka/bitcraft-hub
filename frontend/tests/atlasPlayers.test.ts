@@ -58,6 +58,9 @@ test("live dots move, disappear, and clear when the socket closes", () => {
     expect((player.getGeometry() as Point).getCoordinates()).toEqual(
       mobilePlayerCoordinate(1000, 2000),
     );
+    const revision = source.getRevision();
+    message({ type: "delta", upsert: [["1", 1000, 2000]], remove: [] });
+    expect(source.getRevision()).toBe(revision);
     message({ type: "delta", upsert: [["1", 1100, 2200]], remove: ["2"] });
     expect((player.getGeometry() as Point).getCoordinates()).toEqual(
       mobilePlayerCoordinate(1100, 2200),

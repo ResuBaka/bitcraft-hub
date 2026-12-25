@@ -1,8 +1,6 @@
 <script setup lang="ts">
 import { useMediaQuery } from "@vueuse/core";
-import type { ItemDesc } from "~/types/ItemDesc";
-import type { CargoDesc } from "~/types/CargoDesc";
-import type { CraftingGraph, CraftingPlanNode } from "~/utils/craftingPlan";
+import type { CraftingGraph, CraftingPlanNode, RecipeMetadata } from "~/utils/craftingPlan";
 import {
   createCraftingTreeView,
   resolveCraftingTreeSelection,
@@ -18,8 +16,8 @@ import { rarityToTextClass, tierToTextClass } from "~/utils";
 const props = defineProps<{
   item: CraftingPlanNode;
   graph: CraftingGraph;
-  item_desc: { [key: number]: ItemDesc | undefined };
-  cargo_desc: { [key: number]: CargoDesc | undefined };
+  item_desc: RecipeMetadata["item_desc"];
+  cargo_desc: RecipeMetadata["cargo_desc"];
 }>();
 const emit = defineEmits<{ select: [path: string, recipe: string | null] }>();
 const isDesktop = useMediaQuery("(min-width: 1024px)");

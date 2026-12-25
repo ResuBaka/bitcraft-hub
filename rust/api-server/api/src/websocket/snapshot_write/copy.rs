@@ -32,22 +32,52 @@ impl BinaryRows {
         }
     }
 
-    pub(crate) async fn insert(
-        self,
+    /// Keep a single COPY statement (and its uniqueness check) for all rows.
+    /// Both this encoder and the SQLx socket buffer only need one chunk.
+    pub(crate) async fn insert<T>(
         pool: &PgPool,
         sql: &'static str,
+        rows: &[T],
+        row_bytes: usize,
+        encode: impl Fn(&mut Self, &T),
     ) -> sqlx::Result<Option<u64>> {
-        match self.append(pool, sql).await {
+        const CHUNK: usize = 4096;
+        let mut chunks = rows.chunks(CHUNK);
+        let buf = Self::new(rows.len().min(CHUNK) * row_bytes);
+        let result = buf
+            .append_chunks(pool, sql, |buf| {
+                if let Some(chunk) = chunks.next() {
+                    for row in chunk {
+                        encode(buf, row);
+                    }
+                }
+                chunks.len() > 0
+            })
+            .await;
+        match result {
             Err(sqlx::Error::Database(e)) if e.is_unique_violation() => Ok(None),
             result => result.map(Some),
         }
     }
 
-    pub(crate) async fn append(mut self, pool: &PgPool, sql: &'static str) -> sqlx::Result<u64> {
-        self.buf.extend_from_slice(&(-1i16).to_be_bytes());
+    pub(crate) async fn append(self, pool: &PgPool, sql: &'static str) -> sqlx::Result<u64> {
+        self.append_chunks(pool, sql, |_| false).await
+    }
+
+    async fn append_chunks(
+        mut self,
+        pool: &PgPool,
+        sql: &'static str,
+        mut fill: impl FnMut(&mut Self) -> bool,
+    ) -> sqlx::Result<u64> {
         // A cancelled or timed-out COPY may still be in COPY protocol mode.
         let mut conn = scopeguard::guard(pool.acquire().await?, |mut conn| conn.close_on_drop());
         let mut copy = conn.copy_in_raw(sql).await?;
+        while fill(&mut self) {
+            copy.send(self.buf.as_slice()).await?;
+            self.buf.clear();
+        }
+        self.buf.extend_from_slice(&(-1i16).to_be_bytes());
         copy.send(self.buf.as_slice()).await?;
         let result = copy.finish().await;
         // SQLx drains ReadyForQuery after a server-side rejection.

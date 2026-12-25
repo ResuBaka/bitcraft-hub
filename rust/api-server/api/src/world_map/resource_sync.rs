@@ -10,8 +10,8 @@ use game_module::module_bindings::{
 };
 use parking_lot::Mutex;
 use sea_orm::{
-    ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend, Statement,
-    TransactionTrait,
+    ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend, FromQueryResult,
+    IsolationLevel, Statement, TransactionTrait,
     sqlx::{self, Acquire, PgConnection},
 };
 use spacetimedb_sdk::{DbContext, Event, Table, TableWithPrimaryKey};
@@ -20,7 +20,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Mutex as AsyncMutex, MutexGuard};
 use tokio_util::sync::CancellationToken;
 
 const QUERIES: [&str; 2] = [
@@ -45,10 +45,33 @@ struct Snapshot {
     locations: Vec<LocationState>,
 }
 
+// Start receiving the next region as soon as COPY releases the current
+// vectors. Never retain two region snapshots or run two snapshot transactions
+// at once. Live updates stay on their region's connection after commit.
 #[derive(Default)]
-pub(super) struct Changes {
-    pub(super) resources: HashMap<u64, Option<i32>>,
-    pub(super) locations: HashMap<u64, Option<Point>>,
+struct SnapshotGate {
+    receive: AsyncMutex<()>,
+    write: AsyncMutex<()>,
+}
+
+struct Receiving<'a> {
+    _guard: MutexGuard<'a, ()>,
+    write: &'a AsyncMutex<()>,
+}
+
+impl SnapshotGate {
+    async fn acquire(&self) -> Receiving<'_> {
+        Receiving {
+            _guard: self.receive.lock().await,
+            write: &self.write,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Changes {
+    resources: HashMap<u64, Option<i32>>,
+    locations: HashMap<u64, Option<Point>>,
 }
 
 impl Changes {
@@ -133,79 +156,119 @@ fn listen(ctx: &DbConnection) -> Arc<Mutex<Inbox>> {
     inbox
 }
 
-async fn write_resources(
-    txn: &DatabaseTransaction,
-    region: Region,
-    mut rows: impl Iterator<Item = (u64, Option<i32>)> + Send,
-) -> Result<()> {
-    let sql = "INSERT INTO atlas_resource_entry (region, entity_id, resource_id)
-         SELECT $1, entity_id, CASE WHEN present THEN id END
-         FROM unnest($2::bigint[], $3::integer[], $4::boolean[]) AS r(entity_id, id, present)
-         ON CONFLICT (region, entity_id) DO UPDATE SET resource_id = EXCLUDED.resource_id";
-    loop {
-        let mut entities = Vec::new();
-        let mut ids = Vec::new();
-        let mut present = Vec::new();
-        for (id, kind) in rows.by_ref().take(WRITE_BATCH) {
-            entities.push(id as i64);
-            ids.push(kind.unwrap_or_default());
-            present.push(kind.is_some());
+#[derive(Clone, Copy, Default, PartialEq, Eq, FromQueryResult)]
+pub(super) struct Entry {
+    pub(super) entity_id: i64,
+    pub(super) resource_id: Option<i32>,
+    pub(super) x: Option<i32>,
+    pub(super) z: Option<i32>,
+}
+
+impl Entry {
+    fn updated(mut self, changes: &Changes) -> Self {
+        let id = self.entity_id as u64;
+        // A missing event preserves that half of the entry; an explicit None clears it.
+        if let Some(&resource) = changes.resources.get(&id) {
+            self.resource_id = resource;
         }
-        if entities.is_empty() {
-            return Ok(());
+        if let Some(&position) = changes.locations.get(&id) {
+            (self.x, self.z) = position.unzip();
         }
-        txn.execute_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            sql,
-            [region.into(), entities.into(), ids.into(), present.into()],
-        ))
-        .await?;
+        self
     }
 }
 
-async fn write_locations(
+async fn write_entries(
     txn: &DatabaseTransaction,
     region: Region,
-    mut rows: impl Iterator<Item = (u64, Option<Point>)> + Send,
+    ids: &[i64],
+    changes: &Changes,
+    deltas: &mut resource_clusters::Deltas,
+    notice: &mut Change,
 ) -> Result<()> {
-    let sql =
-        "INSERT INTO atlas_resource_entry (region, entity_id, x, z)
-         SELECT $1, entity_id, CASE WHEN present THEN x END, CASE WHEN present THEN z END
-         FROM unnest($2::bigint[], $3::integer[], $4::integer[], $5::boolean[]) AS l(entity_id, x, z, present)
-         ON CONFLICT (region, entity_id) DO UPDATE SET x = EXCLUDED.x, z = EXCLUDED.z";
-    loop {
-        let mut entities = Vec::new();
-        let mut xs = Vec::new();
-        let mut zs = Vec::new();
-        let mut present = Vec::new();
-        for (id, position) in rows.by_ref().take(WRITE_BATCH) {
-            let (x, z) = position.unwrap_or_default();
-            entities.push(id as i64);
-            xs.push(x);
-            zs.push(z);
-            present.push(position.is_some());
+    // Merge the sorted keys with the rows already needed for cluster deltas.
+    let rows = Entry::find_by_statement(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "SELECT entity_id, resource_id, x, z FROM atlas_resource_entry
+         WHERE region = $1 AND entity_id = ANY($2::bigint[]) ORDER BY entity_id",
+        [region.into(), ids.to_vec().into()],
+    ))
+    .all(txn)
+    .await?;
+    let mut existing = rows.into_iter().peekable();
+    let mut removed = Vec::new();
+    let mut entities = Vec::new();
+    let mut resources = Vec::new();
+    let mut xs = Vec::new();
+    let mut zs = Vec::new();
+    // SeaORM binds non-null array elements. Preserve NULL separately from zero.
+    let mut has_resource = Vec::new();
+    let mut has_x = Vec::new();
+    let mut has_z = Vec::new();
+    for &entity_id in ids {
+        let stored = existing.next_if(|row| row.entity_id == entity_id);
+        let old = stored.unwrap_or(Entry {
+            entity_id,
+            ..Entry::default()
+        });
+        let new = old.updated(changes);
+        if new.resource_id.is_none() && new.x.is_none() && new.z.is_none() {
+            if stored.is_none() {
+                continue;
+            }
+            removed.push(entity_id);
+        } else if old != new {
+            entities.push(entity_id);
+            resources.push(new.resource_id.unwrap_or_default());
+            xs.push(new.x.unwrap_or_default());
+            zs.push(new.z.unwrap_or_default());
+            has_resource.push(new.resource_id.is_some());
+            has_x.push(new.x.is_some());
+            has_z.push(new.z.is_some());
+        } else {
+            continue;
         }
-        if entities.is_empty() {
-            return Ok(());
-        }
+        resource_clusters::apply_change(old, new, deltas, notice);
+    }
+    if !entities.is_empty() {
         txn.execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
-            sql,
+            "INSERT INTO atlas_resource_entry (region, entity_id, resource_id, x, z)
+             SELECT $1, entity_id, CASE WHEN has_resource THEN id END,
+                    CASE WHEN has_x THEN x END, CASE WHEN has_z THEN z END
+             FROM unnest($2::bigint[], $3::integer[], $4::integer[], $5::integer[],
+                         $6::boolean[], $7::boolean[], $8::boolean[])
+                  AS src(entity_id, id, x, z, has_resource, has_x, has_z)
+             ON CONFLICT (region, entity_id) DO UPDATE
+             SET resource_id = EXCLUDED.resource_id, x = EXCLUDED.x, z = EXCLUDED.z",
             [
                 region.into(),
                 entities.into(),
+                resources.into(),
                 xs.into(),
                 zs.into(),
-                present.into(),
+                has_resource.into(),
+                has_x.into(),
+                has_z.into(),
             ],
         ))
         .await?;
     }
+    if !removed.is_empty() {
+        txn.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "DELETE FROM atlas_resource_entry WHERE region = $1 AND entity_id = ANY($2::bigint[])",
+            [region.into(), removed.into()],
+        ))
+        .await?;
+    }
+    Ok(())
 }
 
 struct SnapshotTimings {
     sort_ms: u64,
     validate_ms: u64,
+    writer_wait_ms: u64,
     setup_ms: u64,
     copy_ms: u64,
     stage_index_ms: u64,
@@ -303,10 +366,14 @@ async fn replace_snapshot(
     db: &DatabaseConnection,
     region: Region,
     data: Snapshot,
+    receiving: Receiving<'_>,
 ) -> Result<SnapshotTimings> {
     let (data, sort_ms, validate_ms) = tokio::task::spawn_blocking(move || prepare_snapshot(data))
         .await
         .context("Resource snapshot preparation task failed")??;
+    let waiting = Instant::now();
+    let _writer = receiving.write.lock().await;
+    let writer_wait_ms = waiting.elapsed().as_millis() as u64;
     let started = Instant::now();
     let mut phase_started = started;
     let mut phase_ms = || {
@@ -333,8 +400,11 @@ async fn replace_snapshot(
     )
     .execute(&mut *txn)
     .await?;
+    // Seek on the leading primary key column even for a common region.
+    // The next region (or no row) means the target is empty.
     let (has_entries, clusters_synced) = sqlx::query_as::<_, (bool, bool)>(
-        "SELECT EXISTS (SELECT FROM atlas_resource_entry WHERE region = $1),
+        "SELECT (SELECT region FROM atlas_resource_entry
+                 WHERE region >= $1 ORDER BY region LIMIT 1) IS NOT DISTINCT FROM $1,
                 COALESCE((SELECT clusters_synced FROM atlas_resource_region WHERE region = $1), false)",
     )
     .bind(region)
@@ -343,6 +413,7 @@ async fn replace_snapshot(
     let setup_ms = phase_ms();
     copy_snapshot(&mut txn, &data).await?;
     drop(data);
+    drop(receiving);
     let copy_ms = phase_ms();
     // Only reconnects need an ordered stage for the regional comparison.
     if has_entries {
@@ -399,9 +470,12 @@ async fn replace_snapshot(
     .rows_affected();
     let merge_ms = phase_ms();
     let deleted_rows = if has_entries {
+        // Avoid walking the whole region for an update-only diff when
+        // the planner underestimates the region after a bulk load.
         sqlx::query(
             "DELETE FROM atlas_resource_entry dst USING atlas_resource_diff diff
-             WHERE diff.resource_id IS NULL AND dst.region = $1 AND dst.entity_id = diff.entity_id",
+             WHERE diff.resource_id IS NULL AND dst.region = $1 AND dst.entity_id = diff.entity_id
+               AND EXISTS (SELECT FROM atlas_resource_diff WHERE resource_id IS NULL)",
         )
         .bind(region)
         .execute(&mut *txn)
@@ -442,6 +516,7 @@ async fn replace_snapshot(
     Ok(SnapshotTimings {
         sort_ms,
         validate_ms,
+        writer_wait_ms,
         setup_ms,
         copy_ms,
         stage_index_ms,
@@ -463,30 +538,29 @@ async fn flush(db: &DatabaseConnection, region: Region, changes: Changes) -> Res
     if changes.len() == 0 {
         return Ok(());
     }
-    let mut removed: Vec<i64> = changes
+    let mut ids: Vec<i64> = changes
         .resources
-        .iter()
-        .filter_map(|(&id, value)| value.is_none().then_some(id as i64))
-        .chain(
-            changes
-                .locations
-                .iter()
-                .filter_map(|(&id, value)| value.is_none().then_some(id as i64)),
-        )
+        .keys()
+        .chain(changes.locations.keys())
+        .map(|&id| id as i64)
         .collect();
-    removed.sort_unstable();
-    removed.dedup();
-    let txn = db.begin().await?;
-    let (cluster_deltas, notice) = resource_clusters::deltas(&txn, region, &changes).await?;
-    write_resources(&txn, region, changes.resources.into_iter()).await?;
-    write_locations(&txn, region, changes.locations.into_iter()).await?;
-    for ids in removed.chunks(WRITE_BATCH) {
-        txn.execute_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "DELETE FROM atlas_resource_entry WHERE region = $1 AND entity_id = ANY($2::bigint[])
-             AND resource_id IS NULL AND x IS NULL",
-            [region.into(), ids.to_vec().into()],
-        ))
+    ids.sort_unstable();
+    ids.dedup();
+    // A concurrent overwrite would invalidate both the merged row and its cluster delta.
+    let txn = db
+        .begin_with_config(Some(IsolationLevel::RepeatableRead), None)
+        .await?;
+    let mut cluster_deltas = resource_clusters::Deltas::new();
+    let mut notice = Change::new(region);
+    for batch in ids.chunks(WRITE_BATCH) {
+        write_entries(
+            &txn,
+            region,
+            batch,
+            &changes,
+            &mut cluster_deltas,
+            &mut notice,
+        )
         .await?;
     }
     resource_clusters::write(&txn, region, cluster_deltas).await?;
@@ -506,7 +580,7 @@ async fn drive(
     ctx: &DbConnection,
     db: &DatabaseConnection,
     region: Region,
-    permit: OwnedSemaphorePermit,
+    receiving: Receiving<'_>,
 ) -> Result<()> {
     let started = Instant::now();
     let inbox = listen(ctx);
@@ -528,13 +602,14 @@ async fn drive(
     .context("Timed out waiting for resource subscription")??;
     let receive_ms = started.elapsed().as_millis() as u64;
     let count = snapshot.resources.len();
-    let timings = replace_snapshot(db, region, snapshot).await?;
+    let timings = replace_snapshot(db, region, snapshot, receiving).await?;
     tracing::info!(
         region,
         count,
         receive_ms,
         sort_ms = timings.sort_ms,
         validate_ms = timings.validate_ms,
+        writer_wait_ms = timings.writer_wait_ms,
         db_setup_ms = timings.setup_ms,
         copy_ms = timings.copy_ms,
         stage_index_ms = timings.stage_index_ms,
@@ -552,7 +627,6 @@ async fn drive(
         total_ms = started.elapsed().as_millis() as u64,
         "Loaded atlas resource subscription snapshot",
     );
-    drop(permit);
 
     let mut tick = tokio::time::interval(FLUSH_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -581,7 +655,7 @@ async fn run_region(
     db: &DatabaseConnection,
     region: Region,
     database: &str,
-    permit: OwnedSemaphorePermit,
+    receiving: Receiving<'_>,
     stop: &CancellationToken,
 ) -> Result<()> {
     let token = config.spacetimedb.password.trim();
@@ -595,7 +669,7 @@ async fn run_region(
     let result = tokio::select! {
         biased;
         _ = stop.cancelled() => Ok(()),
-        result = drive(&ctx, db, region, permit) => result,
+        result = drive(&ctx, db, region, receiving) => result,
     };
     if ctx.is_active() && ctx.disconnect().is_ok() {
         // disconnect queues a mutation; drive it before reconnecting.
@@ -608,7 +682,7 @@ pub(crate) fn start(config: &Config, state: &AppState) {
     if !config.world_map.resource_sync_enabled || config.spacetimedb.skip_state_tables {
         return;
     }
-    let gate = Arc::new(Semaphore::new(1));
+    let gate = Arc::new(SnapshotGate::default());
     let settings = Arc::new(config.clone());
     for database in config.spacetimedb.regional_databases() {
         let Some(region) = database
@@ -628,7 +702,7 @@ pub(crate) fn start(config: &Config, state: &AppState) {
                 let permit = tokio::select! {
                     biased;
                     _ = stop.cancelled() => return,
-                    permit = gate.clone().acquire_owned() => permit.expect("resource snapshot gate remains open"),
+                    permit = gate.acquire() => permit,
                 };
                 if let Err(err) = run_region(&settings, &db, region, &database, permit, &stop).await {
                     if !stop.is_cancelled() {
@@ -648,6 +722,30 @@ pub(crate) fn start(config: &Config, state: &AppState) {
 mod tests {
     use super::*;
     use sea_orm::{MockDatabase, MockExecResult};
+
+    async fn replace_snapshot(
+        db: &DatabaseConnection,
+        region: Region,
+        data: Snapshot,
+    ) -> Result<SnapshotTimings> {
+        super::replace_snapshot(db, region, data, SnapshotGate::default().acquire().await).await
+    }
+
+    #[tokio::test]
+    async fn next_region_can_receive_during_merge_but_must_wait_to_write() {
+        let gate = SnapshotGate::default();
+        let first = gate.acquire().await;
+        let writer = first.write.lock().await;
+        assert!(futures::poll!(Box::pin(gate.acquire())).is_pending());
+        drop(first); // COPY complete
+        let second = gate.acquire().await;
+        assert!(second.write.try_lock().is_err());
+        assert!(futures::poll!(Box::pin(gate.acquire())).is_pending());
+        drop(writer); // transaction finished
+        assert!(second.write.try_lock().is_ok());
+        drop(second); // retry or cancellation
+        assert!(futures::poll!(Box::pin(gate.acquire())).is_ready());
+    }
 
     fn sample_snapshot() -> Snapshot {
         Snapshot {
@@ -768,6 +866,105 @@ mod tests {
         Ok(())
     }
 
+    async fn check_live_writes(db: &DatabaseConnection) -> Result<()> {
+        let pool = db.get_postgres_connection_pool();
+        // Count actual row mutations, including intermediate updates that would
+        // be invisible when checking only the committed map.
+        db.execute_unprepared(
+            "CREATE TABLE entry_writes (op text);
+             CREATE FUNCTION track_entry_write() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN INSERT INTO entry_writes VALUES (TG_OP); RETURN NULL; END $$;
+             CREATE TRIGGER track_entry AFTER INSERT OR UPDATE OR DELETE ON atlas_resource_entry
+             FOR EACH ROW EXECUTE FUNCTION track_entry_write();",
+        )
+        .await?;
+        let batch = |present: bool| Changes {
+            resources: (0..=WRITE_BATCH as u64)
+                .map(|id| (id, present.then_some(12)))
+                .collect(),
+            locations: (0..=WRITE_BATCH as u64)
+                .map(|id| (id, present.then_some((48, 96))))
+                .collect(),
+        };
+        flush(db, 7, batch(true)).await?;
+        flush(db, 7, batch(true)).await?;
+        flush(
+            db,
+            7,
+            Changes {
+                resources: HashMap::from([(1, Some(13))]),
+                locations: HashMap::from([(1, Some((1, 2)))]),
+            },
+        )
+        .await?;
+        flush(db, 7, batch(false)).await?;
+        flush(db, 7, batch(false)).await?;
+        let writes = sqlx::query_as::<_, (String, i64)>(
+            "SELECT op, count(*) FROM entry_writes GROUP BY op ORDER BY op",
+        )
+        .fetch_all(pool)
+        .await?;
+        let n = WRITE_BATCH as i64 + 1;
+        assert_eq!(
+            writes,
+            [
+                ("DELETE".into(), n),
+                ("INSERT".into(), n),
+                ("UPDATE".into(), 1)
+            ]
+        );
+        db.execute_unprepared("DROP TRIGGER track_entry ON atlas_resource_entry")
+            .await?;
+
+        // The two projections can arrive in either order and in separate flushes.
+        let first = || Changes {
+            resources: HashMap::from([(u64::MAX, Some(0))]),
+            locations: HashMap::from([(1, Some((0, 0)))]),
+        };
+        let rows = || {
+            sqlx::query_as::<_, (i64, Option<i32>, Option<i32>, Option<i32>)>(
+                "SELECT entity_id, resource_id, x, z FROM atlas_resource_entry
+                 WHERE region = 7 ORDER BY entity_id",
+            )
+            .fetch_all(pool)
+        };
+        flush(db, 7, first()).await?;
+        let partial = [(-1, Some(0), None, None), (1, None, Some(0), Some(0))];
+        assert_eq!(rows().await?, partial);
+        let second = |present: bool| Changes {
+            resources: HashMap::from([(1, present.then_some(7))]),
+            locations: HashMap::from([(u64::MAX, present.then_some((48, 95)))]),
+        };
+        flush(db, 7, second(true)).await?;
+        assert_eq!(
+            rows().await?,
+            [
+                (-1, Some(0), Some(48), Some(95)),
+                (1, Some(7), Some(0), Some(0))
+            ]
+        );
+        flush(db, 7, second(false)).await?;
+        assert_eq!(rows().await?, partial);
+        flush(
+            db,
+            7,
+            Changes {
+                resources: HashMap::from([(u64::MAX, None)]),
+                locations: HashMap::from([(1, None)]),
+            },
+        )
+        .await?;
+        assert!(rows().await?.is_empty());
+        assert!(
+            !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT FROM atlas_resource_cluster WHERE region=7)"
+            )
+            .fetch_one(pool)
+            .await?
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     #[ignore = "requires ATLAS_RESOURCE_TEST_URL; creates an isolated schema"]
     async fn copies_and_reconciles_snapshots_in_postgres() -> Result<()> {
@@ -879,6 +1076,7 @@ mod tests {
             assert_eq!(base_count(6).await?, None);
 
             check_snapshot_cluster_deltas(&db).await?;
+            check_live_writes(&db).await?;
             assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM atlas_resource_entry WHERE region=7")
                 .fetch_one(pool).await?, 0);
             assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM atlas_resource_entry WHERE region=8")
@@ -925,10 +1123,13 @@ mod tests {
     #[tokio::test]
     async fn batches_spawn_move_and_despawn_projections_in_one_transaction() {
         let db = MockDatabase::new(DbBackend::Postgres)
-            .append_query_results([
-                Vec::<std::collections::BTreeMap<String, sea_orm::Value>>::new(),
-            ])
-            .append_exec_results((0..6).map(|_| MockExecResult::default()))
+            .append_query_results([[std::collections::BTreeMap::from([
+                ("entity_id", sea_orm::Value::from(101_i64)),
+                ("resource_id", 12.into()),
+                ("x", 20.into()),
+                ("z", 30.into()),
+            ])]])
+            .append_exec_results((0..5).map(|_| MockExecResult::default()))
             .into_connection();
         flush(
             &db,
@@ -941,16 +1142,14 @@ mod tests {
         .await
         .unwrap();
         let log = format!("{:?}", db.into_transaction_log());
-        assert!(
-            log.contains("UPDATE SET resource_id = EXCLUDED.resource_id"),
+        assert_eq!(
+            log.matches("INSERT INTO atlas_resource_entry").count(),
+            1,
             "{log}"
         );
-        assert!(
-            log.contains("UPDATE SET x = EXCLUDED.x, z = EXCLUDED.z"),
-            "{log}"
-        );
-        assert!(
-            log.contains("AND resource_id IS NULL AND x IS NULL"),
+        assert_eq!(
+            log.matches("DELETE FROM atlas_resource_entry").count(),
+            1,
             "{log}"
         );
         assert!(log.contains("COMMIT"), "{log}");

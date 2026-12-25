@@ -43,7 +43,7 @@ pub(crate) fn start_worker_resource_desc(
                         match msg {
                             SpacetimeUpdateMessages::Initial { data, .. } => {
                                 use crate::websocket::initial_sync::{flush_before_snapshot, reconcile_global};
-                                let filter = |ids: &[i32]| sea_orm::Condition::all().add(resource_desc::Column::Id.is_in(ids.iter().copied()));
+                                let filter = |ids: &[i32]| crate::websocket::initial_sync::integer_keys_filter(resource_desc::Column::Id, ids);
                                 if let Err(error) = flush_before_snapshot::<resource_desc::Entity, _>(
                                     &global_app_state.conn, &on_conflict, &mut messages, &mut messages_delete, filter,
                                 ).await {

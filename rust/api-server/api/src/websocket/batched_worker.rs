@@ -37,6 +37,18 @@ pub(crate) async fn collect_db_batch<T>(
     limit: usize,
     delay: Duration,
 ) -> usize {
+    collect_db_batch_until(rx, batch, limit, delay, |_| false).await
+}
+
+/// A snapshot is already a complete unit of work. Keep the FIFO order of
+/// everything received with it, but don't wait for more live messages.
+pub(super) async fn collect_db_batch_until<T>(
+    rx: &mut impl DbBatchInput<T>,
+    batch: &mut Vec<T>,
+    limit: usize,
+    delay: Duration,
+    is_barrier: impl Fn(&T) -> bool,
+) -> usize {
     debug_assert!(batch.is_empty());
     let count = rx.collect_ready(batch, limit).await;
     if count == 0 || count == limit || delay.is_zero() {
@@ -45,7 +57,12 @@ pub(crate) async fn collect_db_batch<T>(
     let deadline = Instant::now() + delay;
     let timeout = sleep_until(deadline);
     tokio::pin!(timeout);
+    let mut checked = 0;
     while batch.len() < limit {
+        if batch[checked..].iter().any(&is_barrier) {
+            break;
+        }
+        checked = batch.len();
         if batch.len() >= BURST_ROWS {
             timeout
                 .as_mut()
@@ -215,6 +232,25 @@ mod tests {
             assert_eq!(futures::poll!(&mut receive), std::task::Poll::Ready(2));
         }
         assert_eq!(batch, [1, 2]);
+    }
+
+    #[tokio::test]
+    async fn snapshot_ends_a_pending_live_batch_without_reordering_it() {
+        let (tx, mut rx) = unbounded_channel();
+        let mut batch = Vec::new();
+        tx.send("live").unwrap();
+        {
+            let receive =
+                collect_db_batch_until(&mut rx, &mut batch, 10, Duration::from_secs(60), |msg| {
+                    *msg == "snapshot"
+                });
+            tokio::pin!(receive);
+            assert!(futures::poll!(&mut receive).is_pending());
+            tx.send("snapshot").unwrap();
+            tx.send("newer").unwrap();
+            assert_eq!(futures::poll!(&mut receive), std::task::Poll::Ready(3));
+        }
+        assert_eq!(batch, ["live", "snapshot", "newer"]);
     }
 
     #[tokio::test]

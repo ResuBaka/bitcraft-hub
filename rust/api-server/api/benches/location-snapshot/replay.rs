@@ -239,7 +239,7 @@ async fn run() {
     index.claims_initial(14, &claims);
     drop(claims);
 
-    // Use the real key coalescing, 3,000-row batch, bounded DB queue and SQL
+    // Use the real key coalescing, snapshot batch limit, bounded DB queue and SQL
     // array builder. Optional PostgreSQL execution uses one connection and a
     // session-private table. Errors must abort the benchmark.
     let db = if let Ok(url) = env::var("LOCATION_TEST_URL") {
@@ -264,7 +264,7 @@ async fn run() {
         let snap = receiver.await.unwrap();
         let writer_hash = checksum(snap.parts.iter().flatten());
         worker
-            .handle_initial_rows(snap.parts.into_iter().flatten(), 14)
+            .handle_initial_rows(snap.parts.into_iter().flatten(), count, 14)
             .await;
         writer_hash
     });
@@ -277,7 +277,7 @@ async fn run() {
             };
             writes += 1;
             submitted += batch.len();
-            let query = typed::bind(batch, WriteSource::Snapshot);
+            let query = typed::bind(&batch, WriteSource::Snapshot);
             if let Some(ref db) = db {
                 affected += query
                     .execute(db.get_postgres_connection_pool())
@@ -378,7 +378,6 @@ async fn interrupted_then_reconnected_snapshot_reaches_both_consumers_in_order()
                 claim_id: 19,
             }],
         );
-        index.finish_initial(14); // SDK on_applied can precede row callbacks.
         let result = CompleteSnapshot::decode([list(1), last]);
         if attempt == 0 {
             assert!(result.is_err());
@@ -389,9 +388,11 @@ async fn interrupted_then_reconnected_snapshot_reaches_both_consumers_in_order()
         }
         let snapshot = result.unwrap().unwrap();
         index.locations_initial(14, snapshot.parts.iter().flatten());
+        index.finish_initial(14);
         assert_eq!(index.lookup(14, 1, 0, 0), ClaimAtLocation::Claim(19));
+        let count = snapshot.parts.iter().map(Vec::len).sum();
         writer
-            .handle_initial_rows(snapshot.parts.into_iter().flatten(), 14)
+            .handle_initial_rows(snapshot.parts.into_iter().flatten(), count, 14)
             .await;
         writer.handle_update(location(5), 14).await;
         writer.flush().await;

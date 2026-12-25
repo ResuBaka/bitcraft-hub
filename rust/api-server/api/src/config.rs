@@ -215,6 +215,9 @@ impl From<UpstreamCompression> for spacetimedb_sdk::Compression {
 #[serde(default)]
 pub(crate) struct SpacetimeDbConfig {
     pub(crate) compression: UpstreamCompression,
+    /// Dedicated Tokio workers for the upstream connections and table workers.
+    /// Omit to use the main server runtime.
+    pub(crate) sync_threads: Option<std::num::NonZeroU16>,
     /// Maximum concurrent regional handshakes, including connections waiting for a snapshot slot.
     pub(crate) handshake_slots: std::num::NonZeroU16,
     /// Maximum concurrent regional initial snapshots, including reconnects.
@@ -248,8 +251,9 @@ impl Default for SpacetimeDbConfig {
             // TEMPORARY: zero subscriptions by default while diagnosing sync RSS.
             skip_state_tables: false,
             initial_batch_rows: 1_000,
-            handshake_slots: std::num::NonZeroU16::MIN,
-            startup_slots: std::num::NonZeroU16::MIN,
+            sync_threads: None,
+            handshake_slots: std::num::NonZeroU16::new(3).unwrap(),
+            startup_slots: std::num::NonZeroU16::new(3).unwrap(),
             wait_for_resource_health: false,
             compression: UpstreamCompression::default(),
             domain: "localhost".to_string(),
@@ -409,17 +413,27 @@ mod spacetimedb_url_tests {
     use super::Config;
 
     #[test]
-    fn regional_startup_slots_default_to_one_and_must_be_positive() {
+    fn sync_threads_default_to_shared_and_require_a_positive_count() {
+        let default: Config = serde_json::from_str("{}").unwrap();
+        assert!(default.spacetimedb.sync_threads.is_none());
+        let dedicated: Config =
+            serde_json::from_str(r#"{"spacetimedb":{"sync_threads":1}}"#).unwrap();
+        assert_eq!(dedicated.spacetimedb.sync_threads.unwrap().get(), 1);
+        assert!(serde_json::from_str::<Config>(r#"{"spacetimedb":{"sync_threads":0}}"#).is_err());
+    }
+
+    #[test]
+    fn regional_startup_slots_default_to_three_and_must_be_positive() {
         let default: Config = serde_json::from_str(r#"{"spacetimedb":{}}"#).unwrap();
-        assert_eq!(default.spacetimedb.handshake_slots.get(), 1);
-        assert_eq!(default.spacetimedb.startup_slots.get(), 1);
+        assert_eq!(default.spacetimedb.handshake_slots.get(), 3);
+        assert_eq!(default.spacetimedb.startup_slots.get(), 3);
         assert!(!default.spacetimedb.wait_for_resource_health);
         let configured: Config = serde_json::from_str(
-            r#"{"spacetimedb":{"handshake_slots":2,"startup_slots":3,"wait_for_resource_health":true}}"#,
+            r#"{"spacetimedb":{"handshake_slots":2,"startup_slots":1,"wait_for_resource_health":true}}"#,
         )
         .unwrap();
         assert_eq!(configured.spacetimedb.handshake_slots.get(), 2);
-        assert_eq!(configured.spacetimedb.startup_slots.get(), 3);
+        assert_eq!(configured.spacetimedb.startup_slots.get(), 1);
         assert!(configured.spacetimedb.wait_for_resource_health);
         assert!(
             serde_json::from_str::<Config>(r#"{"spacetimedb":{"handshake_slots":0}}"#).is_err()

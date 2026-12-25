@@ -32,13 +32,12 @@ type RoadMap<K, V> = HashMap<K, V, RoadHasher>;
 #[derive(Default)]
 struct PavingIndex {
     joining: RoadMap<u64, Paving>,
-    pages: RoadMap<u64, Vec<(u32, Paving)>>,
+    pages: RoadMap<u64, Vec<(u16, Paving)>>,
 }
 
 impl PavingIndex {
-    fn split(id: u64) -> (u64, u32) {
-        const PAGE_BITS: u32 = 18;
-        (id >> PAGE_BITS, (id & ((1 << PAGE_BITS) - 1)) as u32)
+    fn split(id: u64) -> (u64, u16) {
+        (id >> 16, id as u16)
     }
 
     fn compact(&mut self) {
@@ -62,16 +61,16 @@ impl PavingIndex {
         Some(&mut rows[i].1)
     }
 
-    fn insert_if_absent(&mut self, id: u64, tile_type_id: i32) -> &mut Paving {
+    fn insert_if_absent(&mut self, id: u64, slot: u16) -> &mut Paving {
         if self.pages.is_empty() {
-            return self.joining.entry(id).or_insert(Paving::new(tile_type_id));
+            return self.joining.entry(id).or_insert(Paving::new(slot));
         }
         let (page, offset) = Self::split(id);
         let rows = self.pages.entry(page).or_default();
         let i = rows
             .binary_search_by_key(&offset, |r| r.0)
             .unwrap_or_else(|i| {
-                rows.insert(i, (offset, Paving::new(tile_type_id)));
+                rows.insert(i, (offset, Paving::new(slot)));
                 i
             });
         &mut rows[i].1
@@ -93,20 +92,39 @@ impl PavingIndex {
 }
 
 struct Paving {
-    tile_type_id: i32,
+    // Reuse the chunk material dictionary. With the 16-bit page offset
+    // each retained road entry is eight bytes, including both coordinates.
+    slot: u16,
     packed: (i16, i16),
 }
 
 impl Paving {
+    // The final slot still indexes the last dictionary entry. Only materials
+    // beyond that entry carry an override keyed by the full entity ID.
+    const LAST_SLOT: u16 = u16::MAX;
     // For this marker, look in wide_cells. No entry means unlocated;
     // a real (-1, -1) is stored there just like an out-of-range coordinate.
     const INDIRECT: (i16, i16) = (-1, -1);
 
-    fn new(tile_type_id: i32) -> Self {
+    fn new(slot: u16) -> Self {
         Self {
-            tile_type_id,
+            slot,
             packed: Self::INDIRECT,
         }
+    }
+
+    fn material(
+        &self,
+        id: u64,
+        types: &IndexSet<i32, RoadHasher>,
+        wide: &RoadMap<u64, i32>,
+    ) -> i32 {
+        if self.slot == Self::LAST_SLOT
+            && let Some(&material) = wide.get(&id)
+        {
+            return material;
+        }
+        types[usize::from(self.slot)]
     }
 
     fn cell(&self, id: u64, wide_cells: &RoadMap<u64, Cell>) -> Option<Cell> {
@@ -242,6 +260,7 @@ struct RegionRoads {
     paved: PavingIndex,
     wide_cells: RoadMap<u64, Cell>,
     types: IndexSet<i32, RoadHasher>,
+    wide_types: RoadMap<u64, i32>,
     chunks: ChunkCounts<u16>,
     wide_chunks: ChunkCounts<i32>,
     staged: Vec<(u64, Cell)>,
@@ -272,7 +291,8 @@ fn keep_nearest(tiles: &mut HashMap<Cell, i32>, center: Cell) -> (i64, Cell) {
 }
 
 // Slots are stable for the region's lifetime. Once full, keep looking up
-// known materials, but store new ones at full width in wide_chunks.
+// known materials, but store new ones at full width in wide_types and
+// wide_chunks.
 fn intern_type(types: &mut IndexSet<i32, RoadHasher>, id: i32) -> Option<u16> {
     let index = if types.len() <= usize::from(u16::MAX) {
         types.insert_full(id).0
@@ -289,9 +309,21 @@ impl RegionRoads {
             self.paved
                 .joining
                 .reserve(rows.clone().filter_map(standalone_type).count());
-            self.paved.joining.extend(
-                rows.filter_map(|row| Some((row.entity_id, Paving::new(standalone_type(row)?)))),
-            );
+            for row in rows {
+                let Some(material) = standalone_type(row) else {
+                    continue;
+                };
+                let id = row.entity_id;
+                let slot = intern_type(&mut self.types, material);
+                if slot.is_none() {
+                    self.wide_types.insert(id, material);
+                } else if !self.wide_types.is_empty() {
+                    self.wide_types.remove(&id);
+                }
+                self.paved
+                    .joining
+                    .insert(id, Paving::new(slot.unwrap_or(Paving::LAST_SLOT)));
+            }
         } else {
             for row in rows {
                 self.set_paved(row.entity_id, standalone_type(row));
@@ -349,13 +381,15 @@ impl RegionRoads {
             let Some(cell) = paving.cell(id, &self.wide_cells) else {
                 continue;
             };
-            if let Some(slot) = intern_type(&mut self.types, paving.tile_type_id) {
+            if paving.slot == Paving::LAST_SLOT
+                && let Some(&material) = self.wide_types.get(&id)
+            {
+                self.wide_chunks.add(cell, material);
+            } else {
                 chunks
                     .entry(chunk(cell))
                     .or_default()
-                    .push((local(cell), slot));
-            } else {
-                self.wide_chunks.add(cell, paving.tile_type_id);
+                    .push((local(cell), paving.slot));
             }
         }
         self.chunks.by_chunk.reserve(chunks.len());
@@ -427,8 +461,16 @@ impl RegionRoads {
         let pending = self.take_pending(id);
         if let Some(tile_type_id) = tile_type_id {
             // Only IDs absent from paved can have a pending location.
-            let paving = self.paved.insert_if_absent(id, tile_type_id);
-            let previous = std::mem::replace(&mut paving.tile_type_id, tile_type_id);
+            let slot = intern_type(&mut self.types, tile_type_id);
+            let stored = slot.unwrap_or(Paving::LAST_SLOT);
+            let paving = self.paved.insert_if_absent(id, stored);
+            let previous = paving.material(id, &self.types, &self.wide_types);
+            if slot.is_none() {
+                self.wide_types.insert(id, tile_type_id);
+            } else if paving.slot == Paving::LAST_SLOT {
+                self.wide_types.remove(&id);
+            }
+            paving.slot = stored;
             if let Some(cell) = pending {
                 paving.place(id, cell, &mut self.wide_cells);
                 self.add_cell(cell, tile_type_id);
@@ -438,17 +480,21 @@ impl RegionRoads {
                 self.remove_cell(cell, previous);
                 self.add_cell(cell, tile_type_id);
             }
-        } else if let Some(mut paving) = self.paved.remove(id)
-            && let Some(cell) = paving.replace_cell(id, None, &mut self.wide_cells)
-        {
-            self.remove_cell(cell, paving.tile_type_id);
+        } else if let Some(mut paving) = self.paved.remove(id) {
+            let material = paving.material(id, &self.types, &self.wide_types);
+            if paving.slot == Paving::LAST_SLOT {
+                self.wide_types.remove(&id);
+            }
+            if let Some(cell) = paving.replace_cell(id, None, &mut self.wide_cells) {
+                self.remove_cell(cell, material);
+            }
         }
     }
 
     fn set_location(&mut self, id: u64, location: Option<Cell>) {
         if let Some(paving) = self.paved.get_mut(id) {
             let before = paving.replace_cell(id, location, &mut self.wide_cells);
-            let tile_type_id = paving.tile_type_id;
+            let tile_type_id = paving.material(id, &self.types, &self.wide_types);
             if before == location {
                 return;
             }
@@ -522,6 +568,26 @@ pub(crate) struct AtlasRoads {
 }
 
 impl AtlasRoads {
+    pub(crate) fn record_memory_metrics(&self) {
+        // Skip a sample during a join instead of blocking the scrape. Only
+        // visit page headers; never walk the individual paving records.
+        let Some(regions) = self.regions.try_read() else {
+            return;
+        };
+        let mut rows = 0;
+        let mut bytes = 0;
+        for region in regions.values() {
+            rows += region.paved.joining.len();
+            for page in region.paved.pages.values() {
+                rows += page.len();
+                bytes += page.capacity() * size_of::<(u16, Paving)>();
+            }
+        }
+        drop(regions);
+        metrics::gauge!("atlas_road_index_rows").set(rows as f64);
+        metrics::gauge!("atlas_road_page_capacity_bytes").set(bytes as f64);
+    }
+
     async fn render(self: &Arc<Self>, view: RoadView) -> Result<Bytes, StatusCode> {
         let generation = {
             let cache = self.views.read();
@@ -586,6 +652,13 @@ impl AtlasRoads {
 
     pub(crate) fn ready(&self, region: Region) {
         self.update(region, |r| {
+            // The driver publishes here after the whole core subscription
+            // poll, not inside on_applied. A table omitted from that response
+            // has no initial rows. Don't wait for a callback that won't come
+            // or keep indexing unrelated live locations as snapshot data.
+            r.staged = Vec::new();
+            r.paving_loaded = true;
+            r.locations_loaded = true;
             r.subscription_applied = true;
             r.finish_initial();
         });
@@ -1086,7 +1159,8 @@ mod tests {
 
     #[test]
     fn compact_paving_keeps_full_ids_and_edits_across_page_boundaries() {
-        let ids = [0, (1 << 18) - 1, 1 << 18, 1 << 48, u64::MAX];
+        assert_eq!(size_of::<(u16, Paving)>(), 8);
+        let ids = [0, (1 << 16) - 1, 1 << 16, 1 << 48, u64::MAX];
         let mut r = RegionRoads {
             subscription_applied: true,
             ..Default::default()
@@ -1106,6 +1180,40 @@ mod tests {
         r.set_location(u64::MAX, Some((0, 0)));
         r.set_paved(u64::MAX, Some(-10));
         assert_eq!(r.count((0, 0), -10), 1);
+    }
+
+    #[test]
+    fn compact_paving_preserves_escaped_types_on_snapshot_and_live_changes() {
+        let mut r = RegionRoads {
+            subscription_applied: true,
+            ..Default::default()
+        };
+        r.types.extend(0..=i32::from(u16::MAX));
+        let tile = |id, material| PavedTileState {
+            tile_type_id: material,
+            ..paving(id)
+        };
+        r.load_paving(
+            [
+                tile(1, i32::MIN),
+                tile(2, i32::MAX),
+                tile(2, 0),
+                tile(3, -1),
+            ]
+            .iter(),
+        );
+        r.load_locations([1, 2].map(surface_location).iter());
+        assert_eq!(r.wide_types.len(), 2);
+        assert_eq!(r.count((96, 5), i32::MIN), 1);
+        assert_eq!(r.count((96, 5), 0), 1);
+        r.set_paved(3, None); // Unlocated material must also be released.
+        r.set_paved(1, Some(i32::MAX));
+        assert_eq!(r.count((96, 5), i32::MAX), 1);
+        r.set_location(1, Some((-1, -1)));
+        r.set_paved(1, Some(0));
+        assert_eq!(r.count((-1, -1), 0), 1);
+        assert!(r.wide_types.is_empty());
+        assert!(r.wide_chunks.by_chunk.is_empty());
     }
 
     #[test]
@@ -1329,14 +1437,12 @@ mod tests {
     fn early_changes_and_reconnect_do_not_resurrect_staged_locations() {
         let atlas = AtlasRoads::default();
         atlas.regions.write().insert(7, RegionRoads::default());
-        atlas.ready(7);
         atlas.update(7, |r| r.load_locations([surface_location(1)].iter()));
         atlas.invalidate(7);
         atlas.update(7, |r| r.load_paving([paving(1)].iter()));
         assert!(atlas.regions.read().is_empty());
 
         atlas.regions.write().insert(7, RegionRoads::default());
-        atlas.ready(7);
         atlas.update(7, |r| {
             r.set_paved(2, Some(15));
             r.load_locations([2, 3, 4].map(surface_location).iter());
@@ -1346,6 +1452,10 @@ mod tests {
             r.set_location(5, Some((2, 3)));
             assert!(!r.ready);
             r.load_paving([1, 2, 3, 4, 5].map(paving).iter());
+            assert!(!r.ready);
+        });
+        atlas.ready(7);
+        atlas.update(7, |r| {
             assert!(r.ready);
             assert_eq!(r.paved_cell(1), None);
             assert_eq!(r.paved_cell(3), None);
@@ -1532,10 +1642,47 @@ mod tests {
     }
 
     #[test]
+    fn omitted_road_tables_release_staging_and_switch_to_bounded_live_joins() {
+        for indexed in [false, true] {
+            let atlas = AtlasRoads::default();
+            let mut r = RegionRoads::default();
+            r.load_locations([surface_location(1)].iter());
+            if indexed {
+                r.set_location(2, Some((3, 4)));
+                assert!(r.initial_locations.capacity() > 0);
+            } else {
+                assert!(r.staged.capacity() > 0);
+            }
+            atlas.regions.write().insert(7, r);
+            atlas.ready(7);
+            atlas.update(7, |r| {
+                assert!(r.ready);
+                assert_eq!(r.staged.capacity(), 0);
+                assert_eq!(r.initial_locations.capacity(), 0);
+                for id in 0..=MAX_PENDING as u64 {
+                    r.set_location(id, Some((1, 2)));
+                }
+                assert_eq!(r.pending.len(), MAX_PENDING);
+                r.set_paved(1, Some(11));
+                assert_eq!(r.paved_cell(1), Some((1, 2)));
+            });
+        }
+        let atlas = AtlasRoads::default();
+        let mut r = RegionRoads::default();
+        r.load_paving([paving(1)].iter());
+        atlas.regions.write().insert(7, r);
+        atlas.ready(7);
+        atlas.update(7, |r| {
+            assert!(r.ready);
+            r.set_location(1, Some((1, 2)));
+            assert_eq!(r.count((1, 2), 11), 1);
+        });
+    }
+
+    #[test]
     fn joins_both_orders_and_removes_pavement_without_erasing_overlapping_cells() {
         let atlas = AtlasRoads::default();
         atlas.regions.write().insert(7, RegionRoads::default());
-        atlas.ready(7); // SDK calls on_applied before table callbacks.
         atlas.update(7, |r| {
             r.set_location(1, Some((96, 5)));
             r.set_paved(1, Some(11));
@@ -1559,11 +1706,7 @@ mod tests {
                 .runs
                 .is_empty()
         );
-        atlas.update(7, |r| {
-            r.paving_loaded = true;
-            r.locations_loaded = true;
-            r.finish_initial();
-        });
+        atlas.ready(7);
         assert_eq!(
             atlas.viewport(bounds, bounds, bounds.center(), false).runs,
             [(95, 96, 5, 11)]

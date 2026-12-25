@@ -8,14 +8,13 @@ import type { MarketItemCargoDescResponse } from "~/types/MarketItemCargoDescRes
 import type { MarketOrderStats } from "~/types/MarketOrderStats";
 import type { MarketOrderStatsResponse } from "~/types/MarketOrderStatsResponse";
 import type { MarketOrdersResponse } from "~/types/MarketOrdersResponse";
-import { raritySort, rarityToTextClass, tierToTextClass, useDelayedPending } from "~/utils";
+import { rarityToTextClass, tierToTextClass, useDelayedPending } from "~/utils";
+import { marketGroups } from "~/utils/marketCatalog";
 
 const props = defineProps<{
   claimId: string;
 }>();
 
-type PreparedItemOption = ItemOption & { searchLabel: string };
-type ItemGroup = { tag: string; items: PreparedItemOption[] };
 type OrderCounts = { buy: number; sell: number; total: number };
 type ClaimSummary = {
   entity_id?: bigint | number | string;
@@ -33,8 +32,7 @@ type MarketTreeItemNode = NuxtTreeItem & {
   kind: "item";
   key: string;
   label: string;
-  option: PreparedItemOption;
-  stats?: MarketOrderStats;
+  option: ItemOption;
   onSelect?: (event: Event) => void;
 };
 type MarketTreeNode = MarketTreeGroupNode | MarketTreeItemNode;
@@ -81,11 +79,14 @@ if (import.meta.client) {
   }
 }
 
-const { data: itemOptions } = await useLazyFetchMsPack<MarketItemCargoDescResponse>(
-  () => {
-    return `/market/item_cargo_desc`;
+const { data: catalog } = await useLazyFetchMsPack<MarketItemCargoDescResponse, ReturnType<typeof marketGroups>>(
+  "/market/item_cargo_desc",
+  {
+    key: "claim-market:catalog",
+    deep: false,
+    server: false,
+    transform: ({ items_grouped }) => marketGroups(items_grouped),
   },
-  { deep: false, server: false },
 );
 
 const { data: marketStatsData, pending: marketStatsPending } =
@@ -113,68 +114,15 @@ const isMarketPending = computed(() => marketStatsPending.value || selectedOrder
 const showPending = useDelayedPending(isMarketPending, 150);
 
 const marketOrders = shallowRef<MarketOrdersResponse>(createEmptyMarketOrders());
-const itemGroups = shallowRef<ItemGroup[]>([]);
-const itemOptionByKey = shallowRef(new Map<string, PreparedItemOption>());
+const itemGroups = computed(() => catalog.value?.groups ?? []);
+const itemOptionByKey = computed(() => catalog.value?.options ?? new Map<string, ItemOption>());
+const missingIcon = { name: "", icon_asset_name: "" };
 const openGroupTags = ref<string[]>([]);
 
 watch(
   selectedMarketOrdersData,
   (value) => {
     marketOrders.value = value ?? createEmptyMarketOrders();
-  },
-  { immediate: true },
-);
-
-watch(
-  itemOptions,
-  (response) => {
-    if (!response) {
-      itemGroups.value = [];
-      itemOptionByKey.value = new Map();
-      return;
-    }
-
-    const groups: ItemGroup[] = [];
-    const options = new Map<string, PreparedItemOption>();
-
-    for (const defaultTag in response.items_grouped) {
-      const rawItems = response.items_grouped[defaultTag];
-      if (!Array.isArray(rawItems) || rawItems.length === 0) {
-        continue;
-      }
-
-      const normalizedItems: PreparedItemOption[] = [];
-
-      for (const rawItem of rawItems) {
-        const normalizedItem = {
-          ...rawItem,
-          tag: rawItem.tag || defaultTag,
-          searchLabel: rawItem.label.toLowerCase(),
-        } satisfies PreparedItemOption;
-
-        normalizedItems.push(normalizedItem);
-        options.set(normalizedItem.key, normalizedItem);
-      }
-
-      normalizedItems.sort((a, b) => {
-        if (a.tier !== b.tier) {
-          return a.tier - b.tier;
-        }
-
-        if (a.rarity !== b.rarity) {
-          return raritySort(a.rarity, b.rarity);
-        }
-
-        return a.label.localeCompare(b.label);
-      });
-
-      groups.push({ tag: defaultTag || "Other", items: normalizedItems });
-    }
-
-    groups.sort((a, b) => a.tag.localeCompare(b.tag));
-
-    itemGroups.value = groups;
-    itemOptionByKey.value = options;
   },
   { immediate: true },
 );
@@ -199,6 +147,8 @@ const formatStatPrice = (value: number | null | undefined) => {
   return Math.round(value).toLocaleString();
 };
 
+const favorites = computed(() => new Set(starredKeys.value));
+const preventSelection = (event: Event) => event.preventDefault();
 const treeItems = computed(() => {
   if (!itemGroups.value.length) {
     return [] as MarketTreeNode[];
@@ -211,33 +161,29 @@ const treeItems = computed(() => {
   const hasSearch = term.length > 0;
   const hasBuyFilter = filterHasBuyOrders.value;
   const hasSellFilter = filterHasSellOrders.value;
+  const counts = hasBuyFilter || hasSellFilter ? marketStatsData.value?.order_counts : undefined;
+  const starred = favorites.value;
+  const open = new Set(openGroupTags.value);
+  const selected = new Set(selectedItemKeys.value);
 
   for (const group of itemGroups.value) {
     const filteredItems: MarketTreeItemNode[] = [];
+    const key = `group:${group.tag}`;
+    const expanded = hasSearch || open.has(key);
+    let count = 0;
 
     for (const option of group.items) {
-      const stats = getOrderCounts(option.key);
-      const matchesSearch = !hasSearch || option.searchLabel.includes(term);
-
-      if (!matchesSearch) {
-        continue;
-      }
-
+      if (hasSearch && !option.label.toLowerCase().includes(term)) continue;
       if (hasBuyFilter || hasSellFilter) {
-        const hasBuy = Number(stats?.buy ?? 0) > 0;
-        const hasSell = Number(stats?.sell ?? 0) > 0;
-
-        if (hasBuyFilter && hasSellFilter) {
-          if (!hasBuy && !hasSell) {
-            continue;
-          }
-        } else if (hasBuyFilter) {
-          if (!hasBuy) {
-            continue;
-          }
-        } else if (!hasSell) {
-          continue;
-        }
+        const stats = counts?.[option.key];
+        if (!(hasBuyFilter && Number(stats?.buy) > 0) && !(hasSellFilter && Number(stats?.sell) > 0)) continue;
+      }
+      const favorite = starred.has(option.key);
+      if (!favorite) {
+        count++;
+        // Keep selected nodes for the tree's multiple-selection model even
+        // when their parent is closed.
+        if (!expanded && !selected.has(option.key)) continue;
       }
 
       const itemNode: MarketTreeItemNode = {
@@ -245,11 +191,10 @@ const treeItems = computed(() => {
         key: option.key,
         label: option.name,
         option,
-        stats,
-        onSelect: (event: Event) => event.preventDefault(),
+        onSelect: preventSelection,
       };
 
-      if (starredKeys.value.includes(option.key)) {
+      if (favorite) {
         starredItems.push(itemNode);
         continue;
       }
@@ -257,18 +202,18 @@ const treeItems = computed(() => {
       filteredItems.push(itemNode);
     }
 
-    if (filteredItems.length) {
+    if (count) {
       const groupNode: MarketTreeGroupNode = {
         kind: "group",
-        key: `group:${group.tag}`,
+        key,
         label: group.tag,
-        count: filteredItems.length,
+        count,
         tag: group.tag,
         children: filteredItems,
-        onSelect: (event: Event) => event.preventDefault(),
+        onSelect: preventSelection,
       };
 
-      if (starredKeys.value.includes(groupNode.key)) {
+      if (starred.has(groupNode.key)) {
         starredGroups.push(groupNode);
         continue;
       }
@@ -291,7 +236,7 @@ const treeItems = computed(() => {
       count: starredItems.length,
       tag: "Star",
       children: starredItems,
-      onSelect: (event: Event) => event.preventDefault(),
+      onSelect: preventSelection,
     });
   }
 
@@ -310,40 +255,6 @@ const expandedTreeKeys = computed(() => {
   return openGroupTags.value;
 });
 
-const visibleTreeRows = computed(() => {
-  const rows: MarketTreeNode[] = [];
-  const expandedKeys = new Set(expandedTreeKeys.value);
-
-  const visit = (items: MarketTreeNode[]) => {
-    for (const item of items) {
-      rows.push(item);
-
-      if (item.kind === "group" && expandedKeys.has(item.key)) {
-        visit(item.children);
-      }
-    }
-  };
-
-  visit(treeItems.value);
-
-  return rows;
-});
-
-const flattenTreeItems = (items: MarketTreeNode[]): MarketTreeItemNode[] => {
-  const result: MarketTreeItemNode[] = [];
-
-  for (const item of items) {
-    if (item.kind === "item") {
-      result.push(item);
-      continue;
-    }
-
-    result.push(...flattenTreeItems(item.children));
-  }
-
-  return result;
-};
-
 const selectedTreeItems = computed(() => {
   if (!selectedItemKeys.value.length) {
     return [] as MarketTreeItemNode[];
@@ -351,7 +262,14 @@ const selectedTreeItems = computed(() => {
 
   const selectedKeys = new Set(selectedItemKeys.value);
 
-  return flattenTreeItems(treeItems.value).filter((item) => selectedKeys.has(item.key));
+  const result: MarketTreeItemNode[] = [];
+  for (const group of treeItems.value) {
+    if (group.kind !== "group") continue;
+    for (const item of group.children) {
+      if (item.kind === "item" && selectedKeys.has(item.key)) result.push(item);
+    }
+  }
+  return result;
 });
 
 const selectedItems = computed(() => {
@@ -359,16 +277,12 @@ const selectedItems = computed(() => {
     return [];
   }
 
-  const result: PreparedItemOption[] = [];
+  const result: (ItemOption & { stats?: MarketOrderStats })[] = [];
 
   for (const key of selectedItemKeys.value) {
     const option = itemOptionByKey.value.get(key);
     if (option) {
-      const stats = getOrderCounts(key);
-      if (stats) {
-        option.stats = stats;
-      }
-      result.push(option);
+      result.push({ ...option, stats: getOrderCounts(key) });
     }
   }
 
@@ -737,7 +651,7 @@ const getGroupStarKey = (tag: string) => {
 };
 
 const isStarred = (key: string) => {
-  return starredKeys.value.includes(key);
+  return favorites.value.has(key);
 };
 
 const toggleStar = (key: string) => {
@@ -937,7 +851,7 @@ registerWebsocketMessageHandler("PlayerUsername", userIdsTopics, (message) => {
                     <div class="flex items-center justify-center gap-2">
                       <BitcraftInventoryImg
                         :item="
-                          itemOptionByKey.get(`${row.original.item_type}:${row.original.item_id}`)
+                          itemOptionByKey.get(`${row.original.item_type}:${row.original.item_id}`) ?? missingIcon
                         "
                         :width="24"
                         :height="24"
@@ -945,7 +859,6 @@ registerWebsocketMessageHandler("PlayerUsername", userIdsTopics, (message) => {
                       />
                       <span class="truncate">
                         {{
-                          itemOptions?.item_name_by_key[`${row.original.item_type}:${row.original.item_id}`] ||
                           itemOptionByKey.get(`${row.original.item_type}:${row.original.item_id}`)?.name ||
                           `#${row.original.item_id}`
                         }}
@@ -960,8 +873,7 @@ registerWebsocketMessageHandler("PlayerUsername", userIdsTopics, (message) => {
                         "
                       >
                         {{
-                          itemOptionByKey.get(`${row.original.item_type}:${row.original.item_id}`)
-                            ?.rarity
+                          itemOptionByKey.get(`${row.original.item_type}:${row.original.item_id}`)?.rarity
                         }}
                       </span>
                     </div>
@@ -1026,7 +938,7 @@ registerWebsocketMessageHandler("PlayerUsername", userIdsTopics, (message) => {
                     <div class="flex items-center justify-center gap-2">
                       <BitcraftInventoryImg
                         :item="
-                          itemOptionByKey.get(`${row.original.item_type}:${row.original.item_id}`)
+                          itemOptionByKey.get(`${row.original.item_type}:${row.original.item_id}`) ?? missingIcon
                         "
                         :width="24"
                         :height="24"
@@ -1034,7 +946,6 @@ registerWebsocketMessageHandler("PlayerUsername", userIdsTopics, (message) => {
                       />
                       <span class="truncate">
                         {{
-                          itemOptions?.item_name_by_key[`${row.original.item_type}:${row.original.item_id}`] ||
                           itemOptionByKey.get(`${row.original.item_type}:${row.original.item_id}`)?.name ||
                           `#${row.original.item_id}`
                         }}
@@ -1136,6 +1047,7 @@ registerWebsocketMessageHandler("PlayerUsername", userIdsTopics, (message) => {
               :items="treeItems"
               :model-value="selectedTreeItems"
               :expanded="expandedTreeKeys"
+              :default-expanded="[]"
               :get-key="(item) => item.key"
               multiple
               color="neutral"

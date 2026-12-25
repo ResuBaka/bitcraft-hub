@@ -149,7 +149,7 @@ async fn empty_and_hot_claims_skip_descriptor_queries_and_detail_skips_stations(
     assert_eq!(tiers[&100], HashSet::from([5]));
     assert_eq!(stations[&100][0].count, 2);
     assert_eq!(stations[&100][0].tier, 5);
-    assert!(state.conn.into_transaction_log().is_empty());
+    assert!(state.conn.clone().into_transaction_log().is_empty());
 }
 
 #[tokio::test]
@@ -207,7 +207,7 @@ async fn only_distinct_misses_are_batched_and_stations_are_scoped_to_each_claim(
     assert_eq!(stations[&200].len(), 2);
     assert!(stations[&200].iter().all(|s| s.id == 30 && s.count == 1));
     assert_eq!(state.building_desc.len(), 1);
-    let log = state.conn.into_transaction_log();
+    let log = state.conn.clone().into_transaction_log();
     assert_eq!(log.len(), 1);
     let query = &log[0].statements()[0];
     assert!(query.sql.contains("FROM \"building_desc\""));
@@ -238,5 +238,5 @@ async fn buffered_removal_cannot_repopulate_the_cache_from_a_stale_db_row() {
         .await
         .unwrap();
     assert!(tiers.is_empty());
-    assert_eq!(state.conn.into_transaction_log().len(), 2);
+    assert_eq!(state.conn.clone().into_transaction_log().len(), 2);
 }

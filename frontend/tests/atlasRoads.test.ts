@@ -1,5 +1,9 @@
 import { expect, test } from "bun:test";
-import { roadOverviewChunks, roadOverviewPixels } from "../app/utils/atlasRoadOverview";
+import {
+  createPavingMotionCache,
+  roadOverviewChunks,
+  roadOverviewPixels,
+} from "../app/utils/atlasRoadOverview";
 import {
   atlasRoadBounds,
   createRoadTileLookup,
@@ -12,6 +16,55 @@ import {
   roadTileColor,
 } from "../app/utils/atlasRoads";
 import { SMALL_HEX_WIDTH, smallHexCenter, smallHexEdgeSegments } from "../app/utils/worldMap";
+
+test("dense paving reuses at most one new texture per drag frame and repaints exact paths at rest", () => {
+  const cache = createPavingMotionCache();
+  const [chunk] = roadOverviewChunks(Array.from({ length: 28 }, (_, i) => [5, 40, i + 5, 7]));
+  const other = { ...chunk! };
+  const original = globalThis.document;
+  globalThis.document = {
+    createElement: () => ({ getContext: () => ({ translate() {} }) }),
+  } as unknown as Document;
+  let paints = 0;
+  const palette = {};
+  const draw = (area = chunk!, resolution = 1, factor = 1, overrides = palette) =>
+    cache.get(
+      area,
+      370 / resolution,
+      320 / resolution,
+      resolution,
+      factor,
+      overrides,
+      () => paints++,
+    );
+  try {
+    cache.beginFrame(true, false);
+    const first = draw();
+    expect(first).toBeDefined();
+    expect(draw(other)).toBeUndefined();
+    cache.beginFrame(true, false);
+    expect(draw()).toBe(first);
+    expect(draw(other)).toBeDefined();
+    cache.beginFrame(false, true);
+    expect(draw(chunk, 0.95)).toBe(first);
+    expect(draw(chunk, 1.2)).toBeUndefined(); // hex borders turn off
+    expect(draw(chunk, 0.5)).toBeUndefined();
+    cache.beginFrame(false, false);
+    expect(draw()).toBeUndefined();
+    expect(paints).toBe(2);
+    cache.beginFrame(true, false);
+    expect(draw(chunk, 1, 0.75)).not.toBe(first);
+    cache.beginFrame(true, false);
+    draw(chunk, 1, 0.75, { 7: "#ff0000" });
+    expect(paints).toBe(4);
+    cache.clear();
+    cache.beginFrame(false, true);
+    expect(draw()).toBeUndefined();
+  } finally {
+    if (original) globalThis.document = original;
+    else Reflect.deleteProperty(globalThis, "document");
+  }
+});
 
 test("paved runs use staggered small hexes without internal vertical edges", () => {
   const [x, z] = smallHexCenter(1, 3);

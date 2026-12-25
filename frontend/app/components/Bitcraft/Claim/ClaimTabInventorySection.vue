@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from "vue";
-import type { ExpendedRefrence } from "~/types/ExpendedRefrence";
+import type { ClaimInventoryItem } from "~/utils/claimPageData";
 import { rarityToTextClass, tierToBorderClass } from "~/utils";
 import InventoryImg from "~/components/Bitcraft/InventoryImg.vue";
 
@@ -10,21 +10,15 @@ const props = defineProps<{
   rarity: string | null;
   tierOptions: number[];
   rarityOptions: string[];
-  items: ExpendedRefrence[];
+  items: ClaimInventoryItem[];
   page: number;
   total: number;
   itemsPerPage: number;
   searchPlaceholder: string;
-  locationSection: string;
-  toolMode?: boolean;
   showTotalItems?: boolean;
   tierToColor: Record<number, string>;
   numberFormat: Intl.NumberFormat;
-  openItemLocationModal: (
-    inventory: ExpendedRefrence,
-    section: string,
-    source?: "inventory" | "tool",
-  ) => void;
+  openItemLocationModal: (inventory: ClaimInventoryItem) => void;
 }>();
 
 const emit = defineEmits<{
@@ -42,14 +36,6 @@ const pageModel = computed({ get: () => props.page, set: (v) => emit("update:pag
 const totalItems = computed(() =>
   props.items.reduce((accumulator, currentValue) => accumulator + currentValue.quantity, 0),
 );
-
-const openLocation = (inventory: ExpendedRefrence) => {
-  props.openItemLocationModal(
-    inventory,
-    props.locationSection,
-    props.toolMode ? "tool" : "inventory",
-  );
-};
 </script>
 
 <template>
@@ -83,9 +69,9 @@ const openLocation = (inventory: ExpendedRefrence) => {
         role="button"
         tabindex="0"
         :ui="{ header: 'p-3', body: 'hidden' }"
-        @click="openLocation(inventory)"
-        @keydown.enter="openLocation(inventory)"
-        @keydown.space.prevent="openLocation(inventory)"
+        @click="openItemLocationModal(inventory)"
+        @keydown.enter="openItemLocationModal(inventory)"
+        @keydown.space.prevent="openItemLocationModal(inventory)"
       >
         <template #header>
           <div class="inventory-card__header inventory-card__header--media">

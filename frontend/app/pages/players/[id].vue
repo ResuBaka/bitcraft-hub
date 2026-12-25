@@ -7,6 +7,7 @@ import type { HouseInventoriesResponse } from "~/types/HouseInventoriesResponse"
 import type { PlayerLocationUpdate } from "~/types/PlayerLocationUpdate";
 import type { InventorysResponse } from "~/types/InventorysResponse";
 import type { ItemsAndCargollResponse } from "~/types/ItemsAndCargollResponse";
+import { itemNames } from "~/utils/itemCatalog";
 import type { NpcDesc } from "~/types/NpcDesc";
 import type { PlayerLeaderboardResponse } from "~/types/PlayerLeaderboardResponse";
 import type { RankType } from "~/types/RankType";
@@ -398,10 +399,11 @@ const { data: trevelerTasksData, status: travelerTasksStatus } = useActiveFetchM
 );
 
 const showTravelerTasks = ref(false);
-const { data: itemsAndCargoAllData } = useActiveFetchMsPack<ItemsAndCargollResponse>(
+const { data: travelerItemNames } = useActiveFetchMsPack<ItemsAndCargollResponse, ReturnType<typeof itemNames>>(
   sectionKey("traveler-items"),
   () => travelerTasksActive() && showTravelerTasks.value,
   () => "/api/bitcraft/itemsAndCargo/all",
+  { transform: itemNames },
 );
 
 const { data: experienceData, status: experienceStatus } = useActiveFetchMsPack<PlayerLeaderboardResponse>(
@@ -900,11 +902,7 @@ const formatQuantity = (value: number | bigint | null | undefined) => {
                     class="rounded-md border border-gray-200 p-2 text-xs dark:border-gray-800"
                   >
                     <p class="font-semibold text-gray-900 dark:text-gray-100">
-                      {{
-                        entry.item.item_type === "Item"
-                          ? itemsAndCargoAllData?.item_desc?.[entry.item.item_id]?.name
-                          : itemsAndCargoAllData?.cargo_desc?.[entry.item.item_id]?.name
-                      }}
+                      {{ travelerItemNames?.[entry.item.item_type][entry.item.item_id] }}
                     </p>
                     <p class="text-gray-500 dark:text-gray-400">
                       Qty: {{ numberFormat.format(entry.item.quantity) }}

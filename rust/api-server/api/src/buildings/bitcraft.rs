@@ -223,7 +223,7 @@ pub(crate) fn start_worker_building_desc(
                         match msg {
                             SpacetimeUpdateMessages::Initial { data, .. } => {
                                 use crate::websocket::initial_sync::{flush_before_snapshot, reconcile_cached};
-                                let filter = |keys: &[i64]| sea_orm::Condition::all().add(::entity::building_desc::Column::Id.is_in(keys.iter().copied()));
+                                let filter = |keys: &[i64]| crate::websocket::initial_sync::bigint_keys_filter(::entity::building_desc::Column::Id, keys);
                                 if let Err(error) = flush_before_snapshot::<::entity::building_desc::Entity, _>(
                                     &global_app_state.conn, &on_conflict, &mut messages, &mut messages_delete, filter,
                                 ).await {

@@ -10,3 +10,10 @@
 .dark {
   --ui-primary: white;
 }
+
+@layer base {
+  body.with-grain,
+  .with-grain .grain-surface {
+    background-image: url("../grain.svg");
+  }
+}

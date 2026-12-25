@@ -93,6 +93,9 @@ mod m20261218_000002_duplicate_state_indexes;
 mod m20261218_000003_snapshot_indexes;
 mod m20261218_000004_xp_append_index;
 mod m20261218_000005_craft_activity_indexes;
+mod m20261223_000001_atlas_building;
+mod m20261224_000001_resource_autovacuum;
+mod m20261224_000002_xp_compression_after_one_day;
 
 pub struct Migrator;
 
@@ -193,6 +196,9 @@ impl MigratorTrait for Migrator {
             Box::new(m20261218_000003_snapshot_indexes::Migration),
             Box::new(m20261218_000004_xp_append_index::Migration),
             Box::new(m20261218_000005_craft_activity_indexes::Migration),
+            Box::new(m20261223_000001_atlas_building::Migration),
+            Box::new(m20261224_000001_resource_autovacuum::Migration),
+            Box::new(m20261224_000002_xp_compression_after_one_day::Migration),
         ]
     }
 }

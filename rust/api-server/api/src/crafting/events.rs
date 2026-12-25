@@ -275,6 +275,11 @@ pub(crate) fn start_worker(
                 .record(batch.len() as f64);
             persist(&state.conn, &batch).await;
             batch.clear();
+            // Reuse the large allocation while draining a backlog. Once
+            // caught up, keep room for small bursts, not all 16,000 rows.
+            if batch.capacity() > 2 * BATCH && rx.is_empty() {
+                batch.shrink_to(BATCH);
+            }
         }
     });
     tx

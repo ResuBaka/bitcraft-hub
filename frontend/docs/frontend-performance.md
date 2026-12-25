@@ -92,3 +92,27 @@ Checked leaderboard switching, item tags and reset, recipe inventory selection, 
 Repeated the claim buildings ↔ traveler tasks and player inventories ↔ skills round trips 25 times each during optimization. At the same return view, DOM node and event-listener counts stayed stable and backing storage stayed at 0.84 and 0.94 MiB respectively. After GC, heap grew from 11.32 to 12.66 MiB for claims and 12.79 to 14.69 MiB for players between the first and last round trips. Growth slowed after warm-up; this short run cannot establish long-term memory stability.
 
 No failed API requests, uncaught page exceptions, or hydration mismatch messages appeared in the final page-load measurements. The player inventory still requested a missing local `LostGift.jxl` sprite and used its fallback.
+
+## Follow-up — 2026-12-23
+
+Across nine equally weighted views, mean renderer task time fell from **239 to 209 ms** (12%) and mean retained JavaScript heap from **17.03 to 13.65 MiB** (20%). The largest changes came from the crafting and traveler tabs on a large claim.
+
+Each cell is the median of five fresh loads per version. The comparison alternated two isolated Nuxt production builds of the working tree, before and after this round of changes. Both used the same local API, sprite files, and Chromium viewport (1440 × 900). The sample used claim `504403158654886948`, item `17840106` and default settings with live updates off. This is a separate comparison from the December 13 run.
+
+| View | Task (ms) | Heap (MiB) | FCP (ms) | Decoded HTML (kB) |
+| --- | ---: | ---: | ---: | ---: |
+| Claim crafting | 239 → 139 | 22.83 → 9.07 | 540 → 212 | 11,811 → 1,180 |
+| Claim traveler tasks | 263 → 200 | 21.42 → 10.88 | 180 → 172 | 2,795 → 1,007 |
+| Claim members | 179 → 164 | 11.93 → 11.60 | 228 → 228 | 3,046 → 1,253 |
+| Claim building items | 166 → 150 | 10.39 → 10.05 | 208 → 192 | 2,869 → 1,084 |
+| Claim marketplace | 205 → 193 | 15.97 → 14.29 | 204 → 180 | 2,804 → 1,017 |
+| Item recipe | 330 → 311 | 21.37 → 19.71 | 52 → 48 | 30 → 30 |
+| Equipment reroll planner | 297 → 270 | 19.95 → 18.36 | 56 → 52 | 30 → 30 |
+| Marketplace | 219 → 209 | 14.12 → 14.05 | 60 → 60 | 45 → 45 |
+| Marketplace, search `a` | 252 → 247 | 15.30 → 14.80 | 60 → 60 | 47 → 47 |
+
+Task time covers renderer work through network idle. Heap was measured after forced garbage collection. Small timing differences can reflect run-to-run variation. HTML excludes subsequent API requests, including the recipe catalog. No failed requests, uncaught page exceptions or hydration mismatches appeared in the 90 measured loads.
+
+- Claim inventories now carry compact location tuples. Opening an item expands only its slots. The traveler table reuses player URLs across tasks.
+- Claim crafting initially requests active projects. Showing passive crafts fetches a fresh snapshot and subscribes to their live updates. On this claim, that added about 13,800 projects. In two separate trials with live updates enabled, heap reached 26–27 MiB while showing them and returned to about 11.5 MiB after hiding them. Player crafting still loads all projects.
+- Recipe and market views retain fewer catalog fields and avoid repeated grouping. The updated recipe graph matched all 6,455 original item entries, and all 1,890 equipment targets produced the same reroll decisions and estimates for both optimization priorities.

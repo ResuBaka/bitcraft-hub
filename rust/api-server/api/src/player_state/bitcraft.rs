@@ -12,14 +12,27 @@ use tokio::time::Instant;
 
 const PLAYER_DELETE_GRACE: Duration = Duration::from_secs(30);
 
+// A remove is tentative until the transfer window ends. Once producers
+// stop, waiting cannot reveal a destination. Leave unconfirmed rows in
+// PostgreSQL: the next complete snapshot compares the saved source region
+// and rechecks missing rows with a full grace period.
+fn report_deferred_deletes(worker: &'static str, pending: usize) {
+    if pending != 0 {
+        tracing::info!(
+            worker,
+            pending,
+            "Deferring unconfirmed transfers to the next snapshot"
+        );
+    }
+}
+
 struct PendingPlayerDelete {
     region: entity::shared::Region,
     deadline: Instant,
 }
 
 enum PlayerStateDbOperation {
-    SnapshotUpsert(Vec<::entity::player_state::Model>),
-    Upsert(Vec<::entity::player_state::ActiveModel>),
+    Upsert(Vec<::entity::player_state::Model>),
     DeleteForRegion {
         ids: Vec<i64>,
         region: entity::shared::Region,
@@ -41,8 +54,7 @@ pub(crate) struct PlayerStateWorker {
     batch_size: usize,
     time_limit: Duration,
     db_tx: Sender<PlayerStateDbOperation>,
-    messages: Vec<::entity::player_state::ActiveModel>,
-    ids: Vec<i64>,
+    messages: Vec<::entity::player_state::Model>,
     pending_deletes: HashMap<i64, PendingPlayerDelete>,
 }
 
@@ -60,12 +72,11 @@ impl PlayerStateWorker {
             time_limit,
             db_tx,
             messages: Vec::new(),
-            ids: Vec::new(),
             pending_deletes: HashMap::new(),
         }
     }
 
-    async fn queue_upserts(&self, messages: Vec<::entity::player_state::ActiveModel>) {
+    async fn queue_upserts(&self, messages: Vec<::entity::player_state::Model>) {
         if messages.is_empty() {
             return;
         }
@@ -138,7 +149,6 @@ impl PlayerStateWorker {
     ) {
         // Older live writes must precede this newer snapshot in the DB queue.
         self.flush_messages().await;
-        self.ids.clear();
         let mut local_messages = Vec::with_capacity(self.batch_size + 10);
         let mut currently_known_player_state = ::entity::player_state::Entity::find()
             .filter(::entity::player_state::Column::Region.eq(database_name))
@@ -208,12 +218,13 @@ impl PlayerStateWorker {
                 }
             }
             if local_messages.len() >= self.batch_size {
-                self.queue_snapshot_upserts(std::mem::take(&mut local_messages)).await;
+                self.queue_upserts(std::mem::take(&mut local_messages))
+                    .await;
             }
         }
 
         if !local_messages.is_empty() {
-            self.queue_snapshot_upserts(local_messages).await;
+            self.queue_upserts(local_messages).await;
         }
 
         metrics::gauge!(
@@ -264,28 +275,23 @@ impl PlayerStateWorker {
         )
         .increment(1);
 
-        if self.ids.contains(&model.entity_id)
-            && let Some(index) =
-                self.messages
-                    .iter()
-                    .position(|value: &::entity::player_state::ActiveModel| {
-                        value.entity_id.as_ref() == &model.entity_id
-                    })
-        {
-            if model.sign_in_timestamp == 0 {
-                model.sign_in_timestamp = self.messages[index].sign_in_timestamp.clone().unwrap();
-            }
-            self.messages.remove(index);
-        }
-
+        self.supersede_pending(&mut model);
         self.cache_player_and_publish_presence(&model, false);
-        self.ids.push(model.entity_id);
-        self.messages.push(model.into_active_model());
+        self.messages.push(model);
     }
 
-    async fn queue_snapshot_upserts(&self, rows: Vec<::entity::player_state::Model>) {
-        if let Err(error) = self.db_tx.send(PlayerStateDbOperation::SnapshotUpsert(rows)).await {
-            tracing::error!(%error, "Could not queue PlayerState snapshot upserts");
+    // Keep only the last row per ID in arrival order. Repeated updates used
+    // to grow a parallel ID vector even when the batch held just one row.
+    fn supersede_pending(&mut self, model: &mut entity::player_state::Model) {
+        if let Some(index) = self
+            .messages
+            .iter()
+            .position(|row| row.entity_id == model.entity_id)
+        {
+            let previous = self.messages.remove(index);
+            if model.sign_in_timestamp == 0 {
+                model.sign_in_timestamp = previous.sign_in_timestamp;
+            }
         }
     }
 
@@ -358,25 +364,12 @@ impl PlayerStateWorker {
             .decrement(1);
         }
 
-        if self.ids.contains(&model.entity_id)
-            && let Some(index) = self
-                .messages
-                .iter()
-                .position(|value| value.entity_id.as_ref() == &model.entity_id)
-        {
-            if model.sign_in_timestamp == 0 {
-                model.sign_in_timestamp = self.messages[index].sign_in_timestamp.clone().unwrap();
-            }
-            self.messages.remove(index);
-        }
-
+        self.supersede_pending(&mut model);
         self.pending_deletes.remove(&model.entity_id);
 
         if model.sign_in_timestamp == 0 {
             model.sign_in_timestamp = old.sign_in_timestamp;
         }
-
-        self.ids.push(model.entity_id);
 
         self.cache_player_and_publish_presence(&model, old.signed_in);
         // Keep the old feed for older clients without cloning a full state
@@ -385,7 +378,7 @@ impl PlayerStateWorker {
             BroadcastTopics::new([("player_state".into(), Some(model.entity_id))]),
             || OutboundWebSocketMessages::PlayerState(model.clone()),
         );
-        self.messages.push(model.into_active_model());
+        self.messages.push(model);
     }
 
     fn cache_player_and_publish_presence(
@@ -489,7 +482,6 @@ impl PlayerStateWorker {
     async fn run(mut self) {
         let receive_metrics = crate::websocket::WorkerReceiveMetrics::new("player_state");
         let mut timer = BatchTimer::new(self.time_limit);
-        let mut input_closed = false;
         tracing::info!(worker = "player_state", "Worker started");
         loop {
             let delete_deadline = self
@@ -498,22 +490,21 @@ impl PlayerStateWorker {
                 .map(|delete| delete.deadline)
                 .min();
             tokio::select! {
-                msg = self.rx.recv(), if !input_closed => {
-                    if let Some(msg) = msg {
-                        timer.start();
-                        receive_metrics.record(1);
-                        self.process_message(msg).await;
-                        if !self.should_flush() { continue; }
-                    } else {
-                        input_closed = true;
-                    }
+                msg = self.rx.recv() => {
+                    let Some(msg) = msg else {
+                        self.flush().await;
+                        report_deferred_deletes(self.worker_name(), self.pending_deletes.len());
+                        break;
+                    };
+                    timer.start();
+                    receive_metrics.record(1);
+                    self.process_message(msg).await;
+                    if !self.should_flush() { continue; }
                     self.flush_messages().await;
-                    self.ids.clear();
                     timer = BatchTimer::new(self.time_limit);
                 }
                 _ = timer.elapsed() => {
                     self.flush_messages().await;
-                    self.ids.clear();
                     timer = BatchTimer::new(self.time_limit);
                 }
                 _ = async {
@@ -524,13 +515,8 @@ impl PlayerStateWorker {
                 } => {
                     // Serialize preceding upserts before any confirmed deletion.
                     self.flush_messages().await;
-                    self.ids.clear();
                     self.flush_deletes().await;
                 }
-            }
-            // Drain on shutdown without shortening the transfer grace period.
-            if input_closed && self.is_idle() {
-                break;
             }
         }
     }
@@ -567,9 +553,7 @@ impl BatchedWorker for PlayerStateWorker {
         self.messages.is_empty() && self.pending_deletes.is_empty()
     }
 
-    fn reset_batch(&mut self) {
-        self.ids.clear();
-    }
+    fn reset_batch(&mut self) {}
 
     async fn handle_message(&mut self, msg: Self::Message) {
         self.process_message(msg).await;
@@ -581,30 +565,17 @@ impl BatchedWorker for PlayerStateWorker {
     }
 }
 
-async fn insert_multiple_player_state(
-    global_app_state: &AppState,
-    on_conflict: &sea_query::OnConflict,
-    messages: Vec<::entity::player_state::ActiveModel>,
-) {
-    let insert = ::entity::player_state::Entity::insert_many(messages)
-        .on_conflict(on_conflict.clone())
-        .exec(&global_app_state.conn)
-        .await;
-
-    if let Err(err) = insert {
-        tracing::error!("Error inserting PlayerState: {}", err)
-    }
-}
-
 async fn delete_multiple_player_state_for_region(
     global_app_state: &AppState,
     ids: Vec<i64>,
     region: entity::shared::Region,
 ) {
     for chunk_ids in ids.chunks(1000) {
-        let chunk_ids = chunk_ids.to_vec();
         if let Err(error) = ::entity::player_state::Entity::delete_many()
-            .filter(::entity::player_state::Column::EntityId.is_in(chunk_ids.clone()))
+            .filter(crate::websocket::initial_sync::bigint_keys_filter(
+                entity::player_state::Column::EntityId,
+                chunk_ids,
+            ))
             .filter(::entity::player_state::Column::Region.eq(region))
             .exec(&global_app_state.conn)
             .await
@@ -622,31 +593,18 @@ async fn delete_multiple_player_state_for_region(
 
 fn start_player_state_db_worker(global_app_state: AppState) -> Sender<PlayerStateDbOperation> {
     let (tx, mut rx) = channel(5);
-    let on_conflict = sea_query::OnConflict::column(::entity::player_state::Column::EntityId)
-        .update_columns([
-            ::entity::player_state::Column::TimePlayed,
-            ::entity::player_state::Column::SessionStartTimestamp,
-            ::entity::player_state::Column::TimeSignedIn,
-            ::entity::player_state::Column::SignInTimestamp,
-            ::entity::player_state::Column::SignedIn,
-            ::entity::player_state::Column::TeleportLocation,
-            ::entity::player_state::Column::TravelerTasksExpiration,
-            ::entity::player_state::Column::Region,
-        ])
-        .to_owned();
 
     global_app_state.shutdown.clone().spawn_worker(async move {
         while let Some(operation) = rx.recv().await {
             match operation {
-                PlayerStateDbOperation::SnapshotUpsert(mut rows) => {
+                PlayerStateDbOperation::Upsert(mut rows) => {
                     use crate::websocket::snapshot_write::{Writer, players};
                     if let Err(error) = Writer::<entity::player_state::Entity>::Fixed(players)
-                        .write(&global_app_state.conn, &mut rows).await {
-                        tracing::error!(%error, "Could not write PlayerState snapshot");
+                        .write(&global_app_state.conn, &mut rows)
+                        .await
+                    {
+                        tracing::error!(%error, "Could not write PlayerState");
                     }
-                }
-                PlayerStateDbOperation::Upsert(messages) => {
-                    insert_multiple_player_state(&global_app_state, &on_conflict, messages).await;
                 }
                 PlayerStateDbOperation::DeleteForRegion { ids, region } => {
                     delete_multiple_player_state_for_region(&global_app_state, ids, region).await;
@@ -901,7 +859,6 @@ impl PlayerUsernameStateWorker {
     async fn run(mut self) {
         let receive_metrics = crate::websocket::WorkerReceiveMetrics::new("player_username_state");
         let mut timer = BatchTimer::new(self.time_limit);
-        let mut input_closed = false;
         tracing::info!(worker = "player_username_state", "Worker started");
         loop {
             let delete_deadline = self
@@ -910,15 +867,16 @@ impl PlayerUsernameStateWorker {
                 .map(|delete| delete.deadline)
                 .min();
             tokio::select! {
-                msg = self.rx.recv(), if !input_closed => {
-                    if let Some(msg) = msg {
-                        timer.start();
-                        receive_metrics.record(1);
-                        self.process_message(msg).await;
-                        if !self.should_flush() { continue; }
-                    } else {
-                        input_closed = true;
-                    }
+                msg = self.rx.recv() => {
+                    let Some(msg) = msg else {
+                        self.flush().await;
+                        report_deferred_deletes(self.worker_name(), self.pending_deletes.len());
+                        break;
+                    };
+                    timer.start();
+                    receive_metrics.record(1);
+                    self.process_message(msg).await;
+                    if !self.should_flush() { continue; }
                     self.flush_messages().await;
                     timer = BatchTimer::new(self.time_limit);
                 }
@@ -935,9 +893,6 @@ impl PlayerUsernameStateWorker {
                     self.flush_messages().await;
                     self.flush_deletes().await;
                 }
-            }
-            if input_closed && self.is_idle() {
-                break;
             }
         }
     }
@@ -1229,35 +1184,26 @@ mod username_tests {
     }
 
     #[tokio::test]
-    async fn username_runner_preserves_delete_grace_while_draining_shutdown() {
+    async fn username_shutdown_flushes_upserts_and_defers_unconfirmed_transfers() {
         let (worker, mut operations) =
             worker(MockDatabase::new(DbBackend::Postgres).into_connection());
+        worker
+            .tx()
+            .send(SpacetimeUpdateMessages::Insert {
+                event: None,
+                new: username(1, "source"),
+                database_name: 1,
+            })
+            .unwrap();
         worker.tx().send(remove(1, 1)).unwrap();
         let shutdown = worker.global_app_state.shutdown.clone();
-        let before = Instant::now();
         worker.start(&shutdown);
-        let task = tokio::spawn(async move {
-            shutdown.drain().await;
-        });
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), operations.recv())
-                .await
-                .is_err()
-        );
-        let operation = tokio::time::timeout(
-            PLAYER_DELETE_GRACE + Duration::from_secs(2),
-            operations.recv(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert!(before.elapsed() >= PLAYER_DELETE_GRACE);
-        assert!(matches!(operation,
-            PlayerUsernameStateDbOperation::DeleteForRegion { ids, region: 1 } if ids == [1]));
-        tokio::time::timeout(Duration::from_secs(1), task)
+        tokio::time::timeout(Duration::from_secs(1), shutdown.drain())
             .await
-            .unwrap()
             .unwrap();
+        assert!(matches!(operations.recv().await,
+            Some(PlayerUsernameStateDbOperation::Upsert(rows)) if rows.len() == 1));
+        assert!(operations.recv().await.is_none());
     }
 
     #[tokio::test]
@@ -1272,7 +1218,7 @@ mod username_tests {
         delete_multiple_player_username_state_for_region(&worker.global_app_state, vec![1], 2)
             .await;
         assert_eq!(
-            worker.global_app_state.conn.into_transaction_log(),
+            worker.global_app_state.conn.clone().into_transaction_log(),
             [Transaction::from_sql_and_values(
                 DbBackend::Postgres,
                 "DELETE FROM \"player_username_state\" WHERE \"player_username_state\".\"entity_id\" IN ($1) AND \"player_username_state\".\"region\" = $2",
@@ -1340,7 +1286,6 @@ mod tests {
                 batch_size: 1,
                 time_limit: Duration::from_millis(10),
                 messages: Vec::new(),
-                ids: Vec::new(),
                 pending_deletes: HashMap::new(),
             },
             db_rx,
@@ -1434,7 +1379,7 @@ mod tests {
             assert!(worker.pending_deletes.is_empty());
             worker.flush().await;
             assert!(matches!(operations.try_recv().unwrap(),
-                PlayerStateDbOperation::Upsert(rows) if rows.len() == 1 && *rows[0].region.as_ref() == 2));
+                PlayerStateDbOperation::Upsert(rows) if rows.len() == 1 && rows[0].region == 2));
             assert!(operations.try_recv().is_err());
         }
     }
@@ -1447,7 +1392,7 @@ mod tests {
         assert!(worker.pending_deletes.is_empty());
         worker.flush().await;
         assert!(matches!(operations.try_recv().unwrap(),
-            PlayerStateDbOperation::Upsert(rows) if rows.len() == 1 && *rows[0].region.as_ref() == 2));
+            PlayerStateDbOperation::Upsert(rows) if rows.len() == 1 && rows[0].region == 2));
         assert!(operations.try_recv().is_err());
         assert_eq!(
             worker.global_app_state.player_state.get(&1).unwrap().region,
@@ -1461,6 +1406,30 @@ mod tests {
         worker.handle_remove(player(1), 1).await;
         worker.handle_insert(player(1), 1).await;
         assert!(worker.pending_deletes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn repeated_player_updates_keep_last_order_and_previous_sign_in_time() {
+        let (mut worker, mut operations) = worker(empty_db());
+        let mut first = player(1);
+        first.sign_in_timestamp = 77;
+        worker.handle_insert(first, 1).await;
+        worker.handle_insert(player(2), 1).await;
+        for time in 10..110 {
+            let mut next = player(1);
+            next.sign_in_timestamp = 0;
+            next.time_played = time;
+            worker.handle_update(next, 2, player(1)).await;
+        }
+        worker.flush().await;
+        let PlayerStateDbOperation::Upsert(rows) = operations.try_recv().unwrap() else {
+            panic!("expected player upsert");
+        };
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].entity_id, rows[1].entity_id), (2, 1));
+        assert_eq!(rows[1].sign_in_timestamp, 77);
+        assert_eq!(rows[1].time_played, 109);
+        assert_eq!(rows[1].region, 2);
     }
 
     #[tokio::test]
@@ -1479,7 +1448,7 @@ mod tests {
         worker.flush().await;
         assert!(matches!(
             operations.try_recv().unwrap(),
-            PlayerStateDbOperation::SnapshotUpsert(_)
+            PlayerStateDbOperation::Upsert(_)
         ));
         assert!(operations.try_recv().is_err());
         expire_deletes(&mut worker);
@@ -1489,8 +1458,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn runner_drains_closed_input_without_shortening_delete_grace() {
-        let (worker, mut operations) = worker(empty_db());
+    async fn shutdown_confirms_due_deletes_but_defers_in_flight_transfers() {
+        let (mut worker, mut operations) = worker(empty_db());
+        worker.handle_remove(player(2), 1).await;
+        expire_deletes(&mut worker);
         let tx = worker.tx();
         tx.send(SpacetimeUpdateMessages::Remove {
             event: None,
@@ -1499,30 +1470,13 @@ mod tests {
         })
         .unwrap();
         let shutdown = worker.global_app_state.shutdown.clone();
-        let before = Instant::now();
         worker.start(&shutdown);
-        let task = tokio::spawn(async move {
-            shutdown.drain().await;
-        });
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), operations.recv())
-                .await
-                .is_err()
-        );
-        let operation = tokio::time::timeout(
-            PLAYER_DELETE_GRACE + Duration::from_secs(2),
-            operations.recv(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert!(before.elapsed() >= PLAYER_DELETE_GRACE);
-        assert!(matches!(operation,
-            PlayerStateDbOperation::DeleteForRegion { ids, region: 1 } if ids == [1]));
-        tokio::time::timeout(Duration::from_secs(1), task)
+        tokio::time::timeout(Duration::from_secs(1), shutdown.drain())
             .await
-            .unwrap()
             .unwrap();
+        assert!(matches!(operations.recv().await,
+            Some(PlayerStateDbOperation::DeleteForRegion { ids, region: 1 }) if ids == [2]));
+        assert!(operations.recv().await.is_none());
     }
 
     #[tokio::test]
@@ -1536,11 +1490,11 @@ mod tests {
         let (worker, _) = worker(db);
         delete_multiple_player_state_for_region(&worker.global_app_state, vec![1], 2).await;
         assert_eq!(
-            worker.global_app_state.conn.into_transaction_log(),
+            worker.global_app_state.conn.clone().into_transaction_log(),
             [Transaction::from_sql_and_values(
                 DbBackend::Postgres,
-                "DELETE FROM \"player_state\" WHERE \"player_state\".\"entity_id\" IN ($1) AND \"player_state\".\"region\" = $2",
-                [1i64.into(), 2i16.into()],
+                "DELETE FROM \"player_state\" WHERE (\"player_state\".\"entity_id\" = ANY($1::bigint[])) AND \"player_state\".\"region\" = $2",
+                [vec![1i64].into(), 2i16.into()],
             )]
         );
     }

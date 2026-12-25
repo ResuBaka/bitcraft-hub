@@ -1016,11 +1016,11 @@ mod bookkeeping_tests {
         drop(board);
         worker.join().unwrap();
         let data = inner.read();
-        assert_eq!(data.sorted_players.len(), expected.len());
+        assert_eq!(data.order.len(), expected.len());
         for (rank, &(_, id)) in expected.keys().rev().enumerate() {
             let index = players.get(id).unwrap();
-            assert_eq!(data.sorted_players[rank], index);
-            assert_eq!(data.ranks[index as usize], (rank + 1) as u32);
+            assert_eq!(data.order.at(rank), index);
+            assert_eq!(data.order.position(index), Some(rank));
         }
         assert_eq!(data.bucket_counts.values().sum::<usize>(), 9);
     }
@@ -1120,7 +1120,7 @@ impl RankingSystem {
         let board = |name: &str| {
             Leaderboard::with_worker_and_buckets(
                 Arc::clone(&players),
-                ScoreWidth::Wide,
+                ScoreWidth::Compact,
                 &worker,
                 Self::bucket_layout(&bucket_config, name),
             )
@@ -1159,12 +1159,7 @@ impl RankingSystem {
     }
 
     pub(crate) fn replace_staff(&self, ids: HashSet<i64>) {
-        let mut staff = self.players.staff.write();
-        let changed = staff.pending || staff.player_ids != ids;
-        staff.pending = false;
-        staff.player_ids = ids;
-        drop(staff);
-        if changed {
+        if self.players.replace_staff(ids) {
             self.worker.notify_publication();
         }
     }
@@ -1305,7 +1300,7 @@ impl RankingSystem {
         let create = || {
             Arc::new(Leaderboard::with_worker_and_buckets(
                 Arc::clone(&self.players),
-                ScoreWidth::Skill,
+                ScoreWidth::Compact,
                 &self.worker,
                 Self::bucket_layout(&self.bucket_config, &format!("skill_{skill_id}")),
             ))

@@ -30,7 +30,6 @@ type MarketTreeItemNode = NuxtTreeItem & {
   option: ItemOption;
   total: number;
   rarityCount: number;
-  onSelect?: (event: Event) => void;
 };
 type MarketTreeNode = MarketTreeGroupNode | MarketTreeItemNode;
 
@@ -75,11 +74,14 @@ if (import.meta.client) {
 }
 
 const { data: itemOptions, error: itemsError } =
-  await useLazyFetchMsPack<MarketItemCargoDescResponse>(
-    () => {
-      return `/market/item_cargo_desc`;
+  await useLazyFetchMsPack<MarketItemCargoDescResponse, ReturnType<typeof marketCatalog>>(
+    "/market/item_cargo_desc",
+    {
+      key: "market:catalog",
+      deep: false,
+      server: false,
+      transform: ({ items_grouped }) => marketCatalog(items_grouped),
     },
-    { key: "market:catalog", deep: false, server: false, pick: ["items_grouped"] },
   );
 
 const { data: marketStatsData, pending: marketStatsPending } =
@@ -112,7 +114,7 @@ const selectedOrdersPending = computed(
 const showPending = useDelayedPending(selectedOrdersPending, 150);
 
 const marketOrders = shallowRef<MarketOrdersResponse>(createEmptyMarketOrders());
-const catalog = computed(() => marketCatalog(itemOptions.value?.items_grouped ?? {}));
+const catalog = computed(() => itemOptions.value ?? marketCatalog({}));
 const itemOptionByKey = computed(() => catalog.value.options);
 const openGroupTags = ref<string[]>([]);
 
@@ -134,21 +136,28 @@ const treeItems = computed(() => {
   const starredItems: MarketTreeItemNode[] = [];
   const grouped: MarketTreeGroupNode[] = [];
   const term = search.value.trim().toLowerCase();
-  const counts = marketStatsData.value?.order_counts;
   const favorites = favoriteKeys.value;
+  const starred = starredTreeKeys.value;
   const hasBuyFilter = filterHasBuyOrders.value;
   const hasSellFilter = filterHasSellOrders.value;
 
-  // Closed groups only show a count. Avoid building thousands of item nodes
-  // and handlers until the user expands a group or narrows the catalog.
-  const unfiltered = !term && !hasBuyFilter && !hasSellFilter && !favorites.size;
+  // Closed groups only need a count, even when other items are starred.
+  const unfiltered = !term && !hasBuyFilter && !hasSellFilter;
   const open = new Set(openGroupTags.value);
+  const counts = unfiltered && !open.size && !starred.size ? undefined : marketStatsData.value?.order_counts;
   for (const group of catalog.value.groups) {
     const filteredItems: MarketTreeItemNode[] = [];
-    const matchesGroup = group.tag.toLowerCase().includes(term);
-
-    const collapsed = unfiltered && !open.has(`group:${group.tag}`);
-    for (const family of collapsed ? [] : group.families) {
+    const key = `group:${group.tag}`;
+    const expanded = !!term || open.has(key);
+    const matchesGroup = !term || group.tag.toLowerCase().includes(term);
+    const countOnly = unfiltered && !expanded && !starred.size;
+    let count = countOnly ? group.families.length : 0;
+    for (const family of countOnly ? [] : group.families) {
+      const favorite = starred.has(family.key);
+      if (unfiltered && !expanded && !favorite) {
+        count++;
+        continue;
+      }
       const match = marketMatch(
         family,
         matchesGroup ? "" : term,
@@ -158,20 +167,19 @@ const treeItems = computed(() => {
         favorites,
       );
       if (!match) continue;
+      if (!favorite) {
+        count++;
+        if (!expanded) continue;
+      }
 
       const itemNode: MarketTreeItemNode = {
         kind: "item",
         key: family.key,
         label: match.option.name,
         ...match,
-        onSelect: (event: Event) => {
-          event.preventDefault();
-          const selected = selectedFamilies.value.has(family.key);
-          setRarities(family, selected ? [] : [match.option.key]);
-        },
       };
 
-      if (isStarred(family.key)) {
+      if (favorite) {
         starredItems.push(itemNode);
         continue;
       }
@@ -179,19 +187,17 @@ const treeItems = computed(() => {
       filteredItems.push(itemNode);
     }
 
-    const count = collapsed ? group.families.length : filteredItems.length;
     if (count) {
       const groupNode: MarketTreeGroupNode = {
         kind: "group",
-        key: `group:${group.tag}`,
+        key,
         label: group.tag === "?" ? "Uncategorized" : group.tag,
         count,
         tag: group.tag,
         children: filteredItems,
-        onSelect: (event: Event) => event.preventDefault(),
       };
 
-      if (isStarred(groupNode.key)) {
+      if (starred.has(groupNode.key)) {
         starredGroups.push(groupNode);
         continue;
       }
@@ -214,7 +220,6 @@ const treeItems = computed(() => {
       count: starredItems.length,
       tag: "Star",
       children: starredItems,
-      onSelect: (event: Event) => event.preventDefault(),
     });
   }
 
@@ -310,6 +315,13 @@ function setRarities(family: MarketFamily, keys: string[]) {
   const next = current.filter((key) => treeKey(key) !== family.key);
   next.splice(index < 0 ? next.length : index, 0, ...keys);
   selectedItemKeys.value = next;
+}
+
+function handleTreeSelection(event: Event, item: MarketTreeNode) {
+  event.preventDefault();
+  if (item.kind !== "item") return;
+  const family = catalog.value.familyByKey.get(item.key);
+  if (family) setRarities(family, selectedFamilies.value.has(item.key) ? [] : [item.option.key]);
 }
 
 watch(
@@ -680,11 +692,13 @@ useSeoMeta({
             :items="treeItems as MarketTreeNode[]"
             :model-value="selectedTreeItems"
             :expanded="expandedTreeKeys"
+            :default-expanded="[]"
             :get-key="(item) => item.key"
             multiple
             color="neutral"
             selection-behavior="toggle"
             :virtualize="{ estimateSize: 46, overscan: 12 }"
+            @select="handleTreeSelection"
             @update:expanded="handleTreeExpanded"
           >
             <template #item="{ item, selected, expanded }">

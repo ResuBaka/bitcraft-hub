@@ -24,7 +24,7 @@ enum Source<T> {
 }
 
 struct Admission {
-    _permit: Arc<OwnedSemaphorePermit>,
+    _permit: Option<Arc<OwnedSemaphorePermit>>,
     worker: &'static str,
     queued_at: Instant,
     started: Option<Instant>,
@@ -42,6 +42,20 @@ impl Drop for Admission {
 impl<T> InitialBatches<T> {
     fn chunks(rx: UnboundedReceiver<Part<T>>, worker: &'static str) -> Self {
         Self(Box::new(Source::Chunks(Chunks { rx, worker })))
+    }
+
+    /// Record queue and processing time even when the regional slot is
+    /// released at SDK readiness instead of being held by the worker.
+    pub(super) fn admitted(
+        worker: &'static str,
+        permit: Option<Arc<OwnedSemaphorePermit>>,
+    ) -> Self {
+        Self(Box::new(Source::Admitted(Admission {
+            _permit: permit,
+            worker,
+            queued_at: Instant::now(),
+            started: None,
+        })))
     }
 
     /// Keep the returned guard through the worker's final writes and notification.
@@ -109,19 +123,13 @@ pub(super) fn send_admitted<T>(
     database_name: entity::shared::Region,
     permit: Arc<OwnedSemaphorePermit>,
 ) {
-    let admission = Admission {
-        _permit: permit,
-        worker,
-        queued_at: Instant::now(),
-        started: None,
-    };
     send_worker_message(
         worker,
         tx,
         SpacetimeUpdateMessages::Initial {
             data,
             database_name,
-            batches: Some(InitialBatches(Box::new(Source::Admitted(admission)))),
+            batches: Some(InitialBatches::admitted(worker, Some(permit))),
         },
     );
 }
@@ -229,7 +237,13 @@ mod tests {
         };
         send();
         assert_eq!(gate.available_permits(), 0);
-        // Sealing wakes the batching worker, even with a long flush delay.
+        // Even a lone snapshot must release its slot without waiting for
+        // the live batch timer, more messages, or the shutdown drain.
+        let next = tokio::time::timeout(Duration::from_secs(2), gate.clone().acquire_owned())
+            .await
+            .unwrap()
+            .unwrap();
+        drop(next);
         tokio::time::timeout(Duration::from_secs(2), state.shutdown.drain())
             .await
             .unwrap();

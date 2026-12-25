@@ -255,11 +255,11 @@ mod tests {
         let recipes = fetch(&router, RECIPES, json, None).await;
         state.item_list_desc.insert(
             4,
-            entity::item_list_desc::Model {
+            Arc::new(entity::item_list_desc::Model {
                 id: 4,
                 name: "test".into(),
                 possibilities: vec![],
-            },
+            }),
         );
         state.catalog.responses.invalidate_recipes();
         assert_ne!(recipes.1, fetch(&router, RECIPES, json, None).await.1);

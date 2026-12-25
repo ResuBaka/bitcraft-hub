@@ -1,13 +1,11 @@
-import type { CargoDesc } from "../types/CargoDesc";
-import type { ItemDesc } from "../types/ItemDesc";
 import type { ItemType } from "../types/ItemType";
-import type { CraftingPlanNode } from "./craftingPlan";
+import type { CraftingPlanNode, RecipeDescription } from "./craftingPlan";
 
 export type CraftingTreeItem = {
   path: string;
   label: string;
   node: CraftingPlanNode;
-  description: ItemDesc | CargoDesc | undefined;
+  description: RecipeDescription | undefined;
   children?: CraftingTreeItem[];
 };
 export type CraftingTreeView = {
@@ -21,7 +19,7 @@ export type CraftingTreeView = {
 // referenced, never cloned; no graph alternatives or past plans are retained.
 export function createCraftingTreeView(
   root: CraftingPlanNode,
-  describe: (type: ItemType, id: number) => ItemDesc | CargoDesc | undefined,
+  describe: (type: ItemType, id: number) => RecipeDescription | undefined,
 ): CraftingTreeView {
   const byPath = new Map<string, CraftingTreeItem>();
   const parents = new Map<string, string>();

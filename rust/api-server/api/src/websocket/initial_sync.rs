@@ -8,35 +8,48 @@ use sea_orm::{
     ColumnTrait, Condition, DatabaseConnection, DbErr, EntityTrait, IntoActiveModel, Iterable,
     PrimaryKeyToColumn, QueryFilter, QuerySelect, TryGetableMany,
 };
-use std::hash::Hash;
+use std::{borrow::Borrow, hash::Hash};
 
 /// PostgreSQL array membership keeps the parameter count and SQL shape fixed.
 pub(crate) fn bigint_keys_filter<C: ColumnTrait>(column: C, keys: &[i64]) -> Condition {
+    array_filter(column, "$1 = ANY($2::bigint[])", keys.to_vec().into())
+}
+
+pub(crate) fn integer_keys_filter<C: ColumnTrait>(column: C, keys: &[i32]) -> Condition {
+    array_filter(column, "$1 = ANY($2::integer[])", keys.to_vec().into())
+}
+
+fn array_filter(
+    column: impl ColumnTrait,
+    predicate: &'static str,
+    keys: sea_orm::Value,
+) -> Condition {
     Condition::all().add(migration::sea_query::Expr::cust_with_exprs(
-        "$1 = ANY($2::bigint[])",
+        predicate,
         [
             migration::sea_query::Expr::col(column.as_column_ref()),
-            migration::sea_query::Expr::val(sea_orm::Value::from(keys.to_vec())),
+            migration::sea_query::Expr::val(keys),
         ],
     ))
 }
 
 /// Cache state is independent of database state: even a database-unchanged row
 /// may be missing/stale in the cache. Clone only when the cache needs a new value.
+/// For shared descriptions, compare through the Arc before allocating a new one.
 pub(crate) fn update_cache_if_changed<K: Eq + Hash, M: Clone + PartialEq>(
-    cache: &dashmap::DashMap<K, M>,
+    cache: &dashmap::DashMap<K, impl Borrow<M> + From<M>>,
     key: K,
     model: &M,
 ) {
     use dashmap::mapref::entry::Entry;
     match cache.entry(key) {
         Entry::Occupied(mut entry) => {
-            if entry.get() != model {
-                entry.insert(model.clone());
+            if entry.get().borrow() != model {
+                entry.insert(model.clone().into());
             }
         }
         Entry::Vacant(entry) => {
-            entry.insert(model.clone());
+            entry.insert(model.clone().into());
         }
     }
 }
@@ -86,7 +99,7 @@ pub(crate) async fn reconcile_cached<E, K>(
     incoming: impl Iterator<Item = E::Model> + Send,
     key: impl Fn(&E::Model) -> K + Send + Sync,
     filter: impl Fn(&[K]) -> Condition + Send + Sync,
-    cache: &dashmap::DashMap<K, E::Model>,
+    cache: &dashmap::DashMap<K, impl Borrow<E::Model> + From<E::Model> + Send + Sync>,
     scope: Condition,
     in_scope: impl Fn(&E::Model) -> bool + Send,
 ) -> Result<(), DbErr>
@@ -111,7 +124,7 @@ where
         },
     )
     .await?;
-    cache.retain(|id, row| !in_scope(row) || seen.contains(id));
+    cache.retain(|id, row| !in_scope((*row).borrow()) || seen.contains(id));
     Ok(())
 }
 
@@ -248,13 +261,12 @@ where
         // Any stream/decode error returns before incoming is polled or deleted.
     }
 
-    // Scratch capacity belongs to this snapshot, not to the worker. Draining
-    // moves owned rows into comparisons/writes without reallocating each batch.
+    // Keep only the incoming models. Saved rows may themselves contain large
+    // JSON trees; compare each while streaming and drop it before the next.
     let batch_size = batch_size.max(1);
     let mut batch = Vec::new();
     let mut existing_keys = Vec::new();
-    let mut existing = HashMap::new();
-    let mut changes = Vec::new();
+    let mut comparisons = HashMap::new();
     loop {
         while batch.len() < batch_size {
             let Some(model) = incoming.try_next().await? else {
@@ -266,30 +278,38 @@ where
             break;
         }
         existing_keys.clear();
-        existing_keys.extend(batch.iter().map(&key).filter(|key| remaining.contains(key)));
+        comparisons.clear();
+        for (index, model) in batch.iter().enumerate() {
+            let id = key(model);
+            if remaining.contains(&id) {
+                // Only the first occurrence can consume the stored row.
+                comparisons.entry(id.clone()).or_insert((index, false));
+                existing_keys.push(id);
+            }
+        }
         if !existing_keys.is_empty() {
             let query = E::find()
                 .filter(scope.clone())
                 .filter(filter(&existing_keys));
             let mut rows = query.stream(conn).await?;
             while let Some(model) = rows.try_next().await? {
-                existing.insert(key(&model), model);
+                if let Some((index, unchanged)) = comparisons.get_mut(&key(&model)) {
+                    *unchanged = batch[*index] == model;
+                }
             }
             // Return the stream's connection before any write. A partial read
             // or decode error exits without observing this batch or deleting.
         }
-        for model in batch.drain(..) {
-            let model_key = key(&model);
-            remaining.remove(&model_key);
-            let changed = existing.remove(&model_key).as_ref() != Some(&model);
-            observe(&model, changed);
-            if changed {
-                changes.push(model);
-            }
-        }
-        // Avoid holding full existing rows while awaiting a database write.
-        existing.clear();
-        writer.write(conn, &mut changes).await?;
+        // Defer all observations until the whole query succeeds. Reuse the
+        // incoming allocation for the ordered subset that needs a write.
+        batch.retain(|model| {
+            let id = key(model);
+            remaining.remove(&id);
+            let changed = !matches!(comparisons.remove(&id), Some((_, true)));
+            observe(model, changed);
+            changed
+        });
+        writer.write_snapshot(conn, &mut batch, &key).await?;
     }
 
     let mut remaining = remaining.into_iter();
@@ -361,6 +381,21 @@ mod tests {
     }
 
     #[test]
+    fn integer_key_filter_preserves_signed_ids_in_one_array() {
+        use entity::item_desc::{Column, Entity};
+        let query = |ids: &[i32]| {
+            Entity::find()
+                .filter(integer_keys_filter(Column::Id, ids))
+                .build(DbBackend::Postgres)
+        };
+        let ids = vec![i32::MIN, 0, i32::MAX];
+        let many = query(&ids);
+        assert_eq!(many.sql, query(&[]).sql);
+        assert!(many.sql.contains("ANY($1::integer[])"));
+        assert_eq!(many.values.unwrap().0, [sea_orm::Value::from(ids)]);
+    }
+
+    #[test]
     fn unchanged_cache_entries_are_not_cloned_or_replaced() {
         use std::sync::{
             Arc,
@@ -385,7 +420,7 @@ mod tests {
             }
         }
         let clones = Arc::new(AtomicUsize::new(0));
-        let cache = dashmap::DashMap::new();
+        let cache = dashmap::DashMap::<_, Counted>::new();
         let mut model = Counted {
             value: "original".into(),
             clones: Arc::clone(&clones),
@@ -417,10 +452,59 @@ mod tests {
             .to_owned()
     }
 
+    #[tokio::test]
+    #[ignore = "requires FIXED_SHAPE_TEST_DATABASE_URL; uses a temporary table"]
+    async fn description_write_parts_commit_together_and_reject_duplicate_keys()
+    -> anyhow::Result<()> {
+        use entity::item_list_desc::Entity as E;
+        use sea_orm::{ConnectOptions, ConnectionTrait, Database, QueryOrder};
+
+        let mut opts = ConnectOptions::new(std::env::var("FIXED_SHAPE_TEST_DATABASE_URL")?);
+        opts.max_connections(1).set_schema_search_path("pg_temp");
+        let db = Database::connect(opts).await?;
+        db.execute_unprepared(
+            "CREATE TEMP TABLE item_list_desc (
+               id int PRIMARY KEY, name text NOT NULL CHECK (name <> 'invalid'), possibilities jsonb NOT NULL
+             );
+             INSERT INTO item_list_desc VALUES (0, 'old', '[]'), (9999, 'stale', '[]')",
+        )
+        .await?;
+        let read = || {
+            E::find()
+                .order_by_asc(entity::item_list_desc::Column::Id)
+                .all(&db)
+        };
+        let initial = read().await?;
+        let conflict = description_conflict();
+        let apply = |rows: Vec<_>| {
+            reconcile_global::<E, _, _, _, _, _>(
+                &db,
+                &conflict,
+                3000,
+                rows.into_iter(),
+                |row| row.id,
+                description_filter,
+                |_, _| {},
+            )
+        };
+        let rows: Vec<_> = (0..1000).map(|id| description(id, "new")).collect();
+        let mut invalid = rows.clone();
+        invalid.push(description(1000, "invalid"));
+        assert!(apply(invalid).await.is_err());
+        assert_eq!(read().await?, initial);
+        let mut duplicate = rows.clone();
+        duplicate.push(description(0, "again"));
+        assert!(apply(duplicate).await.is_err());
+        assert_eq!(read().await?, initial);
+        apply(rows.clone()).await?;
+        assert_eq!(read().await?, rows);
+        Ok(())
+    }
+
     #[test]
     fn cache_comparison_includes_nested_description_data() {
         use entity::{item_list_desc::ItemListPossibility, shared::item_stack::ItemStack};
-        let cache = dashmap::DashMap::new();
+        let cache = dashmap::DashMap::<_, std::sync::Arc<entity::item_list_desc::Model>>::new();
         let mut model = description(1, "same name");
         model.possibilities.push(ItemListPossibility {
             probability: 0.5,
@@ -492,6 +576,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stored_rows_compare_once_by_key_even_when_returned_out_of_order() {
+        use entity::item_list_desc::Entity as E;
+        let a = description(1, "same");
+        let b = description(2, "other");
+        let db = MockDatabase::new(DbBackend::Postgres)
+            .append_query_results([vec![description_key(1), description_key(2)]])
+            .append_query_results([vec![description_row(&b), description_row(&a)]])
+            .append_query_results([vec![description_row(&a)]])
+            .into_connection();
+        let mut observed = Vec::new();
+        reconcile_global::<E, _, _, _, _, _>(
+            &db,
+            &description_conflict(),
+            3,
+            [a.clone(), b, a].into_iter(),
+            |row| row.id,
+            description_filter,
+            |row, changed| observed.push((row.id, changed)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(observed, [(1, false), (2, false), (1, true)]);
+        assert_eq!(db.into_transaction_log().len(), 3);
+    }
+
+    #[tokio::test]
     async fn global_description_snapshot_batches_rows_and_deletes_only_missing_ids() {
         use entity::item_list_desc::{Column as C, Entity as E};
         let a = description(1, "unchanged");
@@ -513,7 +623,7 @@ mod tests {
                 rows_affected: 1,
             }])
             .into_connection();
-        let cache = dashmap::DashMap::new();
+        let cache = dashmap::DashMap::<_, entity::item_list_desc::Model>::new();
         let mut observed = Vec::new();
         reconcile_global::<E, _, _, _, _, _>(
             &db,

@@ -1,7 +1,7 @@
 import Feature from "ol/Feature.js";
 import type OlMap from "ol/Map.js";
 import { buffer, getHeight, getWidth } from "ol/extent.js";
-import Point from "ol/geom/Point.js";
+import MultiPoint from "ol/geom/MultiPoint.js";
 import VectorLayer from "ol/layer/Vector.js";
 import VectorSource from "ol/source/Vector.js";
 import { Circle as CircleStyle, Fill, Stroke, Style, Text } from "ol/style.js";
@@ -24,6 +24,31 @@ import { smallHexCenter } from "./worldMap";
 type Query = ClaimDetailBounds & { groups: string; regions?: string };
 export type MapBuildingsStatus = "idle" | "zoom" | "loading" | "ready" | "truncated" | "error";
 
+// Buildings have no individual click action. Build a single drawing instruction
+// per group and tier, leaving OpenLayers to clip and declutter each point.
+function buildingFeatures(markers: MapBuilding[]) {
+  const batches = new Map<
+    string,
+    {
+      building: Pick<MapBuilding, "group" | "tier">;
+      points: [number, number][];
+    }
+  >();
+  for (const { group, tier, x, z } of markers) {
+    const key = `${group}:${tier}`;
+    let batch = batches.get(key);
+    if (!batch) {
+      batch = { building: { group, tier }, points: [] };
+      batches.set(key, batch);
+    }
+    batch.points.push(smallHexCenter(x, z));
+  }
+  return Array.from(
+    batches.values(),
+    ({ building, points }) => new Feature({ geometry: new MultiPoint(points), building }),
+  );
+}
+
 export function createMapBuildingsOverlay(
   map: OlMap,
   signal: AbortSignal,
@@ -33,7 +58,7 @@ export function createMapBuildingsOverlay(
   regionScope: () => string | undefined = () => undefined,
   markerScale?: AtlasMarkerScale,
 ) {
-  const source = new VectorSource<Feature<Point>>({ wrapX: false });
+  const source = new VectorSource<Feature<MultiPoint>>({ wrapX: false });
   const styles = new Map<string, Style>();
   let groups = new Set<MapBuildingGroup>();
   let currentGroupKey = "";
@@ -47,7 +72,7 @@ export function createMapBuildingsOverlay(
     updateWhileInteracting: true,
     renderOrder: (a, b) => (b.get("building").tier ?? 0) - (a.get("building").tier ?? 0),
     style: (feature, resolution) => {
-      const { group, tier } = feature.get("building") as MapBuilding;
+      const { group, tier } = feature.get("building") as Pick<MapBuilding, "group" | "tier">;
       if (!groups.has(group)) return;
       const { badge, color } = MAP_BUILDING_STYLES[group];
       // Give dense settlements a footprint before there is room for lettering.
@@ -93,7 +118,7 @@ export function createMapBuildingsOverlay(
   let cached: { query: Query; expires: number; truncated: boolean } | undefined;
 
   function schedule() {
-    if (!signal.aborted && timer === undefined) {
+    if (currentGroupKey && !signal.aborted && timer === undefined) {
       timer = setTimeout(
         () => {
           timer = undefined;
@@ -123,6 +148,7 @@ export function createMapBuildingsOverlay(
     const resolution = view.getResolution();
     const size = map.getSize();
     const extent =
+      groupKey &&
       regions !== "none" &&
       size &&
       resolution !== undefined &&
@@ -167,15 +193,7 @@ export function createMapBuildingsOverlay(
         if (signal.aborted || request.signal.aborted || enabledGroups().join(",") !== groupKey)
           return;
         source.clear(true);
-        source.addFeatures(
-          markers.map(
-            (building) =>
-              new Feature({
-                geometry: new Point(smallHexCenter(building.x, building.z)),
-                building,
-              }),
-          ),
-        );
+        source.addFeatures(buildingFeatures(markers));
         cached = { query, expires: Date.now() + 15_000, truncated };
         setStatus(truncated ? "truncated" : "ready");
       })

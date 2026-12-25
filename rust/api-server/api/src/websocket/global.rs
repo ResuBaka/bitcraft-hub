@@ -7,7 +7,8 @@ use crate::{AppState, config::Config};
 use game_global_module::module_bindings::DbConnection;
 use parking_lot::Mutex;
 use spacetimedb_sdk::DbContext;
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 type Names = super::worker_channel::UnboundedSender<
@@ -16,7 +17,7 @@ type Names = super::worker_channel::UnboundedSender<
 
 async fn previous_partitions(
     state: &AppState,
-) -> Result<Vec<entity::shared::Region>, sea_orm::DbErr> {
+) -> Result<BTreeSet<entity::shared::Region>, sea_orm::DbErr> {
     use sea_orm::{DbBackend, FromQueryResult, Statement};
     #[derive(FromQueryResult)]
     struct Partition {
@@ -28,16 +29,12 @@ async fn previous_partitions(
          UNION SELECT region FROM building_nickname_state
          UNION SELECT region FROM player_username_state",
     );
-    let mut regions: std::collections::BTreeSet<_> = Partition::find_by_statement(query)
+    Ok(Partition::find_by_statement(query)
         .all(&state.conn)
         .await?
         .into_iter()
         .map(|p| p.region)
-        .collect();
-    // A region can have cached rows even if its last DB write failed.
-    regions.extend(state.claim_state.iter().map(|row| row.region));
-    regions.extend(state.building_nickname_state.iter().map(|row| row.region));
-    Ok(regions.into_iter().collect())
+        .collect())
 }
 
 pub(super) fn start(
@@ -123,16 +120,32 @@ async fn sync(
     usernames: &Names,
 ) -> anyhow::Result<()> {
     let drain = || run_connection_until_shutdown(ctx, ctx.run_async(), &stop);
-    if !super::startup::wait_for_db(db_ready, drain(), &stop).await? {
+    // The SQL read is independent of authentication and startup cache loads.
+    // Do not inspect the in-memory partitions until the baseline is complete.
+    let (connected, mut regions) = tokio::try_join!(
+        async {
+            if !super::startup::wait_for_db(db_ready, drain(), &stop).await? {
+                return Ok(false);
+            }
+            super::startup::wait_for_identity(timing, drain(), &stop).await
+        },
+        async {
+            tokio::select! {
+                _ = stop.cancelled() => Ok::<_, anyhow::Error>(BTreeSet::new()),
+                regions = previous_partitions(state) => Ok(regions?),
+            }
+        },
+    )?;
+    if !connected || stop.is_cancelled() {
         return Ok(());
     }
-    if !super::startup::wait_for_identity(timing, drain(), &stop).await? {
-        return Ok(());
-    }
+    // A region can have cached rows even if its last DB write failed.
+    regions.extend(state.claim_state.iter().map(|row| row.region));
+    regions.extend(state.building_nickname_state.iter().map(|row| row.region));
+    let regions: Vec<_> = regions.into_iter().collect();
+    let started = std::time::Instant::now();
     let staff = leaderboard_staff::listen(ctx, state.ranking_system.clone());
     let changes = empire::Changes::listen(ctx);
-    // Include old partitions even if their last row disappeared while offline.
-    let regions = previous_partitions(state).await?;
     let names = global_usernames::Directory::listen(ctx);
     let mut shared = workers.listen(ctx, &regions, state);
     let directory_outcome = subscribe(
@@ -156,49 +169,130 @@ async fn sync(
             .collect(),
     );
 
-    let mut directory_ready = false;
-    let mut ready = false;
-    let result = loop {
-        tokio::select! { biased;
-            _ = stop.cancelled() => return drain().await,
-            result = ctx.advance_one_message_async() => result?,
-        }
-        // The SDK calls on_applied before row callbacks. Only a fully processed
-        // success is a complete snapshot (including tables with zero rows).
-        if let Err(err) = shared.check() {
-            break Err(err);
-        }
-        match shared_outcome.lock().take() {
-            Some(Ok(())) => shared.finish(),
-            Some(Err(err)) => break Err(err.into()),
-            None => {}
-        }
-        match directory_outcome.lock().take() {
-            Some(Ok(())) => {
+    // One writer plus one queued message bounds read-ahead. Join even on
+    // disconnect: an older write must never race a replacement snapshot.
+    let (tx, rx) = mpsc::channel(1);
+    let driver = async {
+        let mut directory_ready = false;
+        let mut empire_ready = false;
+        loop {
+            tokio::select! { biased;
+                _ = stop.cancelled() => break,
+                result = ctx.advance_one_message_async() => result?,
+            }
+            // on_applied precedes row callbacks. Only a fully processed
+            // success is a complete snapshot, including tables with no rows.
+            shared.check()?;
+            if shared_outcome.lock().take().transpose()?.is_some() {
+                shared.finish();
+                tracing::info!(
+                    elapsed_ms = started.elapsed().as_millis(),
+                    "Global shared tables dispatched"
+                );
+            }
+            if directory_outcome.lock().take().transpose()?.is_some() {
                 staff.finish_initial();
                 names.lock().publish(usernames, &regions, true);
                 directory_ready = true;
+                tracing::info!(
+                    elapsed_ms = started.elapsed().as_millis(),
+                    "Global player directory dispatched"
+                );
+            } else if directory_ready {
+                names.lock().publish(usernames, &regions, false);
             }
-            Some(Err(err)) => break Err(err.into()),
-            None if directory_ready => names.lock().publish(usernames, &regions, false),
-            None => {}
-        }
-        let snapshot = match empire_outcome.lock().take() {
-            Some(Ok(())) => {
-                ready = true;
-                true
-            }
-            Some(Err(err)) => break Err(err.into()),
-            None => false,
-        };
-        if ready {
-            let batch = std::mem::take(&mut *changes.lock());
-            if let Err(err) = batch.persist(&state.conn, snapshot).await {
-                break Err(err);
+            let snapshot = empire_outcome.lock().take().transpose()?.is_some();
+            empire_ready |= snapshot;
+            if empire_ready {
+                let batch = std::mem::take(&mut *changes.lock());
+                if (snapshot || !batch.is_empty()) && tx.send((batch, snapshot)).await.is_err() {
+                    break; // The writer returns the underlying error.
+                }
             }
         }
+        // Move tx into this future so SDK errors also close the writer.
+        drop(tx);
+        Ok::<(), anyhow::Error>(())
     };
+    let writer = write_in_order(rx, &stop, |(batch, snapshot)| async move {
+        batch.persist(&state.conn, snapshot).await?;
+        if snapshot {
+            tracing::info!(
+                elapsed_ms = started.elapsed().as_millis(),
+                "Global empire snapshot persisted"
+            );
+        }
+        Ok(())
+    });
+    let (read, written) = tokio::join!(driver, writer);
     stop.cancel();
-    drain().await?;
-    result
+    if ctx.is_active() {
+        drain().await?;
+    }
+    written.and(read)
+}
+
+async fn write_in_order<T, F: Future<Output = anyhow::Result<()>>>(
+    mut rx: mpsc::Receiver<T>,
+    stop: &CancellationToken,
+    mut persist: impl FnMut(T) -> F,
+) -> anyhow::Result<()> {
+    while let Some(message) = rx.recv().await {
+        if let Err(error) = persist(message).await {
+            // Wake an idle SDK driver. Dropping rx also unblocks a full queue.
+            stop.cancel();
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn writer_bounds_read_ahead_and_drains_in_order_after_stop() {
+        let (tx, rx) = mpsc::channel(1);
+        let stop = CancellationToken::new();
+        let written = Mutex::new(Vec::new());
+        let captured = (&written, &stop);
+        let writer = write_in_order(rx, &stop, |snapshot| async move {
+            let (written, stop) = captured;
+            if snapshot {
+                stop.cancelled().await;
+            }
+            written.lock().push(snapshot);
+            Ok(())
+        });
+        tokio::pin!(writer);
+        tx.try_send(true).unwrap();
+        assert!(futures::poll!(&mut writer).is_pending());
+        tx.try_send(false).unwrap();
+        assert!(matches!(
+            tx.try_send(false),
+            Err(mpsc::error::TrySendError::Full(_))
+        ));
+        assert!(written.lock().is_empty());
+        stop.cancel();
+        drop(tx);
+        writer.await.unwrap();
+        assert_eq!(*written.lock(), [true, false]);
+    }
+
+    #[tokio::test]
+    async fn writer_failure_interrupts_connection_and_discards_later_changes() {
+        let (tx, rx) = mpsc::channel(2);
+        let stop = CancellationToken::new();
+        tx.try_send(true).unwrap();
+        tx.try_send(false).unwrap();
+        let result = write_in_order(rx, &stop, |snapshot| async move {
+            assert!(snapshot);
+            anyhow::bail!("snapshot failed")
+        })
+        .await;
+        assert_eq!(result.unwrap_err().to_string(), "snapshot failed");
+        assert!(stop.is_cancelled());
+        assert!(tx.is_closed());
+    }
 }
