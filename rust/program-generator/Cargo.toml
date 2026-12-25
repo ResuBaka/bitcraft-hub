@@ -12,7 +12,7 @@ reqwest = { version = "0.12.15", default-features = false, features = ["default-
 futures-util = { version = "0.3.31", features = ["sink"] }
 anyhow = "1.0.98"
 tokio = { version = "1.45.0", features = ["macros", "rt-multi-thread", "time"] }
-time = { version = "0.3.41", features = ["serde"] }
+time = { version = "0.3.47", features = ["serde"] }
 config = { version = "0.15.11", default-features = false, features = ["toml", "json", "yaml", "ini", "ron", "json5"] }
 tungstenite = "0.24.0"
 tracing = "0.1.41"
